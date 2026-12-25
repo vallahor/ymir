@@ -416,6 +416,13 @@ test "prompts texts: content-hashed #ref tags sync across head, tool, fold, over
     try testing.expect(std.mem.find(u8, embedded(.system, .head_edit), orig_edit) != null);
     try testing.expect(std.mem.find(u8, embedded(.codemode, .core_edit), orig_edit) != null);
     try testing.expect(std.mem.find(u8, embedded(.system, .summary_note), orig_edit) != null);
+    // The flow anchor sits in both heads and in the fold note, so a read-only role cites it too.
+    const flow = embedded(.system, .ref_flow);
+    try testing.expect(std.mem.startsWith(u8, flow, "#ref:flow:"));
+    try testing.expect(std.mem.find(u8, embedded(.system, .head_edit), flow) != null);
+    try testing.expect(std.mem.find(u8, embedded(.system, .head_read), flow) != null);
+    try testing.expect(std.mem.find(u8, embedded(.system, .head_read), orig_edit) == null);
+    try testing.expect(std.mem.find(u8, embedded(.system, .summary_note), flow) != null);
 
     defer reset();
     try install(arena, &.{.{

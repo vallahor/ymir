@@ -525,7 +525,10 @@ test "codemode description: strict role and capability segmentation (decision 39
     try testing.expect(std.mem.find(u8, main_text, "workflow.catalog{") != null);
     try testing.expect(std.mem.find(u8, main_text, "subagent.code") == null);
     try testing.expect(std.mem.find(u8, main_text, "deliver{") == null);
-    try testing.expect(std.mem.find(u8, main_text, "#ref:Collection") != null);
+    try testing.expect(std.mem.find(u8, main_text, "Collection (#ref:orm:") != null);
+    try testing.expect(std.mem.find(u8, main_text, "#ref:Collection") == null);
+    try testing.expect(std.mem.find(u8, main_text, "#ref:flow:") != null);
+    try testing.expect(std.mem.find(u8, main_text, "target_path,target_kind,target_line") != null);
 
     // orchestrator: workflow.run, msg{to?=parent}, wait_forms, done{} examples; no start/deliver.
     const orch_text = try build(arena, .{ .form = .orchestrator });
@@ -634,7 +637,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(u8, desc, "schema=true") != null);
         try testing.expect(std.mem.find(u8, desc, "contract(\"name\")") != null);
         try testing.expect(std.mem.find(u8, desc, "do not wrap run/git") != null);
-        try testing.expect(std.mem.find(u8, desc, "Collection (#ref:Collection") != null);
+        try testing.expect(std.mem.find(u8, desc, "Collection (#ref:orm:") != null);
         try testing.expect(std.mem.find(u8, desc, "no .stdout") != null);
         try testing.expect(std.mem.find(u8, desc, ".stdout; help{load=\"git\"}") != null);
         try testing.expect(std.mem.find(u8, desc, "- files{path?, glob?, depth?}") != null);
@@ -893,7 +896,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "store(k,v)/load(k)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "select?, group?, agg?, order?, limit?") == null);
     try testing.expect(std.mem.find(u8, main_desc, "Shared QueryOpts") == null);
-    try testing.expect(std.mem.find(u8, main_desc, "-> #ref:Collection") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "-> Collection unless noted") != null);
     try testing.expect(std.mem.find(u8, main_desc, "(:sort_by)") == null);
     try testing.expect(std.mem.find(u8, main_desc, "(:take)") == null);
     try testing.expect(std.mem.find(u8, main_desc, "(:join_by)") == null);
@@ -923,7 +926,7 @@ test "codemode description: structural integrity guards against prompt truncatio
 
     // Adjacent layout: Query tools -> Collection -> Edit/FS/Exec -> Help.
     const q_pos = std.mem.find(u8, main_desc, "Query tools (").?;
-    const c_pos = std.mem.find(u8, main_desc, "Collection (#ref:Collection").?;
+    const c_pos = std.mem.find(u8, main_desc, "Collection (#ref:orm:").?;
     const e_pos = std.mem.find(u8, main_desc, "Edit, FS & Exec:").?;
     try testing.expect(q_pos < c_pos and c_pos < e_pos);
     // AST-first priming: symbols{} precedes grep{} in Query tools.
@@ -956,7 +959,9 @@ test "codemode description: error forms, result states and the cuts of their rec
         "pass expect=\"any\"",
         "parenthesize literals: ({\"a\",\"b\"}):map(f)",
         "works on lists, strings, tool results, or nil",
-        "#ref:Collection",
+        "Collection (#ref:orm:",
+        "#ref:flow:",
+        "\"-out\"?) [3rd arg is a positional string, never order=",
         ":select{\"a\",alias=\"col\"",
         ":agg(group?,",
         "ok iff exit==0",
@@ -979,6 +984,9 @@ test "codemode description: error forms, result states and the cuts of their rec
         "a plain list or a string has ok == nil",
         "a failed run or git inside try",
         "if a.ok and b.ok",
+        "#ref:Collection",
+        "order?=\"-out\"",
+        ".stdout:split(\"\\n\"):reduce(...)",
     };
     for (forms) |opts| {
         const desc = try build(arena, opts);
@@ -1112,7 +1120,7 @@ test "codemode description: dynamic check and tests projection respects capabili
         "state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"",
     ) != null);
     try testing.expect(std.mem.find(u8, both, ":reduce") != null);
-    try testing.expect(std.mem.find(u8, both, "s:re_gsub->str") != null);
+    try testing.expect(std.mem.find(u8, both, "s:re_gsub(pat,repl)->str") != null);
     try testing.expect(std.mem.find(u8, both, "icase?") != null);
     try testing.expect(std.mem.find(u8, both, "one_of=other:pluck(\"col\") pushes down") != null);
     try testing.expect(std.mem.find(u8, both, "bind `local q = ...` to reuse 1 scan") != null);
@@ -1147,5 +1155,8 @@ test "codemode description: dynamic check and tests projection respects capabili
     try testing.expect(std.mem.find(u8, both, ref_orm) != null);
     try testing.expect(std.mem.find(u8, both, ref_edit) != null);
     try testing.expect(std.mem.find(u8, both, ref_compose) != null);
+    const ref_flow = texts.embedded(.system, .ref_flow);
+    try testing.expectEqual(@as(usize, "#ref:flow:".len + 4), ref_flow.len);
+    try testing.expect(std.mem.find(u8, both, ref_flow) != null);
     try testing.expect(std.mem.find(u8, texts.embedded(.system, .summary_note), ref_edit) != null);
 }

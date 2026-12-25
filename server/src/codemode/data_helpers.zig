@@ -3371,7 +3371,13 @@ pub fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, p
         if (body.len == 0) return null;
         if (is_valid_agg_field(body)) return .{ .field = body, .pred = .falsy };
     }
-
+    if (repo_query.count_if_infix(body)) |term| {
+        if (!is_valid_agg_field(term.field)) return null;
+        return .{
+            .field = term.field,
+            .pred = repo_query.count_if_text_pred(CountIfPred, term.op, negated, term.lit),
+        };
+    }
     // Method predicates: [!]col:starts_with('p'), [!]col:ends_with('s'), [!]col:contains('x')
     if (std.mem.findScalar(u8, body, ':')) |colon| {
         const col = std.mem.trim(u8, body[0..colon], " \t");
@@ -3396,59 +3402,22 @@ pub fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, p
     // [!]prefix/not_prefix/starts_with/suffix/not_suffix/ends_with/contains/not_contains(col,'s')
     if (std.mem.findScalar(u8, body, '(')) |lp| {
         if (body[body.len - 1] == ')') {
-            const FnPred = enum {
-                prefix,
-                not_prefix,
-                starts_with,
-                not_starts_with,
-                suffix,
-                not_suffix,
-                ends_with,
-                not_ends_with,
-                contains,
-                not_contains,
-            };
             const fname = std.mem.trim(u8, body[0..lp], " \t");
-            if (std.meta.stringToEnum(FnPred, fname)) |fp| {
+            if (std.meta.stringToEnum(repo_query.CountIfText, fname)) |op| {
                 const args_body = body[lp + 1 .. body.len - 1];
                 if (std.mem.findScalar(u8, args_body, ',')) |comma| {
                     const col = std.mem.trim(u8, args_body[0..comma], " \t");
                     if (is_valid_agg_field(col)) {
                         if (unquote_agg_lit(args_body[comma + 1 ..])) |lit| {
-                            const eff_neg = switch (fp) {
-                                .not_prefix,
-                                .not_starts_with,
-                                .not_suffix,
-                                .not_ends_with,
-                                .not_contains,
-                                => !negated,
-                                else => negated,
+                            return .{
+                                .field = col,
+                                .pred = repo_query.count_if_text_pred(
+                                    CountIfPred,
+                                    op,
+                                    negated,
+                                    lit,
+                                ),
                             };
-                            const pred: CountIfPred = switch (fp) {
-                                .prefix,
-                                .not_prefix,
-                                .starts_with,
-                                .not_starts_with,
-                                => if (eff_neg)
-                                    .{ .not_starts_with = lit }
-                                else
-                                    .{ .starts_with = lit },
-                                .suffix,
-                                .not_suffix,
-                                .ends_with,
-                                .not_ends_with,
-                                => if (eff_neg)
-                                    .{ .not_ends_with = lit }
-                                else
-                                    .{ .ends_with = lit },
-                                .contains,
-                                .not_contains,
-                                => if (eff_neg)
-                                    .{ .not_contains = lit }
-                                else
-                                    .{ .contains = lit },
-                            };
-                            return .{ .field = col, .pred = pred };
                         }
                     }
                 }
@@ -3506,6 +3475,7 @@ pub fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, p
             if (std.fmt.parseInt(i64, rhs, 10)) |n| {
                 return .{ .field = col, .pred = if (neg) .{ .ne_int = n } else .{ .eq_int = n } };
             } else |_| {}
+            if (repo_query.count_if_is_nil(rhs)) return null;
             if (is_bare_ident(rhs)) {
                 return .{ .field = col, .pred = if (neg) .{ .ne_str = rhs } else .{ .eq_str = rhs } };
             }
@@ -3573,8 +3543,8 @@ pub fn parse_count_if_compound(raw_inner: []const u8) ?CountIfCompound {
 
 fn eval_count_if_pred(ev: *const Eval, v: Value, pred: CountIfPred) bool {
     return switch (pred) {
-        .truthy => value.truthy(v),
-        .falsy => !value.truthy(v),
+        .truthy => has_value(ev, v),
+        .falsy => !has_value(ev, v),
         .eq_str => |s| v.kind == .string and std.mem.eql(u8, value.as_str(&ev.o, v), s),
         .ne_str => |s| v.kind != .string or !std.mem.eql(u8, value.as_str(&ev.o, v), s),
         .eq_int => |n| v.kind == .int and v.u.i == n,
@@ -3591,6 +3561,19 @@ fn eval_count_if_pred(ev: *const Eval, v: Value, pred: CountIfPred) bool {
         .not_ends_with => |s| v.kind != .string or !std.mem.endsWith(u8, value.as_str(&ev.o, v), s),
         .contains => |sub| v.kind == .string and fast_contains(value.as_str(&ev.o, v), sub),
         .not_contains => |sub| v.kind != .string or !fast_contains(value.as_str(&ev.o, v), sub),
+    };
+}
+/// Whether `count_if(f)` counts the value: nil, JSON null, false, `""`, 0 and an empty list do
+/// not (`!f` counts them).
+fn has_value(ev: *const Eval, v: Value) bool {
+    return switch (v.kind) {
+        .nil => false,
+        .bool => v.u.b,
+        .int => v.u.i != 0,
+        .float => v.u.f != 0,
+        .string => value.as_str(&ev.o, v).len > 0,
+        .table => !(ev.json_null != .none and v.u.t == ev.json_null),
+        else => true,
     };
 }
 
@@ -3945,9 +3928,10 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             const msg = try ev.arena.print(
                 "agg: unsupported expression '{s}'; use count, count_distinct(f), sum(f), " ++
                     "avg(f), min(f), max(f), first(f), collect(f,N), collect_distinct(f,N), or " ++
-                    "count_if(expr) with f, !f, ==, !=, <, <=, >, >=, f:starts_with('s'), " ++
+                    "count_if(expr) with f, !f (nil/false/\"\"/0), ==, !=, <, <=, >, >=, " ++
+                    "f prefix 's' (infix: [not_]prefix/suffix/contains), f:starts_with('s'), " ++
                     "f:ends_with('s'), f:contains('s'), prefix/not_prefix/suffix/not_suffix/" ++
-                    "contains/not_contains(f,'s'), and, or",
+                    "contains/not_contains(f,'s'), and, or; write !f, not f == nil",
                 .{raw_expr},
             );
             return eval.throw_at_caller(ev, msg);
@@ -6376,6 +6360,28 @@ test "data helpers: count_if negated methods, unquoted enum RHS, :union method, 
         "2 1 2 2 2 a,b,b,c true\n",
     );
 }
+test "data helpers: count_if takes infix text tests and counts \"\" and 0 as falsy" {
+    try expect_output(
+        \\local rows = {
+        \\  {path = "server/a.zig", enclosing = "", line = 0},
+        \\  {path = "ui/b.zig", enclosing = "run", line = 4},
+        \\  {path = "ui/c.txt", line = 7},
+        \\}
+        \\local a = rows:agg({
+        \\  outside = "count_if(path not_prefix 'server')",
+        \\  zig = "count_if(path suffix '.zig')",
+        \\  top = "count_if(!enclosing)",
+        \\  inside = "count_if(enclosing)",
+        \\  no_line = "count_if(!line)",
+        \\  both = "count_if(path prefix 'ui' and !enclosing)",
+        \\}):first()
+        \\local bad = try(rows:agg({n = "count_if(enclosing == nil)"}))
+        \\print(a.outside, a.zig, a.top, a.inside, a.no_line, a.both, bad.ok == false)
+    ,
+        "2 2 2 1 1 1 true\n",
+    );
+}
+
 test "data helpers: where supports like and not_like on tables and string lists" {
     try expect_output(
         \\local rows = {

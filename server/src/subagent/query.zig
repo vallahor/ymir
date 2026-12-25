@@ -1193,7 +1193,11 @@ const Reference = struct {
         else if (column.not_null)
             try arena.print("({s} IS NOT NULL)", .{base})
         else if (column.path) |path|
-            try arena.print("json_extract({s}, '{s}')", .{ base, path })
+            // A row whose JSON is malformed reads as null, not as a failure of the whole read.
+            try arena.print(
+                "json_extract(CASE WHEN json_valid({s}, 6) THEN {s} END, '{s}')",
+                .{ base, base, path },
+            )
         else if (column.cast_integer)
             try arena.print("CAST({s} AS INTEGER)", .{base})
         else
@@ -1223,6 +1227,8 @@ const Builder = struct {
     used: std.EnumSet(Field) = .{},
     args: Bindings = .empty,
     problem: []const u8 = "",
+    /// The message of the SQLite error that ended the read; "" for none.
+    sql_error: []const u8 = "",
     caller: Caller,
     step: i64 = 0,
     scope_text: []const u8 = "",
@@ -2857,6 +2863,7 @@ fn read(
             const empty = try std.mem.replaceOwned(u8, arena, sql, source, "temp.empty_entity");
             return read_sql(db, builder, empty, limit);
         }
+        note_sql_error(builder, db, err);
         return err;
     };
     defer statement.finalize();
@@ -2875,7 +2882,16 @@ fn read(
         builder.from,
         builder.source,
         opts,
-    );
+    ) catch |err| {
+        note_sql_error(builder, db, err);
+        return err;
+    };
+}
+
+/// Keeps the message of a SQLite error of `db` for the failure text of the read.
+fn note_sql_error(builder: *Builder, db: sqlite.Db, err: ReadError) void {
+    if (err != error.Sqlite) return;
+    builder.sql_error = builder.arena.dupe(u8, db.error_message()) catch "";
 }
 
 fn read_sql(db: sqlite.Db, builder: *Builder, sql: []const u8, limit: u32) ReadError!Result {
@@ -3946,7 +3962,7 @@ pub fn run_with_options(
             unlocked_sessions.items,
         ) catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-            else => return read_failure(arena, err),
+            else => return read_failure_detail(arena, err, builder.sql_error),
         };
     if (mask_target) |mt| {
         if (place.io) |io| {
@@ -4030,7 +4046,20 @@ fn caller_plan(planner_db: sqlite.Db, builder: *Builder, caller: Caller) sqlite.
 }
 
 fn read_failure(arena: Allocator, err: ReadError) Allocator.Error!Result {
-    return .{ .failed = true, .text = try arena.print("query failed: {t}", .{err}) };
+    return read_failure_detail(arena, err, "");
+}
+
+/// The failure of a read, with the message of the SQLite error when there is one.
+fn read_failure_detail(
+    arena: Allocator,
+    err: ReadError,
+    detail: []const u8,
+) Allocator.Error!Result {
+    const text = if (detail.len == 0)
+        try arena.print("query failed: {t}", .{err})
+    else
+        try arena.print("query failed: {t}: {s}", .{ err, detail });
+    return .{ .failed = true, .text = text };
 }
 
 pub const CELL_BYTES_MAX: usize = 4_000;

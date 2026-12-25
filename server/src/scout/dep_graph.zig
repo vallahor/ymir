@@ -289,6 +289,7 @@ fn clone_records(
         dst.* = src;
         dst.path = path;
         dst.target = if (src.target) |target| try alloc.dupe(u8, target) else null;
+        dst.target_path = try alloc.dupe(u8, src.target_path);
         dst.name = try alloc.dupe(u8, src.name);
         dst.enclosing = try alloc.dupe(u8, src.enclosing);
         dst.enclosing_type = try alloc.dupe(u8, src.enclosing_type);
@@ -1015,19 +1016,23 @@ const IntoColumn = enum {
     test_block,
     dir,
     is_external,
+    target_path,
+    target_kind,
+    target_line,
 };
 const CALLS_INTO_COLUMNS = [_]IntoColumn{
-    .path,            .line,           .target,     .via,  .callee,
-    .enclosing,       .enclosing_type, .text,       .leaf, .receiver,
-    .resolved_callee, .resolved_path,  .test_block, .dir,  .is_external,
+    .path,            .line,           .target,      .via,  .callee,
+    .enclosing,       .enclosing_type, .text,        .leaf, .receiver,
+    .resolved_callee, .resolved_path,  .test_block,  .dir,  .is_external,
+    .target_path,     .target_kind,    .target_line,
 };
 const CALLERS_INTO_COLUMNS = [_]IntoColumn{
-    .path, .line, .enclosing, .enclosing_type, .callee, .target, .via, .test_block,
-    .text, .dir,
+    .path, .line, .enclosing,   .enclosing_type, .callee,      .target, .via, .test_block,
+    .text, .dir,  .target_path, .target_kind,    .target_line,
 };
 const REFS_INTO_COLUMNS = [_]IntoColumn{
-    .path,       .line, .target, .via, .name, .enclosing, .enclosing_type, .kind, .text,
-    .test_block, .dir,
+    .path, .line, .target,     .via, .name,        .enclosing,   .enclosing_type,
+    .kind, .text, .test_block, .dir, .target_path, .target_kind, .target_line,
 };
 
 const CALLS_INTO_NAMES = column_names(&CALLS_INTO_COLUMNS);
@@ -1166,6 +1171,8 @@ const IntoIndex = struct {
         owner: []const u8,
         name: []const u8,
         kind: Finder.DefKind,
+        /// The first line of the definition.
+        line: u32,
     };
     const ReexportEdge = struct {
         /// Exported symbol name in the barrel file; `""` is a wildcard (`export * from "..."`).
@@ -1406,6 +1413,7 @@ const IntoIndex = struct {
                 .owner = def.parent,
                 .name = name,
                 .kind = def.kind,
+                .line = def.first,
             });
         }
     }
@@ -1431,6 +1439,7 @@ const IntoIndex = struct {
                 .owner = def.parent,
                 .name = name,
                 .kind = def.kind,
+                .line = def.first,
             });
         }
     }
@@ -1720,15 +1729,34 @@ fn is_module_name(path: []const u8, name: []const u8) bool {
     return std.mem.eql(u8, std.fs.path.basename(dir_name(path)), name);
 }
 
-/// The group key of a definition: `Type.name`, or `folder/file.name` for a free one.
+/// The definition that a row of `into=` reaches.
+const IntoTarget = struct {
+    /// The group key: `Type.name`, `folder/file.name` for a free definition, or a module path.
+    key: []const u8,
+    path: []const u8,
+    kind: Finder.DefKind,
+    line: u32,
+
+    /// A module that a ref names as a whole: its file, not one definition in it.
+    fn module(path: []const u8) IntoTarget {
+        return .{ .key = path, .path = path, .kind = .module, .line = 0 };
+    }
+};
+
+/// The target of a definition, with the group key `Type.name`, or `folder/file.name`.
 fn target_of(
     arena: Allocator,
     place: IntoIndex.Place,
     name: []const u8,
-) Allocator.Error![]const u8 {
-    if (place.owner.len > 0) return arena.print("{s}.{s}", .{ place.owner, name });
-    const extension = std.fs.path.extension(place.path);
-    return arena.print("{s}.{s}", .{ place.path[0 .. place.path.len - extension.len], name });
+) Allocator.Error!IntoTarget {
+    const key = if (place.owner.len > 0)
+        try arena.print("{s}.{s}", .{ place.owner, name })
+    else key: {
+        const extension = std.fs.path.extension(place.path);
+        const stem = place.path[0 .. place.path.len - extension.len];
+        break :key try arena.print("{s}.{s}", .{ stem, name });
+    };
+    return .{ .key = key, .path = place.path, .kind = place.kind, .line = place.line };
 }
 
 fn first_name(text: []const u8) []const u8 {
@@ -1885,7 +1913,7 @@ const IntoFile = struct {
 };
 
 const Proof = struct { via: Via, place: IntoIndex.Place, name: []const u8 };
-const RefProof = struct { target: []const u8, via: Via };
+const RefProof = struct { target: IntoTarget, via: Via };
 
 /// The join of `symbols{kind="calls", into=...}` for one call at a time.
 const IntoJoin = struct {
@@ -2138,7 +2166,7 @@ const IntoJoin = struct {
                     };
                 }
             }
-            return .{ .target = imp.path, .via = .import };
+            return .{ .target = .module(imp.path), .via = .import };
         }
         if (file.aliases.get(ref.name)) |alias| {
             const expr = if (alias.raw.len > 0 and file.bindings.contains(first_name(alias.raw)))
@@ -2147,7 +2175,7 @@ const IntoJoin = struct {
                 alias.resolved;
             if (try join.reach(file, expr, alias.resolved, alias.resolved_path)) |to| {
                 if (alias.is_module) {
-                    return .{ .target = to.target.path, .via = .import };
+                    return .{ .target = .module(to.target.path), .via = .import };
                 }
                 if (index.find(to.name, to.owner, to.target)) |place| {
                     return .{
@@ -2503,7 +2531,7 @@ fn execute_into(
             const leaf = universal.split_callee_parts(call.callee).leaf;
             const places = index.inside.getPtr(leaf);
             var via: Via = .text;
-            var target: ?[]const u8 = null;
+            var target: ?IntoTarget = null;
             if (one.used_fallback) {
                 const known = places orelse continue;
                 if (index.is_complete and
@@ -2540,7 +2568,13 @@ fn execute_into(
                 continue;
             }
             if (req.into_kind == .callers and
-                !callers_into_matches(call.callee, leaf, target, req.callee, req.callees))
+                !callers_into_matches(
+                    call.callee,
+                    leaf,
+                    if (target) |proved| proved.key else null,
+                    req.callee,
+                    req.callees,
+                ))
             {
                 continue;
             }
@@ -2691,6 +2725,10 @@ pub const IntoRecord = struct {
     path: []const u8,
     line: u32,
     target: ?[]const u8,
+    /// The file, kind and line of the definition that `target` names; `""` and 0 for none.
+    target_path: []const u8 = "",
+    target_kind: ?Finder.DefKind = null,
+    target_line: u32 = 0,
     via: Via,
     /// The name of a ref; the callee of a call.
     name: []const u8,
@@ -2707,7 +2745,10 @@ pub const IntoRecord = struct {
         return .{
             .path = path,
             .line = ref.line,
-            .target = proof.target,
+            .target = proof.target.key,
+            .target_path = proof.target.path,
+            .target_kind = proof.target.kind,
+            .target_line = proof.target.line,
             .via = proof.via,
             .name = ref.name,
             .enclosing = ref.enclosing,
@@ -2722,13 +2763,16 @@ pub const IntoRecord = struct {
         join: IntoJoin,
         path: []const u8,
         call: universal.CallRow,
-        target: ?[]const u8,
+        target: ?IntoTarget,
         via: Via,
     ) Allocator.Error!IntoRecord {
         return .{
             .path = path,
             .line = call.line,
-            .target = target,
+            .target = if (target) |found| found.key else null,
+            .target_path = if (target) |found| found.path else "",
+            .target_kind = if (target) |found| found.kind else null,
+            .target_line = if (target) |found| found.line else 0,
             .via = via,
             .name = call.callee,
             .enclosing = call.enclosing,
@@ -2764,6 +2808,11 @@ pub const IntoRecord = struct {
             .is_external => .{
                 .boolean = repo_query.is_external_callee(record.resolved_callee),
             },
+            .target_path => .{ .string = record.target_path },
+            .target_kind => .{
+                .string = if (record.target_kind) |kind| @tagName(kind) else "",
+            },
+            .target_line => .{ .int = record.target_line },
         };
     }
 
@@ -2779,6 +2828,7 @@ pub const IntoRecord = struct {
             const value = record.cell(column);
             row.putAssumeCapacity(name, switch (column) {
                 .path, .dir, .target, .via, .kind, .line, .test_block, .is_external => value,
+                .target_kind, .target_line => value,
                 else => try clone_cell(arena, value),
             });
         }
@@ -2875,7 +2925,7 @@ pub const IntoFilter = struct {
             else => false,
         };
         const expected: CellTest = switch (column) {
-            .line => return null,
+            .line, .target_line => return null,
             .test_block, .is_external => switch (op) {
                 .eq, .ne => if (value == .bool) .{ .flag = value.bool } else return null,
                 else => return null,

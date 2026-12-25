@@ -16,6 +16,7 @@
     .guard_common =
     \\Answer directly once results are complete (no more=true/partial/cut): do not re-verify complete scans, audit local aliases/re-export splits, or chase edge-case exclusions. Verify edits before claiming done; report checks run and not checked. Never leak secrets/local paths or run destructive git/fs ops without approval. Reply concisely in the user's language; cite code as `path:line` (no file:// or markdown links).
     \\Codemode mental model (fixed in head across folds; cited by #ref: in tool card):
+    \\- %{system.ref_flow}: %{system.ref_flow_body}
     \\- %{system.ref_ast}: %{system.ref_ast_body}
     \\- %{system.ref_orm}: %{system.ref_orm_body}
     \\- %{system.ref_compose}: %{system.ref_compose_body}

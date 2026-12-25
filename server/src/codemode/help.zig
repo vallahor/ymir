@@ -546,7 +546,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "body?:boolean, context?:integer, lang?:string} -> " ++
         "Collection ({rows, count, total, totals, more, qid, text}): " ++
         "DEFAULT for structured code search on ANY language (AST + fallback; skips comment/string noise). " ++
-        "into=\"<dir|file>\" filters calls/imports/refs targeting that path (calls adds target and via). " ++
+        "into=\"<dir|file>\" filters calls/imports/refs targeting that path (calls, callers " ++
+        "and refs add target, via, target_path, target_kind and target_line; \"\"/0 when " ++
+        "unresolved). " ++
         "body=true on defs prints N#tag bodies ready for edit{}; context=0..10 adds surrounding N#tag lines. " ++
         "Chain :where{...}, :select{...}, :sort_by(...), :take(n), :agg(...), :rename(\"new\") on the returned Collection." },
     .{ "db", "db{target?:\"session\"|\"project\"|\"planner\"|\"ymir\"|\"<id>\"|\"<repo_path.db>\", " ++

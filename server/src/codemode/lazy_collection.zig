@@ -1583,7 +1583,12 @@ pub const Store = struct {
                 target.post_steps,
             );
         }
+        // The row cap cut the db rows that the Lua steps read: their values are partial too.
+        const is_db = target.source.is_sql or target.source.helper == .db;
+        const cut_input = is_db and value.truthy(orig_more) and target.post_steps.len > 0 and
+            cur.kind == .table and !value.is_soft_error(&ev.o, cur);
         if (target.target_table == .none) {
+            if (cut_input) try value.raw_set_str(&ev.o, ev.arena, cur.u.t, "more", value.TRUE);
             target.sink_result = cur;
             return;
         }
@@ -1595,6 +1600,9 @@ pub const Store = struct {
                 swap_table_into(ev, target.target_table, cur.u.t);
                 if (is_more and target.plan_id != 0) {
                     try self.partial_plans.put(ev.arena, target.target_table, target.plan_id);
+                }
+                if (cut_input) {
+                    try value.raw_set_str(&ev.o, ev.arena, target.target_table, "more", value.TRUE);
                 }
             } else {
                 ev.o.tables.items(.lazy_plan)[@backingInt(target.target_table)] = 0;

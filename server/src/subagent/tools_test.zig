@@ -2729,6 +2729,37 @@ test "subagents tools: query projects typed fields and scopes related rows" {
     );
 }
 
+test "subagents tools: query reads malformed report JSON as null and marks a cut join input" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var refusal: store.Refusal = .{};
+    try store.ensure(rig.db, store.schema.in_place.run_result, &refusal);
+    try rig.db.exec(
+        \\WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 2100)
+        \\INSERT INTO run(id,parent,name,state,created,data,session,plan,step)
+        \\ SELECT 'yw_' || n, 'sup:s1', 'build', 'done', n, '{}', 's1', '1', 1 FROM c;
+        \\INSERT INTO run_result(run,at,data) VALUES ('yw_1',9,'{"status":"pass"}'),
+        \\ ('yw_2',10,'{not json')
+    );
+    const reports = try query(&rig,
+        \\{"from":"reports","select":["at","status"]}
+    );
+    errdefer std.debug.print("{s}\n", .{reports.text});
+    try testing.expect(!reports.failed);
+    try testing.expect(std.mem.find(u8, reports.text, "10\tNULL") != null);
+    try testing.expect(std.mem.find(u8, reports.text, "9\tpass") != null);
+    const joined = try rig.go_linked(
+        "local per = db{from='reports'}:agg('run', {reports='count'}) " ++
+            "local a = db{from='runs'}:rename{id='run'}:left_join(per, {on='run'})" ++
+            ":agg({n='count'}) text(a.rows[1].n .. ' ' .. (a.more and 'more' or 'all'))",
+    );
+    errdefer std.debug.print("{s}\n", .{joined.text});
+    try testing.expect(!joined.failed);
+    // The rig reads at most one page of runs: the totals over the cut input say `more`.
+    try testing.expect(std.mem.find(u8, joined.text, " more") != null);
+}
+
 /// A query script, the text its result holds, and whether it fails.
 const ScopeCase = struct { code: []const u8, want: []const u8, bad: bool = false };
 
