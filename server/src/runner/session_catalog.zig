@@ -593,6 +593,9 @@ pub const SessionCatalog = struct {
                 else
                     session.codemode.checks.runner("tests") != null;
             }
+            if (!full.has_mcp) {
+                if (session.plugin_catalog.mcp_set) |ms| full.has_mcp = ms.entries.len > 0;
+            }
         }
         if (session.codemode.coordination != null) {
             if (full.subagent_available == null) {

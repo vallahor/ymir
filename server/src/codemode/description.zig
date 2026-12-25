@@ -65,6 +65,8 @@ pub const Options = struct {
     has_check: bool = false,
     /// Project has an available `tests{}` runner (configured or language-detected on PATH).
     has_tests: bool = false,
+    /// Session has one or more configured MCP server tools available via `mcp.<server>.<tool>{}`.
+    has_mcp: bool = false,
     /// Capabilities disabled by active access policy / sandbox network posture.
     /// Empty (the default) produces byte-for-byte identical output with zero cache impact.
     disabled_caps: CapabilitySet = CapabilitySet.empty,
@@ -91,6 +93,7 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
     const editable = options.allows_edit();
     const emit_check = options.has_check and !options.disabled_caps.contains(.shell);
     const emit_tests = options.has_tests and !options.disabled_caps.contains(.shell);
+    const emit_mcp = options.has_mcp and !options.disabled_caps.contains(.mcp);
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, piece(.intro));
     try out.appendSlice(arena, piece(.query));
@@ -105,11 +108,12 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
         try out.appendSlice(arena, verify_recipe);
     }
     const core = if (editable) piece(.core_edit) else piece(.core_read);
-    if (emit_check or emit_tests) {
+    if (emit_check or emit_tests or emit_mcp) {
         if (std.mem.find(u8, core, RUN_LINE)) |pos| {
             try out.appendSlice(arena, core[0..pos]);
             if (emit_check) try out.appendSlice(arena, piece(.check_line));
             if (emit_tests) try out.appendSlice(arena, piece(.tests_line));
+            if (emit_mcp) try out.appendSlice(arena, piece(.mcp_line));
             try out.appendSlice(arena, core[pos..]);
         } else {
             try out.appendSlice(arena, core);
@@ -1123,4 +1127,18 @@ test "codemode description: dynamic check and tests projection respects capabili
     try testing.expect(std.mem.find(u8, both, "Code structure -> symbols{}") != null);
     try testing.expect(std.mem.find(u8, both, ":slice(a,b?)->str (lines)") != null);
     try testing.expect(std.mem.find(u8, both, "#xs, xs[N]") != null);
+    // Dynamic MCP line: omitted by default, emitted on has_mcp=true, cut when .mcp is disabled.
+    try testing.expect(std.mem.find(u8, both, "- mcp.<server>.<tool>{...}") == null);
+    const with_mcp = try build(arena, .{ .form = .main, .has_mcp = true });
+    try testing.expect(std.mem.find(u8, with_mcp, "- mcp.<server>.<tool>{...}") != null);
+    const no_mcp = try build(arena, .{
+        .form = .main,
+        .has_mcp = true,
+        .disabled_caps = CapabilitySet.initOne(.mcp),
+    });
+    try testing.expect(std.mem.find(u8, no_mcp, "- mcp.<server>.<tool>{...}") == null);
+    try testing.expect(std.mem.find(u8, both, "#ref:ast") != null);
+    try testing.expect(std.mem.find(u8, both, "#ref:orm") != null);
+    try testing.expect(std.mem.find(u8, both, "#ref:edit") != null);
+    try testing.expect(std.mem.find(u8, both, "#ref:compose") != null);
 }

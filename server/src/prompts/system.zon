@@ -7,6 +7,7 @@
     ,
     .guard_edit =
     \\Read <=800L files whole, edit read files by N#tag line numbers (seen=true only for check/lint/diff lines), and apply source edits + test updates + check{}/tests{} in the same script.
+    \\- #ref:edit: read{}/symbols{body=true}/grep{body=true} emit N#tag lines -> pass lines={"a#tag","b#tag"} straight into atomic edit{edits={...}} (no old text). symbols{kind="refs", name="X"}:rename("Y", {dry=true}) does AST-safe semantic rename. r:edit{} & edit{steps=...} refactor many files in 1 call.
     \\
     ,
     .guard_read =
@@ -15,6 +16,10 @@
     ,
     .guard_common =
     \\Answer directly once results are complete (no more=true/partial/cut): do not re-verify complete scans, audit local aliases/re-export splits, or chase edge-case exclusions. Verify edits before claiming done; report checks run and not checked. Never leak secrets/local paths or run destructive git/fs ops without approval. Reply concisely in the user's language; cite code as `path:line` (no file:// or markdown links).
+    \\Codemode mental model (fixed in head across folds; cited by #ref: in tool card):
+    \\- #ref:ast: symbols{} parses real ASTs across installed grammars (defs=declarations, enclosing="" top-level; calls=call sites with leaf & alias-expanded resolved_callee; refs=all mentions incl. types/callbacks/imports; imports=manifest/relative-resolved resolved_path & is_external). into="<dir|file>" proves cross-file uses via imports/barrels/types (adds target & via; footer names only non-builtin unresolved targets). Syntax: in tail is workspace-only (installed grammars also cover external path=); without a grammar, grep{extract=true} + :agg("path") + files{}:inner_join stands in.
+    \\- #ref:orm: Collection is lazy & immutable; :where{}, :agg(), one_of=xs:pluck("k"), and joins push down natively in Zig without row caps. Bind `local q = ...` to reuse 1 scan; check agg.more (not raw q.more/q:limit()). Never nest :where(fn)+:any(fn) across two collections — use :left_join/:index_by.
+    \\- #ref:compose: Batch independent queries top-level (parallel) and effects in order in 1 Lua script (AST + read + git + db + active mcp.<server>.<tool>{} + verification); store(k,v)/load(k) persists across turns; keep outputs compact (:agg/:limit(15)/symbols{body=true}).
     ,
     .head_edit =
     \\%{system.intro}%{system.guard_edit}%{system.guard_common}
