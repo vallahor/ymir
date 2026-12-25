@@ -3434,13 +3434,12 @@ test "page tabs: Usage and Profiler pop out side by side and Escape returns to t
     try testing.expect(!s.app.usage_page.shown and s.app.profiler.open);
 }
 
-test "status customizer: right click opens it, a zone moves its item, Reset and Escape" {
-    const zones = @import("../../layouts/status/status_zones.zig");
-    var s: Screen = undefined;
-    try s.init();
-    defer s.deinit();
-    try s.click("settings_close");
-    try testing.expect(!s.has("status_customizer"));
+/// The saved format of the review that found the loss: own text, an argument and a weighted fill.
+const CUSTOM_FORMAT = "build {model}|{usage:wk}{fill:2}{cost}";
+/// What Convert keeps of it: each field in its zone.
+const CONVERTED_FORMAT = "{model} {fill} {usage} {fill} {cost}";
+
+fn open_customizer(s: *Screen) !void {
     const row = try s.rect("status");
     for ([_]titan.event.ButtonAction{ .press, .release }) |action| {
         try s.renderer.push(.{ .mouse = .{
@@ -3451,6 +3450,156 @@ test "status customizer: right click opens it, a zone moves its item, Reset and 
     }
     try s.settle();
     try testing.expect(s.has("status_customizer"));
+}
+
+/// Clicks each zone of the first items; none of the clicks changes the custom format.
+fn expect_zones_locked(s: *Screen) !void {
+    for ([_][]const u8{ "context", "tokens", "cost", "model" }) |item| {
+        for ([_][]const u8{ "left", "center", "right", "hidden" }) |zone| {
+            var buffer: [64]u8 = undefined;
+            try s.click(try std.mem.print(&buffer, "status_zone_{s}_{s}", .{ item, zone }));
+            try testing.expectEqualStrings(CUSTOM_FORMAT, s.app.status_format.value());
+        }
+    }
+}
+
+/// The note of a locked format and the two actions that end the lock show in full.
+fn expect_lock_fits(s: *Screen) !void {
+    try testing.expect(s.shows("Custom format: zones drop parts of it"));
+    const note = try s.rect("status_zones_note");
+    const convert = try s.rect("status_zones_convert");
+    const reset = try s.rect("status_zones_reset");
+    const right = try s.rect("status_zone_context_hidden");
+    try testing.expect(note.x + note.width <= right.x + right.width);
+    try testing.expectEqual(convert.y, reset.y);
+    try testing.expect(convert.x + convert.width <= reset.x);
+    try testing.expect(reset.x + reset.width <= right.x + right.width);
+}
+
+test "status customizer: a custom format changes only by Convert or Reset" {
+    const default = @import("../../layouts/status/status_format.zig").DEFAULT;
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1000, .height = 900 }, 1);
+    try s.click("settings_close");
+    try testing.expectEqualStrings("", s.app.status_format.value());
+    s.app.status_format.restore(CUSTOM_FORMAT);
+    try open_customizer(&s);
+    try expect_lock_fits(&s);
+    try expect_zones_locked(&s);
+
+    const line = try s.rect("status_zone_context_left");
+    try s.click("status_zones_convert");
+    try testing.expectEqualStrings(CONVERTED_FORMAT, s.app.status_format.value());
+    try testing.expect(!s.has("status_zones_convert"));
+    try testing.expectEqual(line.y, (try s.rect("status_zone_context_left")).y);
+    try s.click("status_zone_model_right");
+    try testing.expectEqualStrings(
+        "{fill} {usage} {fill} {cost} · {model}",
+        std.mem.trim(u8, s.app.status_format.value(), " "),
+    );
+
+    // Reset works on a custom format too, also when its fields are in the default zones.
+    for ([_][]const u8{ CUSTOM_FORMAT, "build " ++ default }) |format| {
+        s.app.status_format.restore(format);
+        try s.settle();
+        try s.click("status_zones_reset");
+        try testing.expectEqualStrings("", s.app.status_format.value());
+    }
+}
+
+test "settings window: the zones keep a custom status format until Convert or Reset" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1400 }, 1);
+    s.app.status_format.restore(CUSTOM_FORMAT);
+    s.app.settings_window.open_page(.status_bar);
+    try s.settle();
+    try expect_lock_fits(&s);
+    try expect_zones_locked(&s);
+    try s.click("status_zones_convert");
+    try testing.expectEqualStrings(CONVERTED_FORMAT, s.app.status_format.value());
+
+    s.app.status_format.restore(CUSTOM_FORMAT);
+    try s.settle();
+    try s.click("status_zones_reset");
+    try testing.expectEqualStrings("", s.app.status_format.value());
+    try s.click("status_zone_model_right");
+    try testing.expect(s.app.status_format.value().len > 0);
+}
+
+test "status customizer: a page tab over the chat closes it" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.click("settings_pop_out");
+    try s.click("page_tab_chat");
+    try open_customizer(&s);
+    s.app.toggle_settings_window(s.ctx);
+    try s.settle();
+    try testing.expect(s.has("page_tab_body"));
+    try testing.expect(!s.app.status.customizer.open);
+    // The first Escape goes to the page, not to the hidden card.
+    try s.press(.escape);
+    try testing.expect(!s.has("page_tab_body"));
+    try testing.expect(!s.has("status_customizer"));
+}
+
+test "settings window: a popped Profiler closes when the session changes" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.click("settings_close");
+    s.app.open_profiler(s.ctx);
+    try s.settle();
+    try s.click("profiler_pop_out");
+    try s.app.set_current("s_settings");
+    try s.settle();
+    try testing.expect(s.has("page_tab_profiler") and s.app.profiler.open);
+
+    try s.app.set_sessions(&.{
+        .{ .id = "s_settings", .title = "Draft", .status = .idle },
+        .{ .id = "s_other", .title = "Other", .status = .idle },
+    });
+    try s.app.set_current("s_other");
+    try s.settle();
+    try testing.expect(!s.has("page_tab_profiler") and !s.has("page_tab_body"));
+    try testing.expect(!s.app.profiler.open and !s.app.profiler.popped);
+
+    // The next open asks for the profile of the new session.
+    s.app.open_profiler(s.ctx);
+    try testing.expectEqualStrings("s_other", s.app.profiler.take_fetch().?);
+}
+
+test "settings window: a popped tab opens at a page without the old query and confirm" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.palette.providers.loaded = true;
+    s.app.palette.providers.claude.known = true;
+    try s.click("settings_pop_out");
+    try s.query("theme");
+    try testing.expect(s.app.settings_window.len > 0);
+    s.app.settings_window.confirm = true;
+    try s.click("page_tab_chat");
+    try s.click("first_setup");
+    try testing.expect(s.app.settings_window.popped and s.has("page_tab_body"));
+    try testing.expectEqual(.providers, s.app.settings_window.schema_page);
+    try testing.expectEqual(0, s.app.settings_window.len);
+    try testing.expect(!s.app.settings_window.confirm);
+}
+
+test "status customizer: right click opens it, a zone moves its item, Reset and Escape" {
+    const zones = @import("../../layouts/status/status_zones.zig");
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.click("settings_close");
+    try testing.expect(!s.has("status_customizer"));
+    const row = try s.rect("status");
+    try open_customizer(&s);
     const card = try s.rect("status_customizer");
     try testing.expect(card.y >= 0 and card.y + card.height <= row.y);
 

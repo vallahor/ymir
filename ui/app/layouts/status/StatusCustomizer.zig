@@ -17,8 +17,12 @@ const ZoneLayout = zones.ZoneLayout;
 const CARD_PX: f32 = 440;
 const EDGE_PX: f32 = 8;
 const TAG_BYTES_MAX = 64;
+const ZONES_NOTE = "Click a zone to move an item";
+const LOCKED_NOTE = "Custom format: zones drop parts of it";
 
 open: bool = false,
+/// The status row drew in this frame. A page tab or another view hides the row and its card.
+drawn: bool = false,
 /// The card of the last frame: a press in it does not close it.
 card: titan.Id = .none,
 /// The layout that the user chose; the app takes it and stores its template.
@@ -29,8 +33,9 @@ pub fn take(customizer: *StatusCustomizer) ?ZoneLayout {
     return customizer.chosen;
 }
 
-/// Escape closes the card before another part of the window reads the key.
+/// Starts the frame. Escape closes the card before another part of the window reads the key.
 pub fn keys(customizer: *StatusCustomizer, ctx: *Context) void {
+    customizer.drawn = false;
     if (!customizer.open) return;
     for (ctx.frame_events()) |*event| {
         if (event.handled or event.data != .key) continue;
@@ -42,6 +47,11 @@ pub fn keys(customizer: *StatusCustomizer, ctx: *Context) void {
     }
 }
 
+/// Ends the frame. A card without its row closes, so that it takes no key while it is hidden.
+pub fn close_hidden(customizer: *StatusCustomizer) void {
+    if (!customizer.drawn) customizer.open = false;
+}
+
 /// Reads the presses at the row, then draws the open card. `template`: the format in use.
 pub fn draw(
     customizer: *StatusCustomizer,
@@ -49,6 +59,7 @@ pub fn draw(
     row_id: titan.Id,
     template: []const u8,
 ) Error!void {
+    customizer.drawn = true;
     const row = ctx.box_of(row_id) orelse return;
     customizer.read_presses(ctx, row);
     if (!customizer.open) return;
@@ -88,11 +99,11 @@ pub fn draw(
     const list = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
         .tag("status_customizer_list").flex_col().w(.grow).h(.grow).overflow_y_scroll());
     defer list.end(ctx);
-    if (try draw_zones(ctx, .parse(template))) |layout| customizer.chosen = layout;
+    if (try draw_zones(ctx, template)) |layout| customizer.chosen = layout;
 }
 
 fn card_height(ctx: *const Context) f32 {
-    const lines: f32 = @floatFromInt(zones.ITEM_COUNT + 2);
+    const lines: f32 = @floatFromInt(zones.ITEM_COUNT + 3);
     return lines * (ctx.metrics.control_height(.medium) + 2 * ctx.metrics.line / 20) +
         3 * ctx.metrics.gap(.row_gap);
 }
@@ -116,10 +127,27 @@ fn read_presses(customizer: *StatusCustomizer, ctx: *Context, row: titan.metrics
     }
 }
 
-/// One line for each item with its four zones, then Reset. The new layout after a click.
-pub fn draw_zones(ctx: *Context, layout: ZoneLayout) Error!?ZoneLayout {
+/// A note, one line for each item with its four zones, then Reset. The new layout after a click.
+/// The zones of a custom template that an edit would cut are locked: only Convert and Reset
+/// replace it.
+pub fn draw_zones(ctx: *Context, template: []const u8) Error!?ZoneLayout {
+    const layout: ZoneLayout = .parse(template);
+    const locked = zones.is_lossy_custom(template);
     var next = layout;
     var changed = false;
+    {
+        // The line keeps its height in both states: the lines below do not move.
+        const line = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+            .h(.{ .fixed = ctx.metrics.control_height(.medium) }).items_center()
+            .overflow_hidden());
+        defer line.end(ctx);
+        _ = try titan.label(ctx, @src(), if (locked) LOCKED_NOTE else ZONES_NOTE, .{
+            .tag = "status_zones_note",
+            .role = .small,
+            .color = if (locked) .text else .muted,
+            .wrap = .none,
+        });
+    }
     for (std.enums.values(StatusItem), 0..) |item, index| {
         const line = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).key(index)
             .w(.grow).items_center().gap(.xs));
@@ -143,17 +171,26 @@ pub fn draw_zones(ctx: *Context, layout: ZoneLayout) Error!?ZoneLayout {
                 .size = .medium,
                 .role = .small,
                 .on = zone == current,
+                .disabled = locked,
             }) and zone != current) {
                 next.assign(item, zone);
                 changed = true;
             }
         }
     }
+    const actions = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+        .items_center().gap(.sm));
+    defer actions.end(ctx);
+    if (locked and try titan.Button.draw(ctx, @src(), "Convert to zones", .{
+        .tag = "status_zones_convert",
+        .size = .medium,
+        .role = .small,
+    })) changed = true;
     if (try titan.Button.draw(ctx, @src(), "Reset to default", .{
         .tag = "status_zones_reset",
         .size = .medium,
         .role = .small,
-        .disabled = layout.same_row(&.default),
+        .disabled = !locked and layout.same_row(&.default),
     })) {
         next = .default;
         changed = true;

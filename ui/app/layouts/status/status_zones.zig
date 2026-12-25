@@ -200,6 +200,32 @@ pub const ZoneLayout = struct {
     }
 };
 
+/// A zone edit writes only fields and two plain fills. True: `template` holds more than that (its
+/// own text, a field argument, an unknown or a repeated field, other fills), which an edit drops.
+pub fn is_lossy_custom(template: []const u8) bool {
+    if (template.len == 0) return false;
+    var line: status_format.Line = .{};
+    line.parse(template);
+    var seen: std.EnumSet(StatusItem) = .empty;
+    var fills: u32 = 0;
+    for (line.kinds[0..line.count], line.weights[0..line.count], 0..) |kind, weight, index| {
+        switch (kind) {
+            .text => return true,
+            .space, .separator => {},
+            .fill => {
+                if (weight != 1) return true;
+                fills += 1;
+            },
+            else => {
+                const item = StatusItem.of(kind).?;
+                if (line.text(index).len > 0 or seen.contains(item)) return true;
+                seen.insert(item);
+            },
+        }
+    }
+    return fills != 2;
+}
+
 fn append(buffer: *[TEMPLATE_BYTES_MAX]u8, len: *usize, text: []const u8) void {
     @memcpy(buffer[len.*..][0..text.len], text);
     len.* += text.len;
@@ -283,6 +309,47 @@ test "status zones: one fill has no center and no fill is all left" {
     try testing.expectEqual(.right, one.zones.get(.cost));
     const none: ZoneLayout = .parse("{model} {cost}");
     try testing.expectEqual(.left, none.zones.get(.cost));
+}
+
+test "status zones: a template that a zone edit would cut is a lossy custom one" {
+    for ([_][]const u8{
+        "build {model}|{usage:wk}{fill:2}{cost}",
+        "build {model}{fill}{more}{fill}{cost}",
+        "{model}{fill}{more}{fill}{usage:wk}",
+        "{model}{fill}{model}{fill}{cost}",
+        "{model}{fill:2}{more}{fill}{cost}",
+        "{cache}{fill}{more}{fill}{cost}",
+        "{ctx%}{fill}{more}{fill}{cost}",
+        "{model}|{cost}",
+        "{model} {cost}",
+        "{model}|{more}|{usage}|{cost}",
+        "\\|{model}|{more}|{cost}",
+    }) |template| {
+        errdefer std.debug.print("template: {s}\n", .{template});
+        try testing.expect(is_lossy_custom(template));
+    }
+    for ([_][]const u8{
+        "",
+        status_format.DEFAULT,
+        "{ctx} · {cost} {fill} {more} · {model} {fill} {usage} · {branch}",
+        "{model}|{more}|{cost}",
+    }) |template| {
+        errdefer std.debug.print("template: {s}\n", .{template});
+        try testing.expect(!is_lossy_custom(template));
+    }
+}
+
+test "status zones: the template of each layout is not a lossy custom one" {
+    var buffer: [TEMPLATE_BYTES_MAX]u8 = undefined;
+    for (std.enums.values(StatusZone)) |zone| {
+        var layout: ZoneLayout = .default;
+        for (std.enums.values(StatusItem)) |item| {
+            layout.assign(item, zone);
+            try testing.expect(!is_lossy_custom(layout.write(&buffer)));
+        }
+    }
+    const custom: ZoneLayout = .parse("build {model}|{usage:wk}{fill:2}{cost}");
+    try testing.expect(!is_lossy_custom(custom.write(&buffer)));
 }
 
 test "status zones: a long fact is cut at a character" {

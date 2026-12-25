@@ -83,7 +83,7 @@ pub fn draw(setting: *Setting, ctx: *titan.Context) titan.context.Error!void {
         const lines = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .tag("sfmt_zones").flex_col().w(.grow));
         defer lines.end(ctx);
-        if (try StatusCustomizer.draw_zones(ctx, .parse(setting.value()))) |layout| {
+        if (try StatusCustomizer.draw_zones(ctx, setting.value())) |layout| {
             setting.set_zones(&layout);
         }
     }

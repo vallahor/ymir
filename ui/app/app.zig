@@ -3615,6 +3615,7 @@ pub const App = struct {
         app.sandbox_view.clear_settings(app.gpa);
         app.settings_window.reset();
         app.usage_page.shown = false;
+        app.profiler.close_other(app.current() orelse "");
         app.palette_load.cancel();
         app.palette.forget();
         app.skills.close();
@@ -4918,6 +4919,7 @@ pub const App = struct {
             }
         }
         app.status.customizer.keys(ctx);
+        defer app.status.customizer.close_hidden();
         const blocking_modal = app.page_tabs.active != null or
             app.quit_dialog.open or app.cleanup.open or
             app.end_session.open or app.held_mail.open or app.layout_dialog.open or
@@ -8576,8 +8578,8 @@ pub const App = struct {
         if (!app.usage_page.popped) app.usage_page.shown = false;
         app.palette.close();
         if (app.settings_window.popped) {
+            if (page) |target| app.settings_window.open_page(target);
             app.select_page_tab(ctx, .settings);
-            if (page) |target| app.settings_window.schema_page = target;
         } else if (page) |target| {
             app.settings_window.open_page(target);
         } else app.settings_window.open();

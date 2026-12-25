@@ -195,6 +195,15 @@ pub const ProfilerView = struct {
         ctx.refresh(@src());
     }
 
+    /// Closes the page and its tab if they show another session than `session`.
+    pub fn close_other(view: *ProfilerView, session: []const u8) void {
+        if (std.mem.eql(u8, session, view.session_id())) return;
+        view.open = false;
+        view.popped = false;
+        view.drag = .none;
+        view.fetch_wanted = false;
+    }
+
     fn session_id(view: *const ProfilerView) []const u8 {
         return view.session_bytes[0..view.session_len];
     }
