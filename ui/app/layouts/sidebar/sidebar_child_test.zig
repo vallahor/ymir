@@ -3734,6 +3734,97 @@ test "sidebar workbench v2: project profile lock, gear settings, pinned collapse
     _ = sidebar;
 }
 
+test "sidebar workbench v2: loose No Project rows keep age detail instead of permanent Cmd+N" {
+    const sidebar = @import("sidebar.zig");
+    var s = try Screen.init();
+    defer s.deinit();
+    s.app.panels.sidebar_w = 320;
+    try s.app.set_sessions(&.{
+        .{ .id = "s_proj", .title = "Main work", .status = .idle },
+        .{ .id = "s_loose", .title = "Quick note", .status = .idle },
+    });
+    try s.app.set_current("s_proj");
+    try sidebar.load_fixture(&s.app, .{
+        .now = "2026-11-22T10:00:00.000Z",
+        .projects = &.{
+            .{ .name = "ymir", .cwd = "/work/ymir" },
+            .{ .name = "scratch", .cwd = "/tmp/scratch", .loose = true },
+        },
+        .rows = &.{
+            .{ .id = "s_proj", .project = 0 },
+            .{ .id = "s_loose", .project = 1 },
+        },
+    });
+    s.app.sessions.items[0].active_s = s.app.side.now_s - 120;
+    s.app.sessions.items[1].active_s = s.app.side.now_s - 300;
+    try s.frame();
+
+    // Unpinned loose row must NOT permanently display ⌘2 when Cmd is not held; it keeps its age.
+    try T.expect(std.mem.find(u8, s.t.recorded(), "⌘1") == null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "⌘2") == null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "5m") != null);
+
+    // Pinning s_proj shows permanent ⌘1 on the pinned row only, not ⌘2 on the loose row.
+    try s.app.ui_state.pinned_sessions.append(s.app.gpa, try s.app.gpa.dupe(u8, "s_proj"));
+    try s.frame();
+    try T.expect(std.mem.find(u8, s.t.recorded(), "⌘1") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "⌘2") == null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "5m") != null);
+
+    // Holding Cmd reveals jump hints on unpinned rows too.
+    s.app.side.cmd_held = true;
+    try s.frame();
+    try T.expect(std.mem.find(u8, s.t.recorded(), "⌘2") != null);
+}
+
+test "sidebar workbench v2: large diffs and 2x scale preserve title room without row overflow" {
+    const sidebar = @import("sidebar.zig");
+    for ([_]struct { scale: f32, width: f32 }{
+        .{ .scale = 1, .width = 220 },
+        .{ .scale = 2, .width = 240 },
+    }) |case| {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.panels.sidebar_w = case.width;
+        try app.set_sessions(&.{
+            .{ .id = "s_big", .title = "Important session title", .status = .running },
+        });
+        try app.set_current("s_big");
+        try sidebar.load_fixture(&app, .{
+            .now = "2026-11-22T10:00:00.000Z",
+            .projects = &.{
+                .{ .name = "ymir-workbench", .cwd = "/work/ymir" },
+            },
+            .rows = &.{
+                .{ .id = "s_big", .project = 0 },
+            },
+        });
+        app.sessions.items[0].active_s = app.side.now_s - 60;
+        try app.ui_state.pinned_sessions.append(app.gpa, try app.gpa.dupe(u8, "s_big"));
+        app.side.set_session_meta("s_big", "Neon-High", 999999, 888888);
+
+        const ctx = try titan.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, case.scale));
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+
+        const row_id = ctx.find_tag("session_0") orelse return error.MissingRow;
+        const row_box = ctx.box_of(row_id) orelse return error.MissingRowBox;
+        var saw_title = false;
+        for (ctx.commands.items) |cmd| {
+            if (cmd.z != 0) continue;
+            if (!row_box.contains(cmd.box.center())) continue;
+            try T.expect(cmd.box.x + cmd.box.width <= row_box.x + row_box.width + 1);
+            if (cmd.kind == .text) {
+                const txt = ctx.event_text(cmd.kind.text.text);
+                if (std.mem.startsWith(u8, txt, "Imp")) saw_title = true;
+            }
+        }
+        try T.expect(saw_title);
+    }
+}
+
 /// The icons in the row `tag`, in draw order.
 fn header_icons(
     s: *Screen,

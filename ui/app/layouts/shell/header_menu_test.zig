@@ -499,6 +499,7 @@ test "header: empty or unmatched project_root does not inherit projects[0] metad
                 .{ .id = "s_0", .project = 0 },
             },
         });
+        app.side.projects[0].set_profile("secret-vault", true);
 
         const ctx = try titan.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
@@ -510,6 +511,8 @@ test "header: empty or unmatched project_root does not inherit projects[0] metad
             ctx.find_tag("crumb_project") orelse return error.MissingCrumbProject,
         ).?;
         try testing.expect(ctx.find_tag("crumb_project_branch") == null);
+        try testing.expect(ctx.find_tag("hdr_profile_lock") == null);
+        try testing.expect(std.mem.find(u8, t.recorded(), "secret-vault") == null);
         var saw_other = false;
         for (ctx.commands.items) |cmd| {
             if (cmd.kind != .text or !proj_box.contains(cmd.box.center())) continue;
@@ -540,10 +543,13 @@ test "header: empty or unmatched project_root does not inherit projects[0] metad
 test "header: codemode expand popover toggles defaults and profile lock badge renders" {
     var app: App = .init(gpa);
     defer app.deinit();
+    app.set_project("ymir");
+    app.set_project_root("/work/ymir");
     try app.set_sessions(&.{
         .{ .id = "s_0", .title = "Workbench v2", .status = .idle },
     });
     try app.set_current("s_0");
+    app.side.projects[0].cwd.set("/work/ymir");
     app.side.projects[0].set_profile("work-vault", true);
 
     const ctx = try titan.Context.create(gpa, .{});

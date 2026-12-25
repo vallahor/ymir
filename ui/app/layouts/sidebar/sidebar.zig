@@ -376,6 +376,8 @@ pub const SessionLine = struct {
     index: u32,
     /// A pinned or No Project row names its project.
     show_project: bool,
+    /// True only for rows drawn in the Pinned section (permanent ⌘1–⌘9 hints).
+    pinned: bool = false,
     /// 1-based Cmd+N jump number in drawn order.
     jump_n: u32 = 0,
     /// True when a waiting/failed reason second line is shown.
@@ -1808,6 +1810,7 @@ fn add_session(
     arena: std.mem.Allocator,
     index: u32,
     show_project: bool,
+    pinned: bool,
     card: bool,
     jump_n: *u32,
 ) std.mem.Allocator.Error!void {
@@ -1826,6 +1829,7 @@ fn add_session(
         .line = .{ .session = .{
             .index = index,
             .show_project = show_project,
+            .pinned = pinned,
             .jump_n = jump_n.*,
             .has_reason = has_reason,
         } },
@@ -2046,7 +2050,7 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
         if (!side.pinned_collapsed) {
             for (planned.pins) |ref| {
                 const s_idx = project_indices[ref.project].items[ref.session];
-                try add_session(app, arena, s_idx, true, false, &jump_n);
+                try add_session(app, arena, s_idx, true, true, false, &jump_n);
             }
             if (pins_failed) try side.add(app.gpa, .{ .line = .{ .more = .{
                 .project = 0,
@@ -2095,7 +2099,7 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
         } }, .card = card });
         for (prow.rows) |slot| {
             const s_idx = idxs[slot];
-            try add_session(app, arena, s_idx, false, card, &jump_n);
+            try add_session(app, arena, s_idx, false, false, card, &jump_n);
         }
         const next = !prow.folded and !side.active_only and side.filter == .all and
             st.paging.cursor() != null;
@@ -2135,7 +2139,7 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
         });
         for (planned.loose.rows) |ref| {
             const s_idx = project_indices[ref.project].items[ref.session];
-            try add_session(app, arena, s_idx, true, card, &jump_n);
+            try add_session(app, arena, s_idx, true, false, card, &jump_n);
         }
         if (planned.loose.more > 0 or (!folded and side.loose_shown > 0)) {
             try side.add(app.gpa, .{
@@ -4801,8 +4805,12 @@ fn draw_session_body(
     const gap: f32 = @floatFromInt(ctx.metrics.space(.row_gap));
     const inset = if (card and ctx.metrics.unit == .pixel) sizes.card_pad * 2 else 0;
     const cell_gap = if (ctx.metrics.unit == .cell and left > 0) gap else 0;
-    const min_title: f32 = 64;
-    const pinned_slot = ctx.metrics.unit == .pixel and session.show_project and
+    const min_title: f32 = ctx.metrics.px(64, 8);
+    const pill_pad: f32 = if (ctx.metrics.unit == .pixel)
+        @floatFromInt(@max(ctx.metrics.space(.sm), ctx.metrics.border(.thin)) * 2)
+    else
+        0;
+    const pinned_slot = ctx.metrics.unit == .pixel and session.pinned and
         session.jump_n > 0 and session.jump_n <= 9;
     const cmd_jump = (app.side.cmd_held or pinned_slot) and
         session.jump_n > 0 and session.jump_n <= 9;
@@ -4811,23 +4819,13 @@ fn draw_session_body(
     const show_detail = ctx.metrics.unit != .pixel or cmd_jump or
         base_room - detail_width - gap >= min_title;
     var room = if (show_detail) base_room - detail_width - gap else base_room;
-    const s_meta = app.side.session_meta_of(session_id);
-    const show_dot = ctx.metrics.unit == .pixel and
-        (status == .running or status == .unread or status == .failed);
-    if (show_dot) room -= 8 + gap;
-    if (ctx.metrics.unit == .pixel) {
-        if (s_meta) |meta| {
-            if (meta.model().len > 0) room -= ctx.text_size(.small, meta.model()).width + gap;
-            if (meta.diff_add > 0 or meta.diff_del > 0) room -= 48 + gap;
-        }
-    }
     var fold_buf: [TAG_BYTES_MAX]u8 = undefined;
     const arrow = kit.Chevron.icon_of(!is_subagents_collapsed(app, index));
     const fold_text = if (count > 0)
         std.mem.print(&fold_buf, "{s} {d}", .{ arrow.glyph(), count }) catch unreachable
     else
         "";
-    if (count > 0) room -= ctx.text_size(.small, fold_text).width + gap;
+    if (count > 0) room -= ctx.text_size(.small, fold_text).width + pill_pad + gap;
     const held_mail = app.sessions.items[index].held_mail;
     var held_buf: [TAG_BYTES_MAX]u8 = undefined;
     const held_text = if (held_mail == 1)
@@ -4837,14 +4835,23 @@ fn draw_session_body(
     else
         "";
     if (held_mail > 0) room -= sizes.icon_tile + gap;
+    const dot_side = ctx.metrics.px(6, 1);
+    const dot_w = dot_side + gap;
+    const show_dot = ctx.metrics.unit == .pixel and
+        (status == .running or status == .unread or status == .failed) and
+        room - dot_w >= min_title;
+    if (show_dot) room -= dot_w;
     var project_buffer: [TEXT_BYTES_MAX]u8 = undefined;
     var project_text: []const u8 = "";
     if (session.show_project) {
         const entry = app.sessions.items[index];
-        const quarter = frame.width / 4;
+        const quarter = @max(@as(f32, 0), frame.width / 4 - pill_pad);
         const name = project_name(app, entry.project);
         const candidate = fit_text(ctx, .small, name, quarter, &project_buffer);
-        const proj_w = if (candidate.len > 0) ctx.text_size(.small, candidate).width + gap else 0;
+        const proj_w = if (candidate.len > 0)
+            ctx.text_size(.small, candidate).width + pill_pad + gap
+        else
+            0;
         if (candidate.len > 0 and (ctx.metrics.unit != .pixel or room - proj_w >= min_title)) {
             project_text = candidate;
             room -= proj_w;
@@ -4855,12 +4862,12 @@ fn draw_session_body(
     const branch_raw = if (alt_peek) session_branch_label(app, index, &branch_raw_buf) else "";
     var branch_fit_buf: [TEXT_BYTES_MAX]u8 = undefined;
     const branch_pad: f32 = if (ctx.metrics.unit == .pixel)
-        @as(f32, @floatFromInt(ctx.metrics.space(.md) * 2))
+        @floatFromInt(@max(ctx.metrics.space(.md), ctx.metrics.border(.thin)) * 2)
     else
         0;
-    const min_branch_title: f32 = if (ctx.metrics.unit == .pixel) 44 else 4;
+    const min_branch_title: f32 = ctx.metrics.px(44, 4);
     const branch_avail = @max(@as(f32, 0), room - min_branch_title - branch_pad - gap);
-    const branch_max = @min(@as(f32, 110), branch_avail);
+    const branch_max = @min(ctx.metrics.px(110, 14), branch_avail);
     const branch_badge = if (branch_raw.len > 0 and branch_max > 0)
         fit_text(ctx, .small, branch_raw, branch_max, &branch_fit_buf)
     else
@@ -4873,7 +4880,7 @@ fn draw_session_body(
         (ctx.metrics.unit != .pixel or room - branch_w >= min_branch_title);
     if (show_branch) room -= branch_w;
     const assoc_pad: f32 = if (ctx.metrics.unit == .pixel)
-        @as(f32, @floatFromInt(ctx.metrics.space(.md) * 2))
+        @floatFromInt(@max(ctx.metrics.space(.md), ctx.metrics.border(.thin)) * 2)
     else
         0;
     const assoc_w: f32 = if (assoc_chip.len > 0)
@@ -4883,9 +4890,42 @@ fn draw_session_body(
     const show_assoc = assoc_chip.len > 0 and
         (ctx.metrics.unit != .pixel or room - assoc_w >= min_title);
     if (show_assoc) room -= assoc_w;
+    const s_meta = app.side.session_meta_of(session_id);
+    const model_text: []const u8 = if (ctx.metrics.unit == .pixel and s_meta != null)
+        s_meta.?.model()
+    else
+        "";
+    const model_w: f32 = if (model_text.len > 0)
+        ctx.text_size(.small, model_text).width + gap
+    else
+        0;
+    const show_model = model_text.len > 0 and room - model_w >= min_title;
+    if (show_model) room -= model_w;
+    var add_buf: [16]u8 = undefined;
+    var del_buf: [16]u8 = undefined;
+    const add_str: []const u8 = if (ctx.metrics.unit == .pixel and s_meta != null and
+        s_meta.?.diff_add > 0)
+        std.mem.print(&add_buf, "+{d}", .{s_meta.?.diff_add}) catch ""
+    else
+        "";
+    const del_str: []const u8 = if (ctx.metrics.unit == .pixel and s_meta != null and
+        s_meta.?.diff_del > 0)
+        std.mem.print(&del_buf, "-{d}", .{s_meta.?.diff_del}) catch ""
+    else
+        "";
+    const diff_gap: f32 = if (add_str.len > 0 and del_str.len > 0)
+        @floatFromInt(ctx.metrics.space(.xs))
+    else
+        0;
+    const diff_text_w: f32 = (if (add_str.len > 0) ctx.text_size(.small, add_str).width else 0) +
+        diff_gap +
+        (if (del_str.len > 0) ctx.text_size(.small, del_str).width else 0);
+    const diff_w: f32 = if (diff_text_w > 0) diff_text_w + gap else 0;
+    const show_diff = diff_text_w > 0 and room - diff_w >= min_title;
+    if (show_diff) room -= diff_w;
+    const title_room = @max(@as(f32, 0), room);
     var title_buffer: [TEXT_BYTES_MAX]u8 = undefined;
-    const shown = fit_text(ctx, .medium, title_or_id, room, &title_buffer);
-
+    const shown = fit_text(ctx, .medium, title_or_id, title_room, &title_buffer);
     const title_box_id = try ctx.make_id(@src(), .{ .text = session_id });
     if (renaming) {
         try side_rename_field(app, ctx, session_id);
@@ -4896,7 +4936,13 @@ fn draw_session_body(
         var reason_fit_buf: [TEXT_BYTES_MAX]u8 = undefined;
         if (reason.len > 0) {
             const first_nl = std.mem.indexOfScalar(u8, reason, '\n') orelse reason.len;
-            const shown_reason = fit_text(ctx, .small, reason[0..first_nl], room, &reason_fit_buf);
+            const shown_reason = fit_text(
+                ctx,
+                .small,
+                reason[0..first_nl],
+                title_room,
+                &reason_fit_buf,
+            );
             try inner.lower(
                 ctx,
                 div().with_id(title_box_id).flex_col().w(.grow).overflow_x_hidden().child(title)
@@ -4921,7 +4967,6 @@ fn draw_session_body(
     }
     if (show_dot) {
         const tokens = titan.themes.tokens_of(&ctx.options.theme);
-        const dot_side = ctx.metrics.px(6, 1);
         const dot_col = switch (status) {
             .running => tokens.accent,
             .unread => tokens.success,
@@ -4936,35 +4981,21 @@ fn draw_session_body(
             .w(.{ .fixed = dot_side }).h(.{ .fixed = dot_side }).rounded(.pill)
             .bg(.accent).fill_override(dot_col));
     }
-    if (ctx.metrics.unit == .pixel) {
-        if (s_meta) |meta| {
-            if (meta.model().len > 0) {
-                try inner.lower(ctx, elements.text(meta.model()).text_role(.small)
-                    .text_color(.accent_text).whitespace_nowrap());
-            }
-            if (meta.diff_add > 0 or meta.diff_del > 0) {
-                var add_buf: [16]u8 = undefined;
-                var del_buf: [16]u8 = undefined;
-                const add_str = if (meta.diff_add > 0)
-                    std.mem.print(&add_buf, "+{d}", .{meta.diff_add}) catch ""
-                else
-                    "";
-                const del_str = if (meta.diff_del > 0)
-                    std.mem.print(&del_buf, "-{d}", .{meta.diff_del}) catch ""
-                else
-                    "";
-                var diff_box = div().flex_row().items_center().gap(.xs);
-                if (add_str.len > 0) {
-                    _ = diff_box.child(elements.text(add_str).text_role(.small)
-                        .text_color(.success).whitespace_nowrap());
-                }
-                if (del_str.len > 0) {
-                    _ = diff_box.child(elements.text(del_str).text_role(.small)
-                        .text_color(.danger).whitespace_nowrap());
-                }
-                try inner.lower(ctx, diff_box);
-            }
+    if (show_model) {
+        try inner.lower(ctx, elements.text(model_text).text_role(.small)
+            .text_color(.accent_text).whitespace_nowrap());
+    }
+    if (show_diff) {
+        var diff_box = div().flex_row().items_center().gap(.xs);
+        if (add_str.len > 0) {
+            _ = diff_box.child(elements.text(add_str).text_role(.small)
+                .text_color(.success).whitespace_nowrap());
         }
+        if (del_str.len > 0) {
+            _ = diff_box.child(elements.text(del_str).text_role(.small)
+                .text_color(.danger).whitespace_nowrap());
+        }
+        try inner.lower(ctx, diff_box);
     }
     if (show_assoc) {
         var assoc_tag_buf: [TAG_BYTES_MAX]u8 = undefined;

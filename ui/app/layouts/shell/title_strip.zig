@@ -522,15 +522,13 @@ const ProjectProfileInfo = struct {
 
 fn active_project_profile(app: *const App) ProjectProfileInfo {
     const root = app.project_root();
-    const count = @max(@as(u8, 1), app.side.project_count);
-    for (0..count) |i| {
-        const proj = &app.side.projects[i];
-        if (root.len > 0 and std.mem.eql(u8, proj.cwd.get(), root)) {
+    if (root.len == 0) return .{};
+    for (app.side.projects[0..app.side.project_count]) |*proj| {
+        if (std.mem.eql(u8, proj.cwd.get(), root)) {
             return .{ .name = proj.profile_name.get(), .strict = proj.strict_isolation };
         }
     }
-    const first = &app.side.projects[0];
-    return .{ .name = first.profile_name.get(), .strict = first.strict_isolation };
+    return .{};
 }
 
 fn draw_cm_expand_popover(ctx: *Context, cm: *CmExpandState) Error!void {
