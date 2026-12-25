@@ -2270,10 +2270,10 @@ pub fn run_pipeline(
             result.fault = .{ .unknown_operator = .{ .column = bad.column, .op = bad.op } };
             return result;
         }
-        var re_cache: RegexCache = .empty;
+        var where_cache: WhereCache = .{};
         for (raw_rows) |row| {
             // `find_unknown_operator` checked every operator above.
-            const matched = eval_where(arena, row, w.object, &re_cache, 0) catch unreachable;
+            const matched = eval_where(arena, row, w.object, &where_cache, 0) catch unreachable;
             if (matched) try filtered.append(arena, row);
         }
         // If an exact single-segment `where={key="<seg>"}` matched 0 rows on a
@@ -2281,7 +2281,8 @@ pub fn run_pipeline(
         // `server.port`), fall back to segment-boundary matching on `key`.
         if (filtered.items.len == 0 and raw_rows.len > 0 and has_single_segment_key_eq(w.object)) {
             for (raw_rows) |row| {
-                const matched = eval_where_key_segment(arena, row, w.object, &re_cache, 0) catch false;
+                const matched =
+                    eval_where_key_segment(arena, row, w.object, &where_cache, 0) catch false;
                 if (matched) try filtered.append(arena, row);
             }
         }
@@ -2555,6 +2556,13 @@ fn string_array(arena: Allocator, items: []const []const u8) Allocator.Error!Jso
 const WhereError = error{UnknownOperator};
 const WhereLogic = enum { any, not };
 const RegexCache = std.StringHashMapUnmanaged(?*regex.Matcher);
+const StringSet = std.StringHashMapUnmanaged(void);
+const InSetKey = struct { ptr: usize, len: usize };
+const InSetCache = std.AutoHashMapUnmanaged(InSetKey, ?*const StringSet);
+const WhereCache = struct {
+    regexes: RegexCache = .empty,
+    in_sets: InSetCache = .empty,
+};
 
 const OperatorFault = struct { column: []const u8, op: []const u8 };
 
@@ -2609,7 +2617,7 @@ fn eval_where(
     arena: ?Allocator,
     row: Row,
     where_obj: std.json.ObjectMap,
-    re_cache: ?*RegexCache,
+    where_cache: ?*WhereCache,
     depth: u8,
 ) WhereError!bool {
     const depth_max: u8 = 8;
@@ -2624,7 +2632,9 @@ fn eval_where(
                     if (pred == .array) {
                         var matched = false;
                         for (pred.array.items) |sub| {
-                            if (sub == .object and try eval_where(arena, row, sub.object, re_cache, depth + 1)) {
+                            if (sub == .object and
+                                try eval_where(arena, row, sub.object, where_cache, depth + 1))
+                            {
                                 matched = true;
                                 break;
                             }
@@ -2634,7 +2644,9 @@ fn eval_where(
                     continue;
                 },
                 .not => {
-                    if (pred == .object and try eval_where(arena, row, pred.object, re_cache, depth + 1)) {
+                    if (pred == .object and
+                        try eval_where(arena, row, pred.object, where_cache, depth + 1))
+                    {
                         return false;
                     }
                     continue;
@@ -2642,7 +2654,7 @@ fn eval_where(
             }
         }
         const cell = row.get(field) orelse .null;
-        if (!try eval_pred(arena, cell, pred, re_cache)) return false;
+        if (!try eval_pred(arena, cell, pred, where_cache)) return false;
     }
     return true;
 }
@@ -2665,7 +2677,7 @@ fn eval_where_key_segment(
     arena: ?Allocator,
     row: Row,
     where_obj: std.json.ObjectMap,
-    re_cache: ?*RegexCache,
+    where_cache: ?*WhereCache,
     depth: u8,
 ) WhereError!bool {
     const depth_max: u8 = 8;
@@ -2680,7 +2692,13 @@ fn eval_where_key_segment(
                     if (pred == .array) {
                         var matched = false;
                         for (pred.array.items) |sub| {
-                            if (sub == .object and try eval_where_key_segment(arena, row, sub.object, re_cache, depth + 1)) {
+                            if (sub == .object and try eval_where_key_segment(
+                                arena,
+                                row,
+                                sub.object,
+                                where_cache,
+                                depth + 1,
+                            )) {
                                 matched = true;
                                 break;
                             }
@@ -2690,7 +2708,13 @@ fn eval_where_key_segment(
                     continue;
                 },
                 .not => {
-                    if (pred == .object and try eval_where_key_segment(arena, row, pred.object, re_cache, depth + 1)) {
+                    if (pred == .object and try eval_where_key_segment(
+                        arena,
+                        row,
+                        pred.object,
+                        where_cache,
+                        depth + 1,
+                    )) {
                         return false;
                     }
                     continue;
@@ -2703,7 +2727,7 @@ fn eval_where_key_segment(
             if (!key_has_segment(ks, pred.string)) return false;
             continue;
         }
-        if (!try eval_pred(arena, cell, pred, re_cache)) return false;
+        if (!try eval_pred(arena, cell, pred, where_cache)) return false;
     }
     return true;
 }
@@ -2712,17 +2736,17 @@ fn eval_pred(
     arena: ?Allocator,
     cell: CellValue,
     pred: JsonValue,
-    re_cache: ?*RegexCache,
+    where_cache: ?*WhereCache,
 ) WhereError!bool {
     switch (pred) {
-        .array => |arr| return eval_in(cell, arr.items),
+        .array => |arr| return eval_in_cached(arena, cell, arr.items, where_cache),
         .object => |ops| {
             var it = ops.iterator();
             while (it.next()) |op_entry| {
                 const op = std.meta.stringToEnum(WhereOp, op_entry.key_ptr.*) orelse
                     return error.UnknownOperator;
                 const val = op_entry.value_ptr.*;
-                if (!eval_op(arena, cell, op, val, re_cache)) return false;
+                if (!eval_op(arena, cell, op, val, where_cache)) return false;
             }
             return true;
         },
@@ -2760,11 +2784,11 @@ fn eval_file_regex(
     arena_opt: ?Allocator,
     cell: CellValue,
     val: JsonValue,
-    re_cache: ?*RegexCache,
+    where_cache: ?*WhereCache,
 ) ?bool {
     if (val != .string) return false;
     const arena = arena_opt orelse return null;
-    const cache = re_cache orelse return null;
+    const cache = if (where_cache) |wc| &wc.regexes else return null;
     const s = cell_as_str(cell) orelse return false;
     const gop = cache.getOrPut(arena, val.string) catch return false;
     if (!gop.found_existing) {
@@ -2785,17 +2809,17 @@ fn eval_op(
     cell: CellValue,
     op: WhereOp,
     val: JsonValue,
-    re_cache: ?*RegexCache,
+    where_cache: ?*WhereCache,
 ) bool {
     return switch (op) {
         .eq => cell_equals_json(cell, val),
         .ne => !cell_equals_json(cell, val),
         .in, .one_of, .any_of => if (val == .array)
-            eval_in(cell, val.array.items)
+            eval_in_cached(arena, cell, val.array.items, where_cache)
         else
             cell_equals_json(cell, val),
         .not_in => if (val == .array)
-            !eval_in(cell, val.array.items)
+            !eval_in_cached(arena, cell, val.array.items, where_cache)
         else
             !cell_equals_json(cell, val),
         .contains => match_str_or_array(cell, val, .contains),
@@ -2829,8 +2853,8 @@ fn eval_op(
             const hi = compare_cell_json(cell, val.array.items[1]) orelse break :blk false;
             break :blk (lo == .gt or lo == .eq) and (hi == .lt or hi == .eq);
         },
-        .match => eval_file_regex(arena, cell, val, re_cache) orelse true,
-        .not_match => if (eval_file_regex(arena, cell, val, re_cache)) |m| !m else true,
+        .match => eval_file_regex(arena, cell, val, where_cache) orelse true,
+        .not_match => if (eval_file_regex(arena, cell, val, where_cache)) |m| !m else true,
     };
 }
 
@@ -2904,6 +2928,47 @@ test "file_query: where takes prefix, suffix and like next to starts_with and en
     try std.testing.expect(!like_match("_", ""));
     try std.testing.expect(like_match("a%a%a", "aaa"));
     try std.testing.expect(!like_match("a%a%a", "aa"));
+}
+
+fn eval_in_cached(
+    arena_opt: ?Allocator,
+    cell: CellValue,
+    items: []const JsonValue,
+    where_cache: ?*WhereCache,
+) bool {
+    const hash_min: usize = 8;
+    if (items.len < hash_min or cell != .string) return eval_in(cell, items);
+    const arena = arena_opt orelse return eval_in(cell, items);
+    const wc = where_cache orelse return eval_in(cell, items);
+    const key: InSetKey = .{ .ptr = @intFromPtr(items.ptr), .len = items.len };
+    const gop = wc.in_sets.getOrPut(arena, key) catch return eval_in(cell, items);
+    if (!gop.found_existing) {
+        var all_strings = true;
+        for (items) |item| {
+            if (item != .string) {
+                all_strings = false;
+                break;
+            }
+        }
+        if (!all_strings) {
+            gop.value_ptr.* = null;
+        } else {
+            const set = arena.create(StringSet) catch {
+                gop.value_ptr.* = null;
+                return eval_in(cell, items);
+            };
+            set.* = .empty;
+            const cap: u32 = @intCast(@min(items.len, std.math.maxInt(u32)));
+            set.ensureTotalCapacity(arena, cap) catch {
+                gop.value_ptr.* = null;
+                return eval_in(cell, items);
+            };
+            for (items) |item| set.putAssumeCapacity(item.string, {});
+            gop.value_ptr.* = set;
+        }
+    }
+    if (gop.value_ptr.*) |set| return set.contains(cell.string);
+    return eval_in(cell, items);
 }
 
 fn eval_in(cell: CellValue, items: []const JsonValue) bool {
@@ -3802,6 +3867,34 @@ test "file_query: ge, gte, le, lte, one_of, any_of operator parity" {
     try arr.append(std.testing.allocator, .{ .integer = 10 });
     try std.testing.expect(eval_op(null, cell, .one_of, .{ .array = arr }, null));
     try std.testing.expect(eval_op(null, cell, .any_of, .{ .array = arr }, null));
+}
+test "file_query: WhereCache hashes large string one_of and falls back on mixed arrays" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var names: std.json.Array = .empty;
+    for (0..32) |i| {
+        const s = try std.fmt.allocPrint(arena, "Type{d}", .{i});
+        try names.append(arena, .{ .string = s });
+    }
+    var wc: WhereCache = .{};
+    try testing.expect(eval_op(arena, .{ .string = "Type0" }, .one_of, .{ .array = names }, &wc));
+    try testing.expect(eval_op(arena, .{ .string = "Type31" }, .one_of, .{ .array = names }, &wc));
+    try testing.expect(!eval_op(arena, .{ .string = "Type32" }, .one_of, .{ .array = names }, &wc));
+    try testing.expect(eval_op(arena, .{ .string = "Type32" }, .not_in, .{ .array = names }, &wc));
+    try testing.expectEqual(@as(usize, 1), wc.in_sets.count());
+
+    var mixed: std.json.Array = .empty;
+    for (0..10) |i| {
+        const s = try std.fmt.allocPrint(arena, "Item{d}", .{i});
+        try mixed.append(arena, .{ .string = s });
+    }
+    try mixed.append(arena, .{ .integer = 42 });
+    try testing.expect(eval_op(arena, .{ .string = "42" }, .one_of, .{ .array = mixed }, &wc));
+    try testing.expect(eval_op(arena, .{ .string = "Item5" }, .one_of, .{ .array = mixed }, &wc));
+    try testing.expect(!eval_op(arena, .{ .string = "99" }, .one_of, .{ .array = mixed }, &wc));
 }
 
 test "file_query: _rows_limit decouples Lua rows from compact text cap" {
