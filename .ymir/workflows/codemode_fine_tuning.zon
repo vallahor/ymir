@@ -299,8 +299,13 @@
                 \\   `zig build diff_lint -Dbase=<base>` (0 fail / 0 review).
                 \\6. If `.ymir/prompts/*.zon` changed, note `prompts trust` requirement.
                 \\   Commit cleanly (ASD-STE100 message) on the worktree branch before done{}.
+                \\7. BLUE-TEAM REWORK MODE (when Feedback is non-empty): read ALL findings,
+                \\   failed scripts, and error messages first (P1205: group by root cause; fix
+                \\   Zig runtime/text mismatches before touching prompt wording), add failing
+                \\   regression test(s) for each valid blocker, fix surgically, re-verify, and
+                \\   commit cleanly before done{}.
             ,
-            .task = "Implement all locked Bucket 1/2/3 changes and regression tests for:\n{task}\n\nLocked spec:\n{stage.probe_score}\n\nFeedback (if rework):\n{feedback}",
+            .task = "Implement all locked Bucket 1/2/3 changes (or fix all blue-team rework findings) for:\n{task}\n\nLocked spec:\n{stage.probe_score}\n\nFeedback (if rework):\n{feedback}",
             .on_ok = "red_team",
             .on_fail = "block",
         },
@@ -328,31 +333,7 @@
             ,
             .task = "Red-team audit the fine-tuning diff against runtime, checker, and lint rules for:\n{task}",
             .on_ok = "verify_check",
-            .on_fail = "blue_team",
-        },
-        .{
-            .id = "blue_team",
-            .kind = .agent,
-            .role = .fix,
-            .of = "implement",
-            .worktree = true,
-            .effort = .high,
-            .skills = .{ "zig-lang", "codemode-style" },
-            .instructions =
-                \\PHASE 3C — BLUE-TEAM FIX & REGRESSION HARDENING.
-                \\1. Read ALL findings, failed scripts, and error messages from feedback first
-                \\   (P1205: group by root cause; fix runtime/text mismatches in Zig before
-                \\   touching prompt wording).
-                \\2. Write failing regression test(s) reproducing each valid blocker/failure.
-                \\3. Apply minimal surgical root-cause patches (<= 100B lines, 0 Lua tostring,
-                \\   0 local paths, 0 leaks, SKILL.md & .ymir/prompts/*.zon synced).
-                \\4. Re-run `zig fmt --check`, `zig build check -Dui=none`, focused unit tests,
-                \\   and `zig build diff_lint -Dbase=<base>`, then commit cleanly before done{}.
-            ,
-            .task = "Fix all red-team / check / eval / bench / review findings for:\n{task}\n\nLatest feedback:\n{feedback}\n\nPrevious stage output:\n{prev}",
-            .next = "ctx.runs.implement = ctx.runs.implement or ctx.runs.blue_team",
-            .on_ok = "verify_check",
-            .on_fail = "block",
+            .on_fail = "implement",
         },
         .{
             .id = "verify_check",
@@ -360,7 +341,7 @@
             .of = "implement",
             .validate = "result.status == 'passed'",
             .on_ok = "eval_gate",
-            .on_fail = "blue_team",
+            .on_fail = "implement",
         },
         .{
             .id = "eval_gate",
@@ -394,7 +375,7 @@
             ,
             .task = "Run full Phase 4B verification ladder and live codemode_eval suites for:\n{task}",
             .on_ok = "natural_real",
-            .on_fail = "blue_team",
+            .on_fail = "implement",
         },
         .{
             .id = "natural_real",
@@ -419,7 +400,7 @@
             ,
             .task = "Run/audit natural human-style real tasks and full transcripts for:\n{task}\n\nEval gate summary:\n{stage.eval_gate}",
             .on_ok = "replay_peer_bench",
-            .on_fail = "blue_team",
+            .on_fail = "implement",
         },
         .{
             .id = "replay_peer_bench",
@@ -454,7 +435,7 @@
             ,
             .task = "Run replay suite and final peer bench in Debug (Opus 5.5 high) and audit transcripts for:\n{task}\n\nPrior gates:\n{stage.eval_gate}\n\nNatural audit:\n{stage.natural_real}",
             .on_ok = "final_review",
-            .on_fail = "blue_team",
+            .on_fail = "implement",
         },
         .{
             .id = "final_review",
@@ -476,7 +457,7 @@
             ,
             .task = "Independent final diff review and merge-readiness sign-off for:\n{task}\n\nBench & replay metrics:\n{stage.replay_peer_bench}",
             .on_ok = "done",
-            .on_fail = "blue_team",
+            .on_fail = "implement",
         },
     },
 }
