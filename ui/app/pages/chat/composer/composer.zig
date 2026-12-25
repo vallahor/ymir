@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const markdown = titan.markdown;
+const inline_chip = @import("inline_chip.zig");
 const mention_file = @import("mention.zig");
 const Images = @import("../../../services/Images.zig");
 const wire = ymir_client.wire;
@@ -109,11 +110,6 @@ pub const ChipTarget = struct {
     hovered: bool = false,
     pressed: bool = false,
     ring: bool = false,
-
-    /// The accent text is too low on the stronger accent tint under the pointer.
-    fn ink(chip: ChipTarget) titan.command.ColorToken {
-        return if (chip.hovered or chip.pressed) .strong else .accent_text;
-    }
 };
 
 pub const ActivatedChip = struct {
@@ -1066,11 +1062,10 @@ pub const Composer = struct {
             composer.remove_image = .{ .id = button, .image = resolved_image, .start = start };
             break :hit button;
         } else null;
-        try Images.draw_chip(ctx, id, Images.chip_label(chip), .{
+        try inline_chip.draw(ctx, id, Images.chip_label(chip), .{
             .remove = remove,
-            .pitch = @max(ctx.metrics.chat.body_line, ctx.label_size(kind, " ").height),
             .advance = ctx.text_size(kind.role, chip).width,
-            .ink = .accent_text,
+            .kind = .image,
         });
         return true;
     }
@@ -1184,62 +1179,55 @@ pub const Composer = struct {
         cite_width_max: f32,
     ) titan.context.Error!bool {
         if (ctx.metrics.unit != .pixel) return false;
-        const pitch = @max(ctx.metrics.chat.body_line, ctx.label_size(kind, " ").height);
         if (composer.tokens.info_of(chip)) |info| {
             const natural = ctx.text_size(kind.role, chip).width;
             const advance = if (info.kind == .quote) @min(natural, cite_width_max) else natural;
-            const look: Images.ChipLook = switch (info.kind) {
+            const chip_kind = inline_chip.kind_of(info.kind);
+            const look: inline_chip.Look = switch (info.kind) {
                 .quote, .subagent => .{
-                    .pitch = pitch,
                     .advance = advance,
-                    .ink = .accent_text,
+                    .kind = chip_kind,
                     .icon = .message_square,
                     .file_icon = null,
                 },
                 .workflow => .{
-                    .pitch = pitch,
                     .advance = advance,
-                    .ink = .accent_text,
+                    .kind = chip_kind,
                     .icon = .layers_2,
                     .file_icon = null,
                 },
                 .secret => .{
-                    .pitch = pitch,
                     .advance = advance,
-                    .ink = .accent_text,
+                    .kind = chip_kind,
                     .icon = .lock,
                     .file_icon = null,
                 },
                 .symbol => .{
-                    .pitch = pitch,
                     .advance = advance,
-                    .ink = .accent_text,
+                    .kind = chip_kind,
                     .icon = .at_sign,
                     .file_icon = null,
                 },
                 .diff, .file => .{
-                    .pitch = pitch,
                     .advance = advance,
-                    .ink = .accent_text,
+                    .kind = chip_kind,
                     .file_icon = if (info.path.len > 0) .from_path(info.path) else .default,
                 },
                 .image => .{
-                    .pitch = pitch,
                     .advance = advance,
-                    .ink = .accent_text,
+                    .kind = chip_kind,
                     .file_icon = .image,
                 },
                 .paste, .text => .{
-                    .pitch = pitch,
                     .advance = advance,
-                    .ink = .accent_text,
+                    .kind = chip_kind,
                     .icon = .file,
                     .file_icon = null,
                 },
             };
             const label = mention_file.chip_label(chip);
             if (advance == natural) {
-                try Images.draw_chip(ctx, id, label, look);
+                try inline_chip.draw(ctx, id, label, look);
                 return true;
             }
             // The capped cite keeps the room of its icon and its end; the label takes the rest.
@@ -1247,7 +1235,7 @@ pub const Composer = struct {
                 ctx.text_size(kind.role, mention_file.TOK_END).width;
             var cut_buffer: [mention_file.LABEL_BYTES_MAX + Picker.ELLIPSIS.len]u8 = undefined;
             const shown = Picker.clip_head_utf8(ctx, kind, label, room, &cut_buffer);
-            try Images.draw_chip(ctx, id, shown, look);
+            try inline_chip.draw(ctx, id, shown, look);
             // The cut label shows whole on hover (ymir-ui D9).
             try titan.Tooltip.new(id).text(label).side(.above).show(ctx);
             return true;
@@ -1255,10 +1243,9 @@ pub const Composer = struct {
         const st = composer.chip_state(id);
         if (mention_file.workflow_chip_name(chip)) |wf_name| {
             composer.record_chip_target(id, start, @intCast(chip.len), .workflow);
-            try Images.draw_chip(ctx, id, wf_name, .{
-                .pitch = pitch,
+            try inline_chip.draw(ctx, id, wf_name, .{
                 .advance = inline_chip_advance(ctx, kind.role, wf_name),
-                .ink = st.ink(),
+                .kind = .workflow,
                 .tag = "workflow_mention_chip",
                 .icon = .layers_2,
                 .file_icon = null,
@@ -1276,10 +1263,9 @@ pub const Composer = struct {
             composer.record_chip_target(id, start, @intCast(chip.len), .secret);
             var label_buf: [mention_file.LABEL_BYTES_MAX]u8 = undefined;
             const shown = mention_file.secret_chip_display(chip, &label_buf);
-            try Images.draw_chip(ctx, id, shown, .{
-                .pitch = pitch,
+            try inline_chip.draw(ctx, id, shown, .{
                 .advance = inline_chip_advance(ctx, kind.role, shown),
-                .ink = st.ink(),
+                .kind = .secret,
                 .tag = "secret_mention_chip",
                 .icon = .lock,
                 .file_icon = null,
@@ -1296,10 +1282,9 @@ pub const Composer = struct {
         if (mention_file.subagent_chip_id(chip, &composer.triggers)) |wid| {
             if (composer.subagents.find(wid)) |entry| {
                 composer.record_chip_target(id, start, @intCast(chip.len), .subagent);
-                try Images.draw_chip(ctx, id, entry.title(), .{
-                    .pitch = pitch,
+                try inline_chip.draw(ctx, id, entry.title(), .{
                     .advance = inline_chip_advance(ctx, kind.role, entry.title()),
-                    .ink = st.ink(),
+                    .kind = .subagent,
                     .tag = "subagent_mention_chip",
                     .icon = entry.role_icon,
                     .file_icon = null,
@@ -1322,10 +1307,9 @@ pub const Composer = struct {
             composer.record_chip_target(id, start, @intCast(chip.len), .symbol);
             var label_buf: [mention_file.LABEL_BYTES_MAX]u8 = undefined;
             const label = mention_file.symbol_chip_label(ref, &label_buf);
-            try Images.draw_chip(ctx, id, label, .{
-                .pitch = pitch,
+            try inline_chip.draw(ctx, id, label, .{
                 .advance = inline_chip_advance(ctx, kind.role, label),
-                .ink = st.ink(),
+                .kind = .symbol,
                 .tag = "symbol_mention_chip",
                 .icon = .at_sign,
                 .file_icon = null,
@@ -1341,10 +1325,9 @@ pub const Composer = struct {
         }
         if (mention_file.file_chip_path(chip, &composer.triggers)) |path| {
             composer.record_chip_target(id, start, @intCast(chip.len), .file);
-            try Images.draw_chip(ctx, id, path, .{
-                .pitch = pitch,
+            try inline_chip.draw(ctx, id, path, .{
                 .advance = inline_chip_advance(ctx, kind.role, path),
-                .ink = st.ink(),
+                .kind = .file,
                 .tag = "file_mention_chip",
                 .file_icon = .from_path(path),
                 .hovered = st.hovered,

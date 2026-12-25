@@ -69,6 +69,7 @@ const tool_row = @import("tool_row.zig");
 const timeline_layout = @import("timeline_layout.zig");
 const timeline_rail = @import("timeline_rail.zig");
 const sidebar = @import("../../../layouts/sidebar/sidebar.zig");
+const inline_chip = @import("../composer/inline_chip.zig");
 const mention_chips = @import("../composer/mention_chips.zig");
 const context_block = @import("../composer/context_block.zig");
 const ctx_menu = @import("../../../layouts/overlays/ctx_menu.zig");
@@ -10794,44 +10795,40 @@ fn bubble_text_images(
             .image => |marker| {
                 var buffer: [9]u8 = undefined;
                 const name = marker.label(&buffer);
-                try Images.draw_chip(ctx, id, name, .{
-                    .pitch = ctx.metrics.chat.body_line,
+                try inline_chip.draw(ctx, id, name, .{
                     .advance = Images.sent_advance(ctx.measure.?, ctx.metrics.density, name),
-                    .ink = .strong,
+                    .kind = .image,
                     .tag = "message_image_chip",
                 });
             },
             .context => |record| {
                 const advance = context_advance(ctx.measure.?, ctx.metrics.density, record.label);
-                const look: Images.ChipLook = switch (record.kind) {
+                const kind = inline_chip.kind_of(record.kind);
+                const look: inline_chip.Look = switch (record.kind) {
                     .workflow => .{
-                        .pitch = ctx.metrics.chat.body_line,
                         .advance = advance,
-                        .ink = .strong,
+                        .kind = kind,
                         .tag = "message_context_chip",
                         .icon = .layers_2,
                         .file_icon = null,
                     },
                     .secret => .{
-                        .pitch = ctx.metrics.chat.body_line,
                         .advance = advance,
-                        .ink = .strong,
+                        .kind = kind,
                         .tag = "secret_mention_chip",
                         .icon = .lock,
                         .file_icon = null,
                     },
                     .quote, .subagent => .{
-                        .pitch = ctx.metrics.chat.body_line,
                         .advance = advance,
-                        .ink = .strong,
+                        .kind = kind,
                         .tag = "message_context_chip",
                         .icon = .message_square,
                         .file_icon = null,
                     },
                     .diff, .file, .symbol => .{
-                        .pitch = ctx.metrics.chat.body_line,
                         .advance = advance,
-                        .ink = .strong,
+                        .kind = kind,
                         .tag = "message_context_chip",
                         .file_icon = if (record.path.len > 0)
                             titan.command.FileIcon.from_path(record.path)
@@ -10839,22 +10836,20 @@ fn bubble_text_images(
                             .default,
                     },
                     .image => .{
-                        .pitch = ctx.metrics.chat.body_line,
                         .advance = advance,
-                        .ink = .strong,
+                        .kind = kind,
                         .tag = "message_context_chip",
                         .file_icon = .image,
                     },
                     .paste, .text => .{
-                        .pitch = ctx.metrics.chat.body_line,
                         .advance = advance,
-                        .ink = .strong,
+                        .kind = kind,
                         .tag = "message_context_chip",
                         .icon = .file,
                         .file_icon = null,
                     },
                 };
-                try Images.draw_chip(ctx, id, record.label, look);
+                try inline_chip.draw(ctx, id, record.label, look);
                 if (context_block.diff_ref(record.body)) |ref| {
                     if (ctx.target_of(id)) |target| {
                         if (ctx.hovered(target)) try draw_ref_card(ctx, target.box, ref);
@@ -10862,10 +10857,9 @@ fn bubble_text_images(
                 }
             },
             .file => |path| {
-                try Images.draw_chip(ctx, id, path, .{
-                    .pitch = ctx.metrics.chat.body_line,
+                try inline_chip.draw(ctx, id, path, .{
                     .advance = context_advance(ctx.measure.?, ctx.metrics.density, path),
-                    .ink = .strong,
+                    .kind = .file,
                     .tag = "message_file_chip",
                     .file_icon = titan.command.FileIcon.from_path(path),
                 });
