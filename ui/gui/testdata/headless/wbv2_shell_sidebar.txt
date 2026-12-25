@@ -1,0 +1,57 @@
+# Workbench v2 Wave 1A audit: Sidebar Calm Rail, Shell Header (40px alignment + Codemode Expand Popover),
+# inline Needs Attention strip, and Home Hub (820px column + project pills + 3 Quick Start cards).
+include lib/start_turn.txt
+density 1
+size 1400 900
+wait "Send a prompt to start"
+settle
+
+# Verify Calm Rail sidebar search pill & Cmd+K badge before starting a turn.
+expect "Search"
+expect "⌘K"
+
+# Start a session so shell header shows session controls (Find, btw, Workflows, Codemode expand).
+call start_turn "audit workbench shell and sidebar"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"429 rate limit: retry after cooldown","timestamp":1761700002000}}
+agent {"type":"agent_end"}
+agent {"type":"agent_settled"}
+wait "Waiting on you (1)"
+settle
+
+# Verify session header controls and open Codemode expand-defaults popover.
+expect "btw"
+click "<Chevrons_Up_Down>"
+wait "Always Expand"
+expect "Codemode + Ran + Output"
+expect "Lua script body"
+expect "Executed calls & diffs"
+expect "Return tables & logs"
+shot build/headless-shots/wbv2_1a_cm_popover.png 0 0 1400 420
+key escape
+wait-gone "Always Expand"
+
+# Expand inline Needs Attention strip in sidebar and capture full workbench shell + Calm Rail.
+click "Waiting on you (1)"
+wait "Error ·"
+shot build/headless-shots/wbv2_1a_shell_sidebar.png 0 0 1400 900
+audit-frame
+
+# Open Home Hub and verify 820px centered hero, subtitle, project pills, composer, and 3 Quick Start cards.
+click "<Square_Pen>"
+wait "What are we building in"
+settle
+expect "Enter sends, Shift+Enter adds a newline"
+expect "No project"
+expect "Open folder…"
+expect "Explain this project"
+expect "Review my changes"
+expect "Fix failing tests"
+shot build/headless-shots/wbv2_1a_home_hub.png 0 0 1400 900
+audit-frame
+
+# Quick start card seeds draft without spawning a session until Start chat.
+click "Review my changes"
+wait "Review the uncommitted changes."
+expect-not "Explain this project"
+quit

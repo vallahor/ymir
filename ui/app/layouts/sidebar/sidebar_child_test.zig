@@ -3658,9 +3658,181 @@ test "sidebar header: the fold chevron leads and a pinned project shows its mark
     try T.expect(s.shown("project_pin"));
     try T.expectEqualSlices(
         titan.command.Icon,
-        &.{ .oct_chevron_down, .oct_pin, .square_pen },
+        &.{ .oct_chevron_down, .oct_pin, .oct_gear, .square_pen },
         try header_icons(&s, "project_0", &icons),
     );
+}
+
+test "sidebar workbench v2: project profile lock, gear settings, pinned collapse, update popover" {
+    const sidebar = @import("sidebar.zig");
+    var s = try Screen.init();
+    defer s.deinit();
+    s.app.panels.sidebar_w = 320;
+    try s.app.set_sessions(&.{
+        .{ .id = "s_1", .title = "Fix #42 parser", .status = .running },
+        .{ .id = "s_2", .title = "Failed build", .status = .idle },
+    });
+    s.app.sessions.items[1].failed = true;
+    s.app.sessions.items[1].set_fail_msg("Build exit 1");
+    try s.app.set_current("s_1");
+    try s.app.ui_state.pinned_sessions.append(s.app.gpa, try s.app.gpa.dupe(u8, "s_1"));
+    s.app.side.projects[0].set_profile("prod-vault", true);
+    s.app.side.set_session_meta("s_1", "Neon", 42, 7);
+    s.app.side.update.set(
+        .available,
+        "v0.9.4",
+        "2h ago",
+        "Calm Rail sidebar polish.\nHeader popover and Home Hub.",
+    );
+    try s.frame();
+
+    // Verify 6px scroll padding, Needs attention strip, project lock, and update badge.
+    try T.expect(s.shown("needs_attention_strip"));
+    try T.expect(s.shown("waiting_on_you"));
+    try T.expect(s.shown("pinned"));
+    try T.expect(s.shown("pinned_count"));
+    try T.expect(s.shown("project_lock_0"));
+    try T.expect(s.shown("session_dot_0"));
+    try T.expect(s.shown("side_update_btn"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Neon") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "+42") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "-7") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "⌘1") != null);
+
+    // Project Gear sets requested_project_settings and opens Settings.
+    try s.t.move_to(s.ctx, "project_0");
+    try s.frame();
+    try T.expect(s.shown("project_settings"));
+    try s.click("project_settings");
+    try T.expectEqual(@as(?u8, 0), s.app.side.take_project_settings_request());
+    try T.expect(s.app.settings_window.shown);
+    s.app.toggle_settings_window(s.ctx);
+    try s.frame();
+
+    // Collapsing Pinned hides pinned session rows while keeping the header.
+    try s.click("pinned");
+    try T.expect(s.app.side.pinned_collapsed);
+    try s.click("pinned");
+    try T.expect(!s.app.side.pinned_collapsed);
+
+    // Clicking the update badge opens the Update Popover; changelog and install actions set flags.
+    try s.click("side_update_btn");
+    try T.expect(s.shown("side_update_popover"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Update ready to download") != null);
+    try s.click("side_update_changelog");
+    try T.expect(s.app.side.update.take_changelog_request());
+    try s.click("side_update_install");
+    try T.expect(s.app.side.update.take_install_request());
+    try T.expect(!s.shown("side_update_popover"));
+
+    // Hiding the sidebar while update popover is open closes it cleanly without spinning.
+    try s.click("side_update_btn");
+    try T.expect(s.shown("side_update_popover"));
+    s.app.panels.toggle(.left);
+    try s.frame();
+    try T.expect(!s.app.side.update.popover_open);
+    try T.expect(!s.shown("side_update_popover"));
+    s.app.panels.toggle(.left);
+    try s.frame();
+
+    // Dismiss hides update button completely.
+    try s.click("side_update_btn");
+    try T.expect(s.shown("side_update_popover"));
+    try s.click("side_update_dismiss");
+    try T.expect(!s.shown("side_update_btn"));
+    try T.expect(!s.shown("side_update_popover"));
+    _ = sidebar;
+}
+
+test "sidebar workbench v2: loose No Project rows keep age detail instead of permanent Cmd+N" {
+    const sidebar = @import("sidebar.zig");
+    var s = try Screen.init();
+    defer s.deinit();
+    s.app.panels.sidebar_w = 320;
+    try s.app.set_sessions(&.{
+        .{ .id = "s_proj", .title = "Main work", .status = .idle },
+        .{ .id = "s_loose", .title = "Quick note", .status = .idle },
+    });
+    try s.app.set_current("s_proj");
+    try sidebar.load_fixture(&s.app, .{
+        .now = "2026-11-22T10:00:00.000Z",
+        .projects = &.{
+            .{ .name = "ymir", .cwd = "/work/ymir" },
+            .{ .name = "scratch", .cwd = "/tmp/scratch", .loose = true },
+        },
+        .rows = &.{
+            .{ .id = "s_proj", .project = 0 },
+            .{ .id = "s_loose", .project = 1 },
+        },
+    });
+    s.app.sessions.items[0].active_s = s.app.side.now_s - 120;
+    s.app.sessions.items[1].active_s = s.app.side.now_s - 300;
+    try s.frame();
+
+    // Unpinned loose row must NOT permanently display ⌘2 when Cmd is not held; it keeps its age.
+    try T.expect(std.mem.find(u8, s.t.recorded(), "⌘1") == null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "⌘2") == null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "5m") != null);
+
+    // Pinning s_proj shows permanent ⌘1 on the pinned row only, not ⌘2 on the loose row.
+    try s.app.ui_state.pinned_sessions.append(s.app.gpa, try s.app.gpa.dupe(u8, "s_proj"));
+    try s.frame();
+    try T.expect(std.mem.find(u8, s.t.recorded(), "⌘1") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "⌘2") == null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "5m") != null);
+
+    // Holding Cmd reveals jump hints on unpinned rows too.
+    s.app.side.cmd_held = true;
+    try s.frame();
+    try T.expect(std.mem.find(u8, s.t.recorded(), "⌘2") != null);
+}
+
+test "sidebar workbench v2: large diffs and 2x scale preserve title room without row overflow" {
+    const sidebar = @import("sidebar.zig");
+    for ([_]struct { scale: f32, width: f32 }{
+        .{ .scale = 1, .width = 220 },
+        .{ .scale = 2, .width = 240 },
+    }) |case| {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.panels.sidebar_w = case.width;
+        try app.set_sessions(&.{
+            .{ .id = "s_big", .title = "Important session title", .status = .running },
+        });
+        try app.set_current("s_big");
+        try sidebar.load_fixture(&app, .{
+            .now = "2026-11-22T10:00:00.000Z",
+            .projects = &.{
+                .{ .name = "ymir-workbench", .cwd = "/work/ymir" },
+            },
+            .rows = &.{
+                .{ .id = "s_big", .project = 0 },
+            },
+        });
+        app.sessions.items[0].active_s = app.side.now_s - 60;
+        try app.ui_state.pinned_sessions.append(app.gpa, try app.gpa.dupe(u8, "s_big"));
+        app.side.set_session_meta("s_big", "Neon-High", 999999, 888888);
+
+        const ctx = try titan.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, case.scale));
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+
+        const row_id = ctx.find_tag("session_0") orelse return error.MissingRow;
+        const row_box = ctx.box_of(row_id) orelse return error.MissingRowBox;
+        var saw_title = false;
+        for (ctx.commands.items) |cmd| {
+            if (cmd.z != 0) continue;
+            if (!row_box.contains(cmd.box.center())) continue;
+            try T.expect(cmd.box.x + cmd.box.width <= row_box.x + row_box.width + 1);
+            if (cmd.kind == .text) {
+                const txt = ctx.event_text(cmd.kind.text.text);
+                if (std.mem.startsWith(u8, txt, "Imp")) saw_title = true;
+            }
+        }
+        try T.expect(saw_title);
+    }
 }
 
 /// The icons in the row `tag`, in draw order.

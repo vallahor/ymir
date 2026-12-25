@@ -48,13 +48,43 @@ pub const Crumbs = struct {
     project_entries: []const crumb_menu.ProjectEntry = &.{},
 };
 
-/// The empty parts of the strip that drag the window. A replayed row keeps the IDs of its last
-/// build here.
+/// Always-expand defaults for Codemode cards controlled from the shell header popover.
+pub const CmExpandDefaults = struct {
+    codemode: bool = false,
+    ran: bool = false,
+    output: bool = false,
+
+    pub fn all_on(self: CmExpandDefaults) bool {
+        return self.codemode and self.ran and self.output;
+    }
+
+    pub fn any_on(self: CmExpandDefaults) bool {
+        return self.codemode or self.ran or self.output;
+    }
+
+    pub fn set_all(self: *CmExpandDefaults, on: bool) void {
+        self.codemode = on;
+        self.ran = on;
+        self.output = on;
+    }
+};
+
+/// State for the shell header Codemode expand-defaults quick popover.
+pub const CmExpandState = struct {
+    open: bool = false,
+    defaults: CmExpandDefaults = .{},
+    anchor_id: titan.Id = .none,
+    overlay_id: titan.Id = .none,
+};
+
+/// The empty parts of the strip that drag the window, plus shell header popover state.
+/// A replayed row keeps the IDs of its last build here.
 pub const Drag = struct {
     pad: titan.Id = .none,
     left: titan.Id = .none,
     middle: titan.Id = .none,
     project: titan.Id = .none,
+    cm_expand: CmExpandState = .{},
 };
 
 pub const Action = union(enum) {
@@ -104,7 +134,111 @@ pub fn draw(
         "/btw"
     else
         "Main";
-    const key = view_key.hash(.{ .title = .{
+    const active_proj_info = active_project_profile(app);
+    const strip_w = if (pixels)
+        frame_layout.widths(sizes, panels, ctx.metrics.size.width).center
+    else
+        ctx.metrics.size.width;
+    const strip_w_q: u32 = @intFromFloat(@max(@as(f32, 0), @round(strip_w)));
+    const wide_actions = pixels and strip_w >= ctx.metrics.px(520, 0);
+    const nav_visible = pixels and strip_w >= ctx.metrics.px(460, 0);
+    const show_proj_branch = if (pixels)
+        strip_w >= ctx.metrics.px(380, 0)
+    else
+        strip_w >= sizes.crumb_branch_min_width;
+    const need_inset = ctx.title_inset > 0 and (!pixels or !panels.drawn(.left));
+    const pad_w = if (need_inset)
+        @max(sizes.title_pad_left, ctx.title_inset)
+    else if (!pixels or strip_w >= ctx.metrics.px(380, 0))
+        sizes.title_pad_left
+    else
+        0;
+    const show_center_plus = pixels and app.current() != null and
+        app.subagent_tab_count() == 0 and !crumbs.btw_active;
+    const xs_gap: f32 = @floatFromInt(ctx.metrics.space(.xs));
+    const sm_gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+    const tpad_x: f32 = @floatFromInt(ctx.metrics.space(.toolbar_pad) * 2);
+    const icon_sm = ctx.metrics.px(14, 1);
+    const prof_label = if (active_proj_info.name.len > 0)
+        active_proj_info.name
+    else
+        "Isolated";
+    const has_profile = pixels and (active_proj_info.strict or active_proj_info.name.len > 0);
+    const prof_w: f32 = if (has_profile)
+        sm_gap + tpad_x + (if (active_proj_info.strict) icon_sm + ctx.metrics.gap(.xs) else 0) +
+            ctx.text_size(.small, prof_label).width
+    else
+        0;
+    var reserved: f32 = 0;
+    if (pixels) {
+        const btw_w = tpad_x + icon_sm + ctx.metrics.gap(.xs) + ctx.text_size(.small, "btw").width;
+        const left_chrome = pad_w + sizes.toggle + xs_gap +
+            (if (nav_visible) sizes.toggle * 2 else 0);
+        const wide_chrome = if (wide_actions)
+            (sizes.toggle + xs_gap) +
+                (if (crumbs.session_open) sizes.toggle + sizes.gap + btw_w + sizes.gap else 0) +
+                (sizes.toggle + sm_gap)
+        else
+            0;
+        const right_chrome = (if (show_center_plus) sizes.toggle + xs_gap else 0) +
+            wide_chrome +
+            (if (!panels.absent.get(.right)) sizes.toggle else 0) +
+            sizes.title_pad_left;
+        const menu_w = if (crumbs.session_open) sizes.gap + sizes.toggle else 0;
+        const sep_w = (if (crumbs.project.len > 0) sizes.crumb_separator else 0) +
+            (if (show_owner_crumb) sizes.crumb_separator else 0);
+        reserved = left_chrome + right_chrome + menu_w + sep_w;
+    }
+    const show_profile_lock = has_profile and
+        strip_w >= ctx.metrics.px(480, 0) and
+        (strip_w - reserved - prof_w) >= ctx.metrics.px(120, 0);
+    if (show_profile_lock) reserved += prof_w;
+    var proj_sizes = sizes;
+    var sess_sizes = sizes;
+    var sub_sizes = sizes;
+    if (pixels) {
+        const crumb_pad_x: f32 = @floatFromInt(ctx.metrics.space(.sm) * 2);
+        const min_crumb = ctx.metrics.px(32, 0);
+        const crumb_count: f32 = @floatFromInt(
+            @as(u8, 1) +
+                @intFromBool(crumbs.project.len > 0) +
+                @intFromBool(show_owner_crumb),
+        );
+        const avail_crumbs = @max(@as(f32, 0), strip_w - reserved);
+        const sub_nat: f32 = if (show_owner_crumb)
+            @min(sizes.crumb_max, ctx.text_size(.ui, subagent_label).width + crumb_pad_x)
+        else
+            0;
+        const proj_text_pre = if (crumbs.project_place.len > 0)
+            crumbs.project_place
+        else
+            crumbs.project;
+        const proj_branch_pre = if (show_proj_branch) crumbs.project_branch else "";
+        const proj_nat: f32 = if (crumbs.project.len > 0) blk: {
+            var w = ctx.text_size(.ui, proj_text_pre).width + crumb_pad_x;
+            if (proj_branch_pre.len > 0) {
+                w += ctx.metrics.gap(.sm) + ctx.text_size(.small, proj_branch_pre).width;
+            }
+            break :blk @min(sizes.crumb_max, w);
+        } else 0;
+        const sub_budget: f32 = if (show_owner_crumb)
+            @min(sub_nat, @max(min_crumb, avail_crumbs / crumb_count))
+        else
+            0;
+        const rem_after_sub = @max(@as(f32, 0), avail_crumbs - sub_budget);
+        const proj_budget: f32 = if (crumbs.project.len > 0)
+            @min(proj_nat, @max(min_crumb, rem_after_sub / 2))
+        else
+            0;
+        const sess_budget = @min(
+            sizes.crumb_max,
+            @max(min_crumb, rem_after_sub - proj_budget),
+        );
+        proj_sizes.crumb_max = @min(sizes.crumb_max, @max(min_crumb, proj_budget));
+        sess_sizes.crumb_max = sess_budget;
+        sub_sizes.crumb_max = @min(sizes.crumb_max, @max(min_crumb, sub_budget));
+    }
+    const base_key = view_key.hash(.{ .title = .{
         .project = crumbs.project,
         .project_place = crumbs.project_place,
         .project_root = crumbs.project_root,
@@ -123,30 +257,27 @@ pub fn draw(
         .inset = ctx.title_inset,
         .find_open = app.view.find.shown,
         .workflows_open = app.workflows.open,
-        .wide_actions = pixels and ctx.metrics.size.width >= sizes.crumb_branch_min_width * 1.4,
+        .wide_actions = wide_actions,
         .can_back = app.nav_history.can_back(),
         .can_forward = app.nav_history.can_forward(),
     } });
+    var key_hasher: std.hash.Wyhash = .init(base_key);
+    std.hash.autoHash(&key_hasher, strip_w_q);
+    std.hash.autoHash(&key_hasher, nav_visible);
+    std.hash.autoHash(&key_hasher, show_proj_branch);
+    std.hash.autoHash(&key_hasher, show_profile_lock);
+    key_hasher.update(active_proj_info.name);
+    std.hash.autoHash(&key_hasher, active_proj_info.strict);
+    std.hash.autoHash(&key_hasher, drag.cm_expand.open);
+    std.hash.autoHash(&key_hasher, drag.cm_expand.defaults);
+    const key = key_hasher.final();
     // A replayed row keeps the crumb IDs of its last build in `menu`.
     if (try titan.view.begin(ctx, @src(), key)) {
         defer titan.view.end(ctx);
-        const wide_actions = pixels and
-            ctx.metrics.size.width >= sizes.crumb_branch_min_width * 1.4;
-        const nav_visible = pixels and
-            ctx.metrics.size.width >= sizes.crumb_branch_min_width;
         // The window buttons float over the left of the strip when sidebar is closed.
         {
             var tree = elements.open(ctx);
             defer tree.close();
-            const need_inset = ctx.title_inset > 0 and (!pixels or !panels.drawn(.left));
-            const pad_w = if (need_inset)
-                @max(sizes.title_pad_left, ctx.title_inset)
-            else if (pixels and ctx.metrics.size.width >= sizes.crumb_branch_min_width)
-                sizes.title_pad_left
-            else if (!pixels)
-                sizes.title_pad_left
-            else
-                0;
             drag.pad = try tree.lower_id(ctx, div().at(@src())
                 .w(.{ .fixed = pad_w }).h(.grow));
         }
@@ -165,22 +296,24 @@ pub fn draw(
             );
             if (left_hit.fired) action = .{ .toggle = .left };
             if (nav_visible) {
-                const back_hit = try icon_box(
+                const back_hit = try icon_box_disabled(
                     ctx,
                     @src(),
                     .chevron_left,
                     sizes.toggle,
                     false,
+                    !app.nav_history.can_back(),
                     "hdr_nav_back",
                     if (app.nav_history.can_back()) "Back (⌘[)" else "No previous page",
                 );
                 if (back_hit.fired and app.nav_history.can_back()) action = .nav_back;
-                const fwd_hit = try icon_box(
+                const fwd_hit = try icon_box_disabled(
                     ctx,
                     @src(),
                     .chevron_right,
                     sizes.toggle,
                     false,
+                    !app.nav_history.can_forward(),
                     "hdr_nav_fwd",
                     if (app.nav_history.can_forward()) "Forward (⌘])" else "No next page",
                 );
@@ -199,14 +332,14 @@ pub fn draw(
                 crumbs.project_place
             else
                 crumbs.project;
-            const proj_branch = if (ctx.metrics.size.width >= sizes.crumb_branch_min_width)
+            const proj_branch = if (show_proj_branch)
                 crumbs.project_branch
             else
                 "";
             const proj = try crumb_part(
                 ctx,
                 @src(),
-                sizes,
+                proj_sizes,
                 proj_text,
                 proj_branch,
                 .project,
@@ -225,7 +358,7 @@ pub fn draw(
         const session = try crumb_part(
             ctx,
             @src(),
-            sizes,
+            sess_sizes,
             crumbs.session,
             "",
             .session,
@@ -244,7 +377,7 @@ pub fn draw(
             const subagent = try crumb_part(
                 ctx,
                 @src(),
-                sizes,
+                sub_sizes,
                 subagent_label,
                 "",
                 .subagent,
@@ -271,12 +404,29 @@ pub fn draw(
             );
             if (menu_btn.fired) action = .{ .session_menu = menu_btn.id };
         }
+        if (show_profile_lock) {
+            const prof_color: ColorToken = if (active_proj_info.strict) .warning else .muted;
+            var prof_tree = elements.open(ctx);
+            defer prof_tree.close();
+            const prof_id = try ctx.make_id(@src(), .none);
+            try kit.Gap.put_w(ctx, @src(), sm_gap);
+            var prof_el = div().with_id(prof_id).tag("hdr_profile_lock").flex_row()
+                .h(.{ .fixed = sizes.chip }).px(.toolbar_pad).gap(.xs).items_center()
+                .rounded(.field);
+            if (active_proj_info.strict) {
+                prof_el = prof_el.child(kit.Icon.new(.lock).icon_size(.small)
+                    .text_color(prof_color));
+            }
+            prof_el = prof_el.child(elements.text(prof_label).text_role(.small)
+                .text_color(prof_color).whitespace_nowrap());
+            try prof_tree.lower(ctx, prof_el);
+            try titan.Tooltip.new(prof_id).text("Project credential profile")
+                .side(.below).show(ctx);
+        }
         const right = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).size_full()
             .items_center());
         drag.middle = try grow(ctx, @src());
-        if (pixels and app.current() != null and
-            app.subagent_tab_count() == 0 and !crumbs.btw_active)
-        {
+        if (show_center_plus) {
             const plus_hit = try icon_box(
                 ctx,
                 @src(),
@@ -290,6 +440,22 @@ pub fn draw(
             try kit.Gap.put_w(ctx, @src(), @floatFromInt(ctx.metrics.space(.xs)));
         }
         if (wide_actions) {
+            const cm_lit = drag.cm_expand.open or drag.cm_expand.defaults.any_on();
+            const cm_hit = try icon_box(
+                ctx,
+                @src(),
+                .expand_all,
+                sizes.toggle,
+                cm_lit,
+                "hdr_cm_expand",
+                "Codemode expand defaults (Codemode / Ran / Output)",
+            );
+            drag.cm_expand.anchor_id = cm_hit.id;
+            if (cm_hit.fired) {
+                drag.cm_expand.open = !drag.cm_expand.open;
+                ctx.refresh(@src());
+            }
+            try kit.Gap.put_w(ctx, @src(), @floatFromInt(ctx.metrics.space(.xs)));
             if (crumbs.session_open) {
                 const find_hit = try icon_box(
                     ctx,
@@ -321,8 +487,10 @@ pub fn draw(
                 try btw_tree.lower(
                     ctx,
                     div().with_id(btw_id).tag("hdr_btw").semantic(.button)
-                        .h(.{ .fixed = sizes.toggle }).px(.sm).rounded(.round)
+                        .h(.{ .fixed = sizes.toggle }).px(.toolbar_pad).gap(.xs).rounded(.round)
                         .items_center().bg(btw_fill)
+                        .child(kit.Icon.new(.message_square).icon_size(.small)
+                            .text_color(btw_color))
                         .child(elements.text("btw").text_role(.small).text_color(btw_color)
                         .whitespace_nowrap()),
                 );
@@ -429,7 +597,138 @@ pub fn draw(
             action = .{ .select = choice };
         }
     }
+    if (pixels and wide_actions) {
+        try draw_cm_expand_popover(ctx, &drag.cm_expand);
+    } else if (drag.cm_expand.open) {
+        drag.cm_expand.open = false;
+        drag.cm_expand.overlay_id = .none;
+    }
     return action;
+}
+
+const ProjectProfileInfo = struct {
+    name: []const u8 = "",
+    strict: bool = false,
+};
+
+fn active_project_profile(app: *const App) ProjectProfileInfo {
+    const root = app.project_root();
+    if (root.len == 0) return .{};
+    for (app.side.projects[0..app.side.project_count]) |*proj| {
+        if (std.mem.eql(u8, proj.cwd.get(), root)) {
+            return .{ .name = proj.profile_name.get(), .strict = proj.strict_isolation };
+        }
+    }
+    return .{};
+}
+
+fn draw_cm_expand_popover(ctx: *Context, cm: *CmExpandState) Error!void {
+    const anchor = ctx.find_tag("hdr_cm_expand") orelse {
+        cm.open = false;
+        cm.overlay_id = .none;
+        return;
+    };
+    const pop_w = @min(
+        ctx.metrics.px(274, 34),
+        @max(ctx.metrics.px(200, 24), ctx.metrics.size.width - ctx.metrics.px(16, 2)),
+    );
+    const pop_h = ctx.metrics.px(246, 12);
+    const res = try titan.Popover.new()
+        .tag("cm_expand_popover")
+        .side(.below)
+        .align_to(.end)
+        .width(pop_w)
+        .height(pop_h)
+        .begin(ctx, @src(), anchor, &cm.open);
+    if (res.card == null) return;
+    defer res.end(ctx);
+    cm.overlay_id = res.card.?;
+
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var body = try tree.begin(ctx, div().at(@src()).flex_col().size_full().p(.lg).gap(.md));
+    defer body.end(ctx);
+    var hdr = try tree.begin(ctx, div().at(@src()).flex_row().w(.grow).items_center().gap(.sm));
+    try hdr.lower(ctx, elements.text("Always Expand").text_role(.bold).text_color(.strong)
+        .whitespace_nowrap());
+    try hdr.lower(ctx, div().flex_1());
+    try hdr.lower(ctx, elements.text("Codemode cards").text_role(.small).text_color(.muted)
+        .whitespace_nowrap());
+    hdr.end(ctx);
+
+    try tree.lower(ctx, kit.Rule.h(kit.Rule.hairline(ctx)).id("cm_exp_r1").bg(.border_variant));
+
+    var all_on = cm.defaults.all_on();
+    if (try draw_cm_expand_row(
+        ctx,
+        @src(),
+        0,
+        "Codemode + Ran + Output",
+        "Expand all three sections",
+        &all_on,
+        "cm_expand_all",
+    )) {
+        cm.defaults.set_all(all_on);
+        ctx.refresh(@src());
+    }
+
+    try tree.lower(ctx, kit.Rule.h(kit.Rule.hairline(ctx)).id("cm_exp_r2").bg(.border_variant));
+
+    if (try draw_cm_expand_row(
+        ctx,
+        @src(),
+        1,
+        "Codemode",
+        "Lua script body",
+        &cm.defaults.codemode,
+        "cm_expand_code",
+    )) ctx.refresh(@src());
+    if (try draw_cm_expand_row(
+        ctx,
+        @src(),
+        2,
+        "Ran",
+        "Executed calls & diffs",
+        &cm.defaults.ran,
+        "cm_expand_ran",
+    )) ctx.refresh(@src());
+    if (try draw_cm_expand_row(
+        ctx,
+        @src(),
+        3,
+        "Output",
+        "Return tables & logs",
+        &cm.defaults.output,
+        "cm_expand_output",
+    )) ctx.refresh(@src());
+}
+
+fn draw_cm_expand_row(
+    ctx: *Context,
+    comptime src: SourceLocation,
+    row_idx: usize,
+    title: []const u8,
+    subtitle: []const u8,
+    on: *bool,
+    tag: []const u8,
+) Error!bool {
+    const base = (row_idx + 1) * 16;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var col = try tree.begin(ctx, div().key(base).flex_col().w(.grow).gap(.xs));
+    var top = try col.begin(ctx, div().key(base + 1).flex_row().w(.grow)
+        .items_center().gap(.md));
+    const flipped = try kit.Toggle.draw(ctx, src, title, on, .{
+        .tag = tag,
+        .size = .compact,
+        .label_placement = .before,
+        .hint = subtitle,
+    });
+    top.end(ctx);
+    try col.lower(ctx, elements.text(subtitle).key(base + 2).text_role(.small)
+        .text_color(.muted).whitespace_nowrap());
+    col.end(ctx);
+    return flipped;
 }
 
 /// An empty box that takes the space left in the row; its ID for the drag rectangles.
@@ -534,6 +833,19 @@ fn icon_box(
     tag: []const u8,
     tip: []const u8,
 ) Error!IconHit {
+    return icon_box_disabled(ctx, src, icon, size, on, false, tag, tip);
+}
+
+fn icon_box_disabled(
+    ctx: *Context,
+    src: SourceLocation,
+    icon: Icon,
+    size: f32,
+    on: bool,
+    disabled: bool,
+    tag: []const u8,
+    tip: []const u8,
+) Error!IconHit {
     const id = try ctx.make_id(src, .none);
     const hit = try kit.IconButton.draw(ctx, id, icon, .{
         .tag = tag,
@@ -545,6 +857,7 @@ fn icon_box(
         .tooltip_text = tip,
         .tab_index = 1,
         .on = on,
+        .disabled = disabled,
     });
     return .{ .id = id, .fired = hit.fired() };
 }

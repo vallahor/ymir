@@ -238,6 +238,231 @@ pub const StripScroll = struct {
     }
 };
 
+/// Utility surfaces that can dock into the Targino Center Tabs Bar alongside the active session.
+pub const UtilityTab = enum(u8) {
+    settings,
+    usage,
+    profiler,
+    workflows,
+
+    pub fn label(tab: UtilityTab) []const u8 {
+        return switch (tab) {
+            .settings => "Settings",
+            .usage => "Usage",
+            .profiler => "Profiler",
+            .workflows => "Workflows",
+        };
+    }
+
+    pub fn icon(tab: UtilityTab) titan.command.Icon {
+        return switch (tab) {
+            .settings => .oct_gear,
+            .usage => .chart_no_axes_column,
+            .profiler => .timer,
+            .workflows => .layers_2,
+        };
+    }
+
+    pub fn tag(tab: UtilityTab) []const u8 {
+        return switch (tab) {
+            .settings => "center_tab_settings",
+            .usage => "center_tab_usage",
+            .profiler => "center_tab_profiler",
+            .workflows => "center_tab_workflows",
+        };
+    }
+
+    pub fn close_tag(tab: UtilityTab) []const u8 {
+        return switch (tab) {
+            .settings => "center_tab_close_settings",
+            .usage => "center_tab_close_usage",
+            .profiler => "center_tab_close_profiler",
+            .workflows => "center_tab_close_workflows",
+        };
+    }
+};
+
+pub const UtilityTabSet = std.EnumSet(UtilityTab);
+
+/// State of `#centerTabsBar`: stays hidden (height 0) when only a single session tab is open.
+pub const CenterTabState = struct {
+    open: UtilityTabSet = .empty,
+    /// Active utility tab; null means the active session tab is focused.
+    active: ?UtilityTab = null,
+
+    pub fn visible(self: *const CenterTabState) bool {
+        return self.open.count() > 0;
+    }
+
+    pub fn height(self: *const CenterTabState, ctx: *const titan.Context) f32 {
+        if (!self.visible()) return 0;
+        return ctx.metrics.px(32, 1);
+    }
+
+    pub fn open_tab(self: *CenterTabState, tab: UtilityTab) void {
+        self.open.insert(tab);
+        self.active = tab;
+    }
+
+    pub fn close_tab(self: *CenterTabState, tab: UtilityTab) void {
+        self.open.remove(tab);
+        if (self.active == tab) {
+            var it = self.open.iterator();
+            self.active = it.next();
+        }
+    }
+};
+
+pub const CenterTabAction = union(enum) {
+    none,
+    select_session,
+    select_utility: UtilityTab,
+    close_utility: UtilityTab,
+    pop_to_modal: UtilityTab,
+};
+
+/// Draws the Targino `#centerTabsBar` matching Workbench v2 (32px strip with active session tab,
+/// open utility tabs with `×` close buttons, and modal/tab pop button). Hidden when zero utility
+/// tabs are open so a single session shows zero redundant chrome.
+pub fn draw_center_tabs(
+    ctx: *titan.Context,
+    session_title: []const u8,
+    state: *const CenterTabState,
+) titan.context.Error!CenterTabAction {
+    if (!state.visible()) return .none;
+    var action: CenterTabAction = .none;
+    const pixels = ctx.metrics.unit == .pixel;
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
+    const bar_h = state.height(ctx);
+    const tab_h = ctx.metrics.px(26, 1);
+    const bar_id = try ctx.make_id(@src(), .none);
+    const bar_w = if (ctx.box_of(bar_id)) |b| b.width else ctx.metrics.size.width;
+    const last_bar_w = try ctx.state(f32, bar_id, 0, -1);
+    if (last_bar_w.* != bar_w) {
+        last_bar_w.* = bar_w;
+        ctx.refresh(@src());
+    }
+    const bar_pad_x: f32 = @floatFromInt(ctx.metrics.space(.md) * 2);
+    const bar_gap = ctx.metrics.gap(.sm);
+    const tab_pad_x: f32 = @floatFromInt(ctx.metrics.space(.md) * 2);
+    const tab_gap = ctx.metrics.gap(.toolbar_pad);
+    const icon_w = ctx.metrics.px(14, 1);
+    const close_side = ctx.metrics.px(16, 1);
+    var util_w: f32 = 0;
+    var util_it = state.open.iterator();
+    while (util_it.next()) |tab| {
+        util_w += tab_pad_x + icon_w + tab_gap + ctx.text_size(.small, tab.label()).width +
+            tab_gap + close_side + bar_gap;
+    }
+    const pop_w: f32 = if (state.active != null)
+        ctx.metrics.px(titan.IconButton.DEFAULT_SIDE, 1) + bar_gap * 2
+    else
+        bar_gap;
+    const cap_tab_w = ctx.metrics.px(200, 24);
+    const min_tab_w = ctx.metrics.px(64, 8);
+    const avail_tab_w = @max(min_tab_w, bar_w - bar_pad_x - util_w - pop_w);
+    const session_max_w = @min(cap_tab_w, avail_tab_w);
+
+    var tree = titan.elements.open(ctx);
+    defer tree.close();
+    var bar_el = titan.elements.div().with_id(bar_id).tag("center_tabs_bar").flex_row()
+        .w(.grow).h(.{ .fixed = bar_h }).px(.md).pt(if (pixels) .sm else .none)
+        .gap(.sm).items_end().overflow_x_hidden().bg(.background);
+    if (pixels) {
+        bar_el = bar_el.fill_override(tokens.bg)
+            .border(.thin).border_color(.border_variant).border_override(tokens.border_soft)
+            .overlay_border()
+            .border_sides(.{ .bottom = true, .top = false, .left = false, .right = false });
+    }
+    var bar = try tree.begin(ctx, bar_el);
+    defer bar.end(ctx);
+
+    const chat_active = state.active == null;
+    const chat_label = if (session_title.len > 0) session_title else "Main";
+    {
+        const id = try ctx.make_id(@src(), .none);
+        const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
+        if (hit.fired()) action = .select_session;
+        const label_room = @max(@as(f32, 0), session_max_w - tab_pad_x - icon_w - tab_gap);
+        var label_buf: [titan.components.CutLabel.LINE_BYTES_MAX]u8 = undefined;
+        const cut = titan.components.CutLabel.cut_end(
+            ctx,
+            .small,
+            chat_label,
+            label_room,
+            &label_buf,
+        );
+        var tab_el = titan.elements.div().with_id(id).hit(hit).tag("center_tab_session")
+            .semantic(.tab).accessible_label(chat_label).flex_row()
+            .h(.{ .fixed = tab_h }).max_w(session_max_w).overflow_x_hidden()
+            .px(.md).gap(.toolbar_pad).items_center()
+            .rounded(if (pixels) .group else .none)
+            .bg(if (chat_active) .tab_active else if (hit.hovered) .hover else .none)
+            .child(titan.components.Icon.new(.message_square).icon_size(.small)
+                .text_color(if (chat_active or hit.hovered) .strong else .muted))
+            .child(titan.elements.text(cut.text).text_role(.small)
+            .text_color(if (chat_active or hit.hovered) .strong else .muted).whitespace_nowrap());
+        if (pixels and chat_active) {
+            tab_el = tab_el.fill_override(tokens.canvas)
+                .border(.thin).border_color(.border_variant).border_override(tokens.border_soft)
+                .border_sides(.{ .top = true, .left = true, .right = true, .bottom = false });
+        }
+        try bar.lower(ctx, tab_el);
+        if (cut.cut) {
+            try titan.Tooltip.new(id).text(chat_label).side(.below).show(ctx);
+        }
+    }
+
+    var it = state.open.iterator();
+    while (it.next()) |tab| {
+        const key: titan.Key = .{ .number = @backingInt(tab) };
+        const is_active = state.active == tab;
+        const close_id = try ctx.make_id(@src(), key);
+        const close_hit = try titan.element.interact(ctx, @src(), close_id, .{ .tab = null });
+        const tab_id = try ctx.make_id(@src(), key);
+        const tab_hit = try titan.element.interact(ctx, @src(), tab_id, .{ .tab = null });
+        if (close_hit.fired()) {
+            action = .{ .close_utility = tab };
+        } else if (tab_hit.fired()) {
+            action = .{ .select_utility = tab };
+        }
+        const ink: titan.command.ColorToken = if (is_active or tab_hit.hovered) .strong else .muted;
+        var tab_el = titan.elements.div().with_id(tab_id).hit(tab_hit).tag(tab.tag())
+            .semantic(.tab).accessible_label(tab.label()).flex_row()
+            .h(.{ .fixed = tab_h }).px(.md).gap(.toolbar_pad).items_center()
+            .rounded(if (pixels) .group else .none)
+            .bg(if (is_active) .tab_active else if (tab_hit.hovered) .hover else .none)
+            .child(titan.components.Icon.new(tab.icon()).icon_size(.small).text_color(ink))
+            .child(titan.elements.text(tab.label()).text_role(.small).text_color(ink)
+                .whitespace_nowrap())
+            .child(titan.elements.div().with_id(close_id).hit(close_hit).tag(tab.close_tag())
+            .semantic(.button).accessible_label("Close tab")
+            .w(.{ .fixed = close_side }).h(.{ .fixed = close_side })
+            .justify_center().items_center().rounded(.field)
+            .bg(if (close_hit.hovered) .hover else .none)
+            .child(titan.components.Icon.new(.close).icon_size(.small)
+            .text_color(if (close_hit.hovered) .strong else .faint_text)));
+        if (pixels and is_active) {
+            tab_el = tab_el.fill_override(tokens.canvas)
+                .border(.thin).border_color(.border_variant).border_override(tokens.border_soft)
+                .border_sides(.{ .top = true, .left = true, .right = true, .bottom = false });
+        }
+        try bar.lower(ctx, tab_el);
+    }
+
+    try bar.lower(ctx, titan.elements.div().flex_1());
+    if (state.active) |active_tab| {
+        if (try titan.IconButton.button(ctx, @src(), .collapse_all, .{
+            .tag = "center_tab_pop_modal",
+            .tooltip_text = "Pop into modal",
+            .accessible_label = "Pop into modal",
+        })) {
+            action = .{ .pop_to_modal = active_tab };
+        }
+    }
+    return action;
+}
+
 pub fn draw(ctx: *titan.context.Context, sizes: Sizes) titan.context.Error!void {
     var strip = sizes;
     try titan.elements.mount(ctx, Sizes, &strip, render);
