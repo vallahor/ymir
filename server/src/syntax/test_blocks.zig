@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const ts = @import("ts.zig");
 const grammars = @import("grammars.zig");
+const import_config = @import("import_config.zig");
 
 /// False: no tree gave the ranges, so `at` has no answer.
 known: bool,
@@ -20,8 +21,8 @@ pub const unknown: TestBlocks = .{ .known = false, .ranges = &.{} };
 
 const NODE_VISITS_MAX: u32 = 4_000_000;
 
-/// How a language writes a test inside a source file, as node kinds of its grammar. The entry of
-/// the language in `grammars.BUILTINS` holds it.
+/// How a language writes a test inside a source file, as node kinds of its grammar. The
+/// `lower.tests` field of the language in `imports.zon` holds it.
 pub const Form = struct {
     /// Each test holds this whole word: the walk opens no other node.
     word: []const u8,
@@ -64,8 +65,19 @@ pub const Form = struct {
 };
 
 /// Null: the language has no test form inside a source file, a glob selects its tests.
-pub fn form_of(builtin: grammars.Builtin) ?*const Form {
-    return if (grammars.BUILTINS.getPtrConst(builtin).tests) |*form| form else null;
+pub fn form_of(builtin: grammars.Builtin) ?Form {
+    return form_for(null, @tagName(builtin));
+}
+
+/// The test form of the language `lang_id` in `config` (null: the embedded `imports.zon`).
+/// Any built-in or installed grammar takes its form from the config, so a runtime override
+/// changes it with no rebuild.
+pub fn form_for(config: ?*const import_config.ImportConfig, lang_id: []const u8) ?Form {
+    const rule = if (config) |loaded|
+        loaded.get(lang_id)
+    else
+        import_config.ImportConfig.default_rule(lang_id);
+    return (rule orelse return null).lower.tests;
 }
 
 /// The tests of a file that no tree describes: none in a language with no test form or no grammar.
@@ -93,7 +105,29 @@ pub fn find(
     tree: *const ts.Tree,
     source: []const u8,
 ) Allocator.Error!TestBlocks {
-    const form = form_of(builtin) orelse return .{ .known = true, .ranges = &.{} };
+    return find_form(arena, form_of(builtin), tree, source);
+}
+
+/// The test ranges of one parsed file with the test form of `lang_id` in `config` (null: the
+/// embedded `imports.zon`).
+pub fn find_with_config(
+    arena: Allocator,
+    config: ?*const import_config.ImportConfig,
+    lang_id: []const u8,
+    tree: *const ts.Tree,
+    source: []const u8,
+) Allocator.Error!TestBlocks {
+    return find_form(arena, form_for(config, lang_id), tree, source);
+}
+
+/// The test ranges of one parsed file with `form` (null: the language has no test form).
+pub fn find_form(
+    arena: Allocator,
+    form_or_null: ?Form,
+    tree: *const ts.Tree,
+    source: []const u8,
+) Allocator.Error!TestBlocks {
+    const form = form_or_null orelse return .{ .known = true, .ranges = &.{} };
     var word: usize = next_word(source, form.word, 0);
     if (word == source.len) return .{ .known = true, .ranges = &.{} };
     var ranges: std.ArrayList(Range) = .empty;

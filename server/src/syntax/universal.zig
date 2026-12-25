@@ -162,9 +162,9 @@ pub const LangInfo = struct {
 };
 
 pub const SOURCE_BYTES_MAX: u32 = 16 << 20;
-const NODES_MAX: u32 = 4_000_000;
+pub const NODES_MAX: u32 = 4_000_000;
 const NODES_FILTERED_MAX: u32 = 8_000_000;
-const ROWS_PER_FILE_MAX: u32 = 262_144;
+pub const ROWS_PER_FILE_MAX: u32 = 262_144;
 const RECURSION_MAX: u32 = 64;
 
 /// Receiver and leaf parts split from a qualified callee (`a.b.c` -> `a.b` + `c`, `ns::fn` -> `ns` + `fn`).
@@ -217,7 +217,7 @@ pub fn split_callee_parts(callee: []const u8) CalleeParts {
     return .{ .receiver = "", .leaf = callee };
 }
 
-const FILE_ALIASES_MAX: usize = 256;
+pub const FILE_ALIASES_MAX: usize = 256;
 const ALIAS_HOPS_MAX: usize = 8;
 
 /// What an alias stands for. `path` is set only for an import (see `CallRow.resolved_path`).
@@ -267,7 +267,7 @@ pub const FileAliasMap = struct {
     }
 
     /// An import ends the hops: the names behind it belong to another file.
-    fn resolve(
+    pub fn resolve(
         self: *const FileAliasMap,
         arena: Allocator,
         callee: []const u8,
@@ -309,7 +309,7 @@ pub const FileAliasMap = struct {
     }
 };
 
-fn find_first_member_sep(s: []const u8) ?usize {
+pub fn find_first_member_sep(s: []const u8) ?usize {
     for (s, 0..) |c, i| {
         if (c == '.' or c == ':') return i;
     }
@@ -452,7 +452,7 @@ fn import_path(
     return std.fs.path.resolveAllocPosix(arena, &.{ dir, raw });
 }
 
-fn file_module_name(arena: Allocator, file_path: []const u8) Allocator.Error![]const u8 {
+pub fn file_module_name(arena: Allocator, file_path: []const u8) Allocator.Error![]const u8 {
     var segs: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, file_path, '/');
     while (it.next()) |seg| {
@@ -692,7 +692,7 @@ fn extract_alias_binding(
     return .{ .alias = lhs_name, .rhs_node = rhs_node };
 }
 
-fn collect_file_alias(
+pub fn collect_file_alias(
     arena: Allocator,
     map: *FileAliasMap,
     file_path: []const u8,
@@ -1126,8 +1126,23 @@ pub fn test_blocks_of(
     source: []const u8,
     tree: *const ts.Tree,
 ) Allocator.Error!TestBlocks {
-    const builtin = language_for_path(path).builtin orelse return .without_tree(null);
-    return .find(arena, builtin, tree, source);
+    return test_blocks_with_config(arena, null, path, source, tree);
+}
+
+/// The tests inside the file `path` with the test form of its language in `config` (null: the
+/// embedded `imports.zon`), so a runtime override of `lower.tests` changes the test flags.
+pub fn test_blocks_with_config(
+    arena: Allocator,
+    config: ?*const import_config.ImportConfig,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+) Allocator.Error!TestBlocks {
+    const info = language_for_path(path);
+    const lang_id = if (info.builtin) |builtin| @tagName(builtin) else info.id;
+    const form = if (lang_id.len > 0) TestBlocks.form_for(config, lang_id) else null;
+    if (info.builtin == null and form == null) return .without_tree(null);
+    return .find_form(arena, form, tree, source);
 }
 
 /// Sets `test_block` of rows that the line scan gave.
@@ -1228,7 +1243,7 @@ pub fn extract_calls_with_config(
     var aliases =
         try extract_file_aliases_from_tree(arena, path, source, tree, alias_rules, &lower);
     aliases.lower = lower;
-    return extract_calls_with_aliases(arena, path, source, tree, defs, filter, &aliases);
+    return calls_with_aliases(arena, path, source, tree, defs, filter, &aliases, config);
 }
 
 /// The call rows of a file with the aliases that `walk_into_facts` found: a caller that has the
@@ -1242,11 +1257,25 @@ pub fn extract_calls_with_aliases(
     filter: NameFilter,
     aliases: *const FileAliasMap,
 ) Allocator.Error!CallsExtract {
+    return calls_with_aliases(arena, path, source, tree, defs, filter, aliases, null);
+}
+
+/// `extract_calls_with_aliases` with the test form of `config` for the test flags.
+fn calls_with_aliases(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    defs: []const Finder.Def,
+    filter: NameFilter,
+    aliases: *const FileAliasMap,
+    config: ?*const import_config.ImportConfig,
+) Allocator.Error!CallsExtract {
     var rows: std.ArrayList(CallRow) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
     var enc: EnclosingCursor = .init(defs);
-    const blocks = try test_blocks_of(arena, path, source, tree);
+    const blocks = try test_blocks_with_config(arena, config, path, source, tree);
     const lower = aliases.lower orelse lower: {
         const rule = lang_rule_for_path(path, null);
         break :lower lower_rule_of(if (rule) |*r| r else null, null);
@@ -1409,7 +1438,8 @@ pub fn extract_imports_with_config(
     var rows: std.ArrayList(ImportRow) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
-    const blocks: TestBlocks = try .find(arena, builtin, tree, source);
+    const lang_id = @tagName(builtin);
+    const blocks: TestBlocks = try .find_with_config(arena, config, lang_id, tree, source);
     const alias_rule: ?import_config.LangRule = if (config) |cfg|
         cfg.get(@tagName(builtin))
     else
@@ -1725,7 +1755,7 @@ fn extract_declared_types_with_map(
 }
 
 /// Adds the names that the import `node` binds.
-fn bind_import(
+pub fn bind_import(
     arena: Allocator,
     source: []const u8,
     node: ts.Node,
@@ -2072,7 +2102,7 @@ pub fn extract_refs_filtered_status_with_config(
     );
 }
 
-fn extract_refs_filtered_status_limit(
+pub fn extract_refs_filtered_status_limit(
     arena: Allocator,
     path: []const u8,
     source: []const u8,
@@ -2086,7 +2116,7 @@ fn extract_refs_filtered_status_limit(
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
     var enc: EnclosingCursor = .init(defs);
-    const blocks = try test_blocks_of(arena, path, source, tree);
+    const blocks = try test_blocks_with_config(arena, config, path, source, tree);
     // The same rule as the call walk, so that the call and ref rows of a file agree.
     const lang_rule = lang_rule_for_path(path, config);
     const rule_ptr: ?*const import_config.LangRule = if (lang_rule) |*r| r else null;
@@ -2896,12 +2926,12 @@ fn extract_inline_links(
 // ---------------------------------------------------------------------------
 
 /// Whether `kind` is a call node of the language: `call_nodes` and `new_nodes` in `imports.zon`.
-fn is_call_node(kind: []const u8, lower: *const import_config.LowerRule) bool {
+pub fn is_call_node(kind: []const u8, lower: *const import_config.LowerRule) bool {
     return slice_contains(lower.call_nodes, kind) or slice_contains(lower.new_nodes, kind);
 }
 
 /// The lowering rule of a language: `rule.lower` (merged over the defaults), else the defaults.
-fn lower_rule_of(
+pub fn lower_rule_of(
     rule: ?*const import_config.LangRule,
     config: ?*const import_config.ImportConfig,
 ) import_config.LowerRule {
@@ -2911,7 +2941,7 @@ fn lower_rule_of(
 }
 
 /// The rule of the language of `path` in `config`, else in the embedded default config.
-fn lang_rule_for_path(
+pub fn lang_rule_for_path(
     path: []const u8,
     config: ?*const import_config.ImportConfig,
 ) ?import_config.LangRule {
@@ -3077,7 +3107,7 @@ fn qualifier_text_of(
 }
 
 /// Extracts AST-based member qualifier info for an identifier ref without scanning raw text.
-fn ref_member_info(
+pub fn ref_member_info(
     node: ts.Node,
     source: []const u8,
     rule: ?*const import_config.LangRule,
@@ -3235,7 +3265,7 @@ fn member_suffix_from_target(target: ts.Node, text: []const u8, source: []const 
     return text;
 }
 
-fn callee_of(
+pub fn callee_of(
     node: ts.Node,
     kind: []const u8,
     source: []const u8,
@@ -3310,11 +3340,11 @@ const STRING_NODE_KINDS = std.StaticStringMap(void).initComptime(.{
     .{ "quoted_string", {} },
 });
 
-fn is_string_node(kind: []const u8) bool {
+pub fn is_string_node(kind: []const u8) bool {
     return STRING_NODE_KINDS.has(kind);
 }
 
-fn string_has_interpolation(node: ts.Node) bool {
+pub fn string_has_interpolation(node: ts.Node) bool {
     const count = ts.ts_node_named_child_count(node);
     var i: u32 = 0;
     while (i < count) : (i += 1) {
@@ -3374,7 +3404,7 @@ pub fn unquote_string(arena: Allocator, raw: []const u8) Allocator.Error![]const
     return raw;
 }
 
-fn classify_comment(kind: []const u8, text: []const u8) CommentKind {
+pub fn classify_comment(kind: []const u8, text: []const u8) CommentKind {
     if (std.mem.find(u8, kind, "doc") != null) return .doc;
     if (std.mem.startsWith(u8, text, "///") or
         std.mem.startsWith(u8, text, "//!") or
@@ -3396,7 +3426,7 @@ fn classify_comment(kind: []const u8, text: []const u8) CommentKind {
 
 /// An import row for an import node, with its line facts. The line facts scan the line, so they
 /// are made only for a node that is an import: this runs for every node of a tree.
-fn extract_import_node(
+pub fn extract_import_node(
     arena: Allocator,
     path: []const u8,
     source: []const u8,
@@ -3520,7 +3550,7 @@ fn extract_rule_import_target(
     return try first_string_child(arena, node, source);
 }
 
-fn normalize_import_target(raw: []const u8, rule: *const import_config.LangRule) []const u8 {
+pub fn normalize_import_target(raw: []const u8, rule: *const import_config.LangRule) []const u8 {
     var out = std.mem.trim(u8, raw, " \t\r\n;");
     for (rule.strip_prefixes) |prefix| {
         if (prefix.len > 0 and std.mem.startsWith(u8, out, prefix)) {
@@ -3530,7 +3560,7 @@ fn normalize_import_target(raw: []const u8, rule: *const import_config.LangRule)
     }
     return out;
 }
-fn apply_import_alias_rule(
+pub fn apply_import_alias_rule(
     node: ts.Node,
     source: []const u8,
     row: *ImportRow,
@@ -3604,7 +3634,7 @@ fn first_named_child(node: ts.Node, skip: ?ts.Node) ?ts.Node {
     return null;
 }
 
-fn slice_contains(haystack: []const []const u8, needle: []const u8) bool {
+pub fn slice_contains(haystack: []const []const u8, needle: []const u8) bool {
     for (haystack) |item| {
         if (std.mem.eql(u8, item, needle)) return true;
     }
@@ -3669,7 +3699,7 @@ const IDENT_NODE_KINDS = std.StaticStringMap(void).initComptime(.{
     .{ "shorthand_field_identifier", {} },
 });
 
-fn is_identifier_kind(kind: []const u8) bool {
+pub fn is_identifier_kind(kind: []const u8) bool {
     return IDENT_NODE_KINDS.has(kind);
 }
 
@@ -3800,7 +3830,7 @@ fn is_def_binding_node(node: ts.Node, rule: ?*const import_config.LangRule) bool
     return true;
 }
 
-fn classify_ref(
+pub fn classify_ref(
     node: ts.Node,
     defs: []const Finder.Def,
     line: u32,
@@ -3871,7 +3901,7 @@ pub fn has_import_rule(
 
 /// Amortized O(1) enclosing-definition lookup for monotonically increasing line numbers.
 /// Falls back to exact linear scan if `defs` is unsorted, lines go backwards, or nesting > 64.
-const EnclosingCursor = struct {
+pub const EnclosingCursor = struct {
     defs: []const Finder.Def,
     sorted: bool,
     overflowed: bool = false,
@@ -3882,7 +3912,7 @@ const EnclosingCursor = struct {
 
     const ACTIVE_MAX: usize = 64;
 
-    fn init(defs: []const Finder.Def) EnclosingCursor {
+    pub fn init(defs: []const Finder.Def) EnclosingCursor {
         var sorted = true;
         if (defs.len > 1) {
             for (defs[0 .. defs.len - 1], defs[1..]) |a, b| {
@@ -3895,16 +3925,16 @@ const EnclosingCursor = struct {
         return .{ .defs = defs, .sorted = sorted };
     }
 
-    const EnclosingInfo = struct {
+    pub const EnclosingInfo = struct {
         name: []const u8 = "",
         enclosing_type: []const u8 = "",
     };
 
-    fn lookup(self: *EnclosingCursor, line: u32) []const u8 {
+    pub fn lookup(self: *EnclosingCursor, line: u32) []const u8 {
         return self.lookup_info(line).name;
     }
 
-    fn lookup_info(self: *EnclosingCursor, line: u32) EnclosingInfo {
+    pub fn lookup_info(self: *EnclosingCursor, line: u32) EnclosingInfo {
         if (self.defs.len == 0) return .{};
         if (!self.sorted or self.overflowed or line < self.last_line) {
             return enclosing_info(self.defs, line);
@@ -4035,7 +4065,7 @@ const LineIndex = struct {
     }
 };
 
-fn line_text_at_byte(source: []const u8, byte: u32) []const u8 {
+pub fn line_text_at_byte(source: []const u8, byte: u32) []const u8 {
     if (byte >= source.len) return "";
     var start: usize = byte;
     while (start > 0 and source[start - 1] != '\n') start -= 1;

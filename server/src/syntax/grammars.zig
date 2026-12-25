@@ -6,7 +6,6 @@ const std = @import("std");
 const assert = std.debug.assert;
 const ts = @import("ts.zig");
 const cut_text = @import("cut_text.zig");
-const TestBlocks = @import("test_blocks.zig");
 const DefKind = @import("../scout/finder.zig").DefKind;
 
 /// The grammars compiled into the binary. build.zig lists the same ids (`BUILTIN_GRAMMARS`).
@@ -89,8 +88,6 @@ pub const BuiltinEntry = struct {
     highlights: []const u8,
     precedence: Precedence = .first,
     cut: ?cut_text.Rule = null,
-    /// What the tree calls a test. Null: the language has no test form inside a source file.
-    tests: ?TestBlocks.Form = null,
 };
 
 pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
@@ -122,18 +119,6 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
         .extensions = &.{"rs"},
         .highlights = @embedFile("grammar_rust_highlights"),
         .cut = cut_text.RUST,
-        .tests = .{
-            .word = "test",
-            .attribute = .{
-                .before = &.{"attribute_item"},
-                .inside = &.{"inner_attribute_item"},
-                .between = &.{ "line_comment", "block_comment" },
-                .name = "test",
-                .separator = "::",
-                .condition = "cfg",
-                .condition_all = "all",
-            },
-        },
     },
     .cpp = .{
         .language = tree_sitter_cpp,
@@ -178,7 +163,6 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
         .extensions = &.{ "zig", "zon" },
         .highlights = @embedFile("grammar_zig_highlights"),
         .cut = cut_text.ZIG,
-        .tests = .{ .word = "test", .blocks = &.{"test_declaration"} },
         .precedence = .last,
     },
     .javascript = .{
