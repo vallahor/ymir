@@ -4763,3 +4763,64 @@ test "repo_query: CodeIr zone pruning and pure count match off mode" {
         );
     }
 }
+test "repo_query: grammar-less language lowers through CodeIr approximate frontend and runtime zon override" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const fx = try TestFixture.init(a);
+    defer fx.deinit();
+    try TestFixture.write_file(fx.tmp.dir, "hs/App.hs",
+        \\module App where
+        \\import Data.List (sortBy)
+        \\data Color = Red | Blue
+        \\greet name = putStrLn (formatName name)
+        \\
+    );
+    try TestFixture.write_file(fx.tmp.dir, ".ymir/syntax/imports.zon",
+        \\.{
+        \\    .languages = .{
+        \\        .{
+        \\            .lang = "mylang",
+        \\            .extensions = .{".mylang"},
+        \\            .lower = .{
+        \\                .approx = .{
+        \\                    .line_comments = .{"#"},
+        \\                    .string_quotes = "\"",
+        \\                },
+        \\            },
+        \\        },
+        \\    },
+        \\}
+        \\
+    );
+    try TestFixture.write_file(fx.tmp.dir, "custom/sample.mylang",
+        \\# def ignored_comment(x)
+        \\def custom_entry(x)
+        \\  helper_call(x)
+        \\
+    );
+
+    const hs_imports = try run_repo_query(&fx.scout, a,
+        \\{"from":"imports","path":"hs"}
+    , true);
+    try std.testing.expect(!hs_imports.failed);
+    const hs_parsed = try std.json.parseFromSliceLeaky(JsonValue, a, hs_imports.details_json, .{});
+    try std.testing.expectEqualStrings("fallback", hs_parsed.object.get("coverage").?.string);
+    try std.testing.expect(std.mem.find(u8, hs_imports.text, "Data.List") != null);
+    try std.testing.expect(std.mem.find(u8, hs_imports.text, "approximate fallback") != null);
+
+    const hs_calls = try run_repo_query(&fx.scout, a,
+        \\{"from":"calls","path":"hs"}
+    , true);
+    try std.testing.expect(!hs_calls.failed);
+    try std.testing.expect(std.mem.find(u8, hs_calls.text, "formatName") != null);
+
+    const custom_defs = try run_repo_query(&fx.scout, a,
+        \\{"from":"symbols","path":"custom"}
+    , true);
+    try std.testing.expect(!custom_defs.failed);
+    try std.testing.expect(std.mem.find(u8, custom_defs.text, "custom_entry") != null);
+    try std.testing.expect(std.mem.find(u8, custom_defs.text, "ignored_comment") == null);
+    try std.testing.expect(std.mem.find(u8, custom_defs.text, "approximate fallback") != null);
+}

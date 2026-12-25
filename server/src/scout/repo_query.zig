@@ -2873,6 +2873,8 @@ pub const Partial = enum {
     parses_max,
     /// The time limit stopped the scan, or the call was canceled.
     deadline,
+    /// A file exceeded the per-file AST row or node limit (`ROWS_PER_FILE_MAX` / `NODES_MAX`).
+    file_rows_max,
 };
 
 const ScanResult = struct {
@@ -3143,6 +3145,10 @@ const FileScan = union(enum) {
     pairs: []const universal.PairRow,
     ast: []const ast_query.AstMatch,
     zone_count: u32,
+};
+const FileScanOut = struct {
+    scan: FileScan,
+    complete: bool = true,
 };
 
 /// Parses `src` once and reads the entity's items and the enclosing definitions from that
@@ -3804,6 +3810,118 @@ fn code_ir_scan(
     };
     return .{ .scan = scan, .complete = complete };
 }
+fn approx_rule_active(rule: import_config.ApproxRule) bool {
+    return rule.line_comments.len > 0 or
+        rule.block_comment_open.len > 0 or
+        rule.string_quotes.len > 0;
+}
+
+/// Lowers and scans a grammar-less file through the generic approximate CodeIr frontend
+/// (`#1584`) when `imports.zon` (or a runtime override) provides `lower.approx` markers for
+/// the file's language. Returns null when no approx rule applies.
+fn code_ir_approx_scan(
+    scout: *Scout,
+    arena: Allocator,
+    plan: *CodeIrPlan,
+    entity: RepoEntity,
+    src: scout_query.Source,
+    name_filter: universal.NameFilter,
+    zone_want: ZoneWant,
+    pure_zone_count: bool,
+) Allocator.Error!?ScanCache.BatchScan {
+    if (plan.mode != .on or !is_code_ir_entity(entity)) return null;
+    const store = scout.store orelse return null;
+    const lower_approx = code_ir.lower_approx;
+    const lang = lower_approx.lang_of(plan.import_cfg, src.path);
+    if (lang.len == 0) return null;
+    const rule = lower_approx.approx_rule(plan.import_cfg, lang);
+    if (!approx_rule_active(rule)) return null;
+
+    const identity: CodeIrPlan.Identity = .{
+        .grammar_hash = lower_approx.grammar_hash(lang),
+        .schema_hash = lower_approx.schema_hash(plan.import_cfg, lang, src.path),
+    };
+    const file_hash = Store.AstCache.make_file_hash(src.path, src.data);
+    const key = file_hash.for_code_ir(identity.grammar_hash, identity.schema_hash);
+    const stamp_key: ?Store.AstCache.StampKey = if (src.stamp) |st| .{
+        .entity = Store.AstCache.CODE_IR_ENTITY,
+        .path_hash = file_hash.path_hash,
+        .stamp = st,
+    } else null;
+
+    var held_buf: ?[]align(8) const u8 = null;
+    if (try store.ast_cache.get_copy(scout.io, arena, key)) |hit| {
+        switch (hit.entry) {
+            .code_ir => |ir| {
+                if (ir.grammar_hash == identity.grammar_hash and
+                    ir.schema_hash == identity.schema_hash)
+                {
+                    held_buf = ir.buffer;
+                }
+            },
+            else => {},
+        }
+    }
+    if (held_buf == null) {
+        if (store.disk_cache) |cache| {
+            if (try code_ir_disk_get(cache, arena, file_hash.path_hash, src, identity)) |buf| {
+                try store.ast_cache.put_with_stamp(scout.io, key, stamp_key, .{ .code_ir = .{
+                    .buffer = buf,
+                    .grammar_hash = identity.grammar_hash,
+                    .schema_hash = identity.schema_hash,
+                } }, true);
+                store.ast_cache.note_disk_hit();
+                held_buf = buf;
+            }
+        }
+    }
+    if (held_buf == null) {
+        var scratch_state: std.heap.ArenaAllocator = .init(plan.gpa);
+        defer scratch_state.deinit();
+        const owned = lower_approx.lower(plan.gpa, scratch_state.allocator(), .{
+            .path = src.path,
+            .content = src.data,
+            .lang = lang,
+            .config = plan.import_cfg,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => |oom| return oom,
+            else => return null,
+        };
+        defer plan.gpa.free(owned);
+        store.ast_cache.note_lowering();
+        try store.ast_cache.put_with_stamp(scout.io, key, stamp_key, .{ .code_ir = .{
+            .buffer = owned,
+            .grammar_hash = identity.grammar_hash,
+            .schema_hash = identity.schema_hash,
+        } }, true);
+        if (store.disk_cache) |cache| {
+            const DiskCache = code_ir.disk_cache.DiskCache;
+            const stamp_hash = if (src.stamp) |stamp|
+                DiskCache.pack_stamp(stamp)
+            else
+                DiskCache.NO_STAMP;
+            _ = cache.enqueue(.{
+                .path_hash = file_hash.path_hash,
+                .stamp_hash = stamp_hash,
+                .buffer = owned,
+            });
+        }
+        const copy = try arena.alignedAlloc(u8, .@"8", owned.len);
+        @memcpy(copy, owned);
+        held_buf = copy;
+    }
+    const buffer = held_buf orelse return null;
+    return try code_ir_scan(
+        arena,
+        buffer,
+        entity,
+        src,
+        name_filter,
+        zone_want,
+        pure_zone_count,
+        false,
+    );
+}
 
 /// Wanted names a file's name filter is probed with at most; more are not probed.
 const CODE_IR_FUSE_PROBES_MAX: usize = 256;
@@ -3987,9 +4105,12 @@ fn scan_file(
     parser: *universal.ReusedParser,
     src: scout_query.Source,
     task: ScanTask,
-) Allocator.Error!FileScan {
+) Allocator.Error!FileScanOut {
     if (try ast_cache_lookup(context.scout, arena, context.entity, src, context.name_filter)) |cached| {
-        return try filter_cached_scan(arena, cached.scan, context.name_filter);
+        return .{
+            .scan = try filter_cached_scan(arena, cached.scan, context.name_filter),
+            .complete = cached.complete,
+        };
     }
     if (context.code_ir) |plan| {
         if (plan.mode == .on and is_code_ir_entity(context.entity)) {
@@ -4014,12 +4135,15 @@ fn scan_file(
                     context.pure_zone_count,
                     false,
                 )) |hit| {
-                    return try filter_cached_scan(arena, hit.scan, filter);
+                    return .{
+                        .scan = try filter_cached_scan(arena, hit.scan, filter),
+                        .complete = hit.complete,
+                    };
                 }
             }
         }
     }
-    const tree = parser.parse(task.builtin, src.data, context.stop) orelse return .failed;
+    const tree = parser.parse(task.builtin, src.data, context.stop) orelse return .{ .scan = .failed };
     defer ts.ts_tree_delete(tree);
     const defs: []const Finder.Def = switch (context.entity) {
         .symbols => (try TreeFinder.defs_from_tree_with_metadata(
@@ -4121,7 +4245,7 @@ fn scan_file(
         }
     }
     try ast_cache_store(context.scout, context.entity, src, context.name_filter, result, complete);
-    return result;
+    return .{ .scan = result, .complete = complete };
 }
 
 /// Decides which built rows the scan keeps before the caller filters them with `where`.
@@ -5450,11 +5574,14 @@ pub const LateFiles = struct {
         needs_content: bool,
         zone_want: ZoneWant,
         pure_zone_count: bool,
-    ) Allocator.Error!?FileScan {
+    ) Allocator.Error!?FileScanOut {
         const store = scout.store orelse return null;
         const key = stamp_key(scout, entity, source, name_filter.active()) orelse return null;
         if (try ast_cache_lookup_by_stamp(scout, arena, entity, key, name_filter)) |held| {
-            return try filter_cached_scan(arena, held.scan, name_filter);
+            return .{
+                .scan = try filter_cached_scan(arena, held.scan, name_filter),
+                .complete = held.complete,
+            };
         }
         if (plan) |cir_plan| {
             if (cir_plan.mode == .on and is_code_ir_entity(entity) and !needs_content) {
@@ -5481,7 +5608,10 @@ pub const LateFiles = struct {
                                     pure_zone_count,
                                     true,
                                 )) |scanned| {
-                                    return try filter_cached_scan(arena, scanned.scan, name_filter);
+                                    return .{
+                                        .scan = try filter_cached_scan(arena, scanned.scan, name_filter),
+                                        .complete = scanned.complete,
+                                    };
                                 }
                             }
                         },
@@ -5666,7 +5796,7 @@ pub const ScanPrefetch = struct {
     /// The scan loop's own parser; used only while no worker runs.
     main_parser: universal.ReusedParser = .{},
 
-    const Slot = struct { ready: bool, result: FileScan };
+    const Slot = struct { ready: bool, result: FileScan, complete: bool = true };
 
     pub fn init(worker_count: u32) ScanPrefetch {
         assert(worker_count >= 1 and worker_count <= SCAN_THREADS_MAX);
@@ -5796,7 +5926,11 @@ pub const ScanPrefetch = struct {
                     // The loop scans this file itself and meets the error there.
                     error.OutOfMemory => continue,
                 };
-            prefetch.slots[slot_idx] = .{ .ready = true, .result = result };
+            prefetch.slots[slot_idx] = .{
+                .ready = true,
+                .result = result.scan,
+                .complete = result.complete,
+            };
         }
     }
 };
@@ -5841,6 +5975,8 @@ fn scan_entity(
         false;
     var unread: std.ArrayList([]const u8) = .empty;
     var refused: std.ArrayList([]const u8) = .empty;
+    var truncated_files: std.ArrayList([]const u8) = .empty;
+    var truncated_count: usize = 0;
     var tree_budget: TreeBudget = .{};
     // For `from="ast"`, extract match, inside, not_inside, and match literals upfront.
     var ast_match_src: []const u8 = "";
@@ -6187,18 +6323,21 @@ fn scan_entity(
         const is_late = LateFiles.is_late(src, no_content);
         if (is_late) {
             _ = file_arena.reset(.retain_capacity);
-            const stored: ?FileScan = stored: {
+            const stored: ?FileScanOut = stored: {
                 if (scan_prefilter.active() and !no_content) break :stored null;
                 if (cache.batch_scans.get(ScanCache.BatchKey.make(entity, src.path))) |hit| {
                     if (!scan_name_filter.active() or
                         (entity != .calls and entity != .refs) or
                         hit.complete)
                     {
-                        break :stored try filter_cached_scan(
-                            file_arena.allocator(),
-                            hit.scan,
-                            scan_name_filter,
-                        );
+                        break :stored .{
+                            .scan = try filter_cached_scan(
+                                file_arena.allocator(),
+                                hit.scan,
+                                scan_name_filter,
+                            ),
+                            .complete = hit.complete,
+                        };
                     }
                 }
                 if (scan_prefilter.active()) break :stored null;
@@ -6214,11 +6353,15 @@ fn scan_entity(
                     pure_zone_count,
                 );
             };
-            if (stored) |scan| if (files_parsed < parses_max) {
+            if (stored) |held| if (files_parsed < parses_max) {
                 files_scanned += 1;
                 files_parsed += 1;
                 syntax_files += 1;
-                try append_scan_rows(arena, &rows, &scratch_row, &gate, scan, &modules, true);
+                if (!held.complete) {
+                    truncated_count += 1;
+                    if (truncated_files.items.len < 16) try truncated_files.append(arena, src.path);
+                }
+                try append_scan_rows(arena, &rows, &scratch_row, &gate, held.scan, &modules, true);
                 continue;
             };
             src = try late.open(scout, arena, sources, idx, plan_filter, no_content, &prefetch);
@@ -6302,7 +6445,11 @@ fn scan_entity(
         // `symbols` uses parallel ScanPrefetch for built-in TreeFinder grammars; non-builtin or
         // custom finders stay on the finder + line/grep fallback path.
         if (entity == .symbols and (!TreeFinder.is_tree_finder(scout.finder) or lang_info.builtin == null)) {
-            if (lang_info.builtin == null and lang_info.id.len == 0 and
+            const approx_lang = if (scan_code_ir) |plan|
+                code_ir.lower_approx.lang_of(plan.import_cfg, src.path)
+            else
+                "";
+            if (lang_info.builtin == null and lang_info.id.len == 0 and approx_lang.len == 0 and
                 glob_pat.len == 0 and sources.len > 1 and is_non_code_fallback_file(src.path))
             {
                 continue;
@@ -6322,6 +6469,75 @@ fn scan_entity(
                 .{ .known = true, .ranges = &.{} }
             else
                 .unknown;
+            if (!used_syntax) {
+                if (scan_code_ir) |plan| {
+                    if (try code_ir_approx_scan(
+                        scout,
+                        work,
+                        plan,
+                        .symbols,
+                        src,
+                        scan_name_filter,
+                        zone_want,
+                        pure_zone_count,
+                    )) |approx| {
+                        fallback_files += 1;
+                        if (!approx.complete) {
+                            truncated_count += 1;
+                            if (truncated_files.items.len < 16) {
+                                try truncated_files.append(arena, src.path);
+                            }
+                        }
+                        try record_fallback_note(
+                            arena,
+                            scout.finder,
+                            &fallback_notes,
+                            src.path,
+                            "approximate fallback (no tree-sitter grammar)",
+                        );
+                        if (approx.scan == .zone_count) {
+                            try append_scan_rows(
+                                arena,
+                                &rows,
+                                &scratch_row,
+                                &gate,
+                                approx.scan,
+                                &modules,
+                                is_late,
+                            );
+                            continue;
+                        }
+                        const approx_syms = approx.scan.symbols;
+                        const merged = if (finder_defs.len > 0)
+                            try universal.merge_symbol_rows_by_line(
+                                work,
+                                approx_syms,
+                                try universal.extract_symbols(
+                                    work,
+                                    src.path,
+                                    src.data,
+                                    finder_defs,
+                                    .unknown,
+                                ),
+                            )
+                        else
+                            approx_syms;
+                        if (scan_name_filter.active() and
+                            grep_candidates.items.len < FALLBACK_GREP_CANDIDATES_MAX and
+                            !symbol_rows_match_filter(merged, scan_name_filter))
+                        {
+                            const text = if (is_late) try arena.dupe(u8, src.data) else src.data;
+                            try grep_candidates.append(arena, .{ .path = src.path, .data = text });
+                        }
+                        var symbol_rows: std.ArrayList(Row) = .empty;
+                        try append_symbol_rows(work, &symbol_rows, merged);
+                        for (symbol_rows.items) |*r| {
+                            try keep_row(arena, &rows, r, &gate, is_late);
+                        }
+                        continue;
+                    }
+                }
+            }
             const syms: []const universal.SymbolRow = if (used_syntax)
                 try universal.extract_symbols(work, src.path, src.data, finder_defs, blocks)
             else blk: {
@@ -6369,11 +6585,58 @@ fn scan_entity(
             if (entity == .calls or entity == .strings or entity == .comments or
                 entity == .imports or entity == .refs)
             {
+                const approx_lang = if (scan_code_ir) |plan|
+                    code_ir.lower_approx.lang_of(plan.import_cfg, src.path)
+                else
+                    "";
                 if ((entity == .calls or entity == .imports or entity == .refs) and
-                    lang_info.id.len == 0 and glob_pat.len == 0 and sources.len > 1 and
+                    lang_info.id.len == 0 and approx_lang.len == 0 and
+                    glob_pat.len == 0 and sources.len > 1 and
                     is_non_code_fallback_file(src.path))
                 {
                     continue;
+                }
+                if (scan_code_ir) |plan| {
+                    if (try code_ir_approx_scan(
+                        scout,
+                        work,
+                        plan,
+                        entity,
+                        src,
+                        scan_name_filter,
+                        zone_want,
+                        pure_zone_count,
+                    )) |approx| {
+                        fallback_files += 1;
+                        if (!approx.complete) {
+                            truncated_count += 1;
+                            if (truncated_files.items.len < 16) {
+                                try truncated_files.append(arena, src.path);
+                            }
+                        }
+                        try record_fallback_note(
+                            arena,
+                            scout.finder,
+                            &fallback_notes,
+                            src.path,
+                            "approximate fallback (no tree-sitter grammar)",
+                        );
+                        const filtered_scan = try filter_cached_scan(
+                            work,
+                            approx.scan,
+                            scan_name_filter,
+                        );
+                        try append_scan_rows(
+                            arena,
+                            &rows,
+                            &scratch_row,
+                            &gate,
+                            filtered_scan,
+                            &modules,
+                            is_late,
+                        );
+                        continue;
+                    }
                 }
                 fallback_files += 1;
                 try record_fallback_note(
@@ -6472,7 +6735,7 @@ fn scan_entity(
             .lang_info = lang_info,
             .compiled = if (entity == .ast) compiled_ast.get(builtin) else null,
         };
-        const scanned: FileScan, const copy: bool = scanned: {
+        const scanned_out: FileScanOut, const copy: bool = scanned: {
             const batch_cacheable = cache.in_batch and switch (entity) {
                 .symbols, .calls, .imports, .refs, .strings, .comments => true,
                 else => false,
@@ -6488,7 +6751,10 @@ fn scan_entity(
                         hit.complete)
                     {
                         break :scanned .{
-                            try filter_cached_scan(arena, hit.scan, scan_name_filter),
+                            FileScanOut{
+                                .scan = try filter_cached_scan(arena, hit.scan, scan_name_filter),
+                                .complete = hit.complete,
+                            },
                             false,
                         };
                     }
@@ -6507,7 +6773,10 @@ fn scan_entity(
                     try cache.batch_scans.put(arena, bkey, cached);
                 }
                 break :scanned .{
-                    try filter_cached_scan(work, cached.scan, scan_name_filter),
+                    FileScanOut{
+                        .scan = try filter_cached_scan(work, cached.scan, scan_name_filter),
+                        .complete = cached.complete,
+                    },
                     is_late and !shares,
                 };
             }
@@ -6536,7 +6805,10 @@ fn scan_entity(
                 found = prefetch.take(idx);
             }
             if (found) |held| {
-                if (held.ready) break :scanned .{ held.result, true };
+                if (held.ready) break :scanned .{
+                    FileScanOut{ .scan = held.result, .complete = held.complete },
+                    true,
+                };
             }
             // Not in the window, or no worker reached it before a stop: parse it here.
             break :scanned .{
@@ -6544,6 +6816,11 @@ fn scan_entity(
                 is_late,
             };
         };
+        const scanned = scanned_out.scan;
+        if (!scanned_out.complete) {
+            truncated_count += 1;
+            if (truncated_files.items.len < 16) try truncated_files.append(arena, src.path);
+        }
         if (scanned == .failed) {
             if (entity == .symbols) {
                 fallback_files += 1;
@@ -6693,6 +6970,32 @@ fn scan_entity(
         try issues.append(arena, .{
             .kind = .files_unread,
             .message = try unread_message(arena, .over_bound, unread.items),
+        });
+    }
+    if (truncated_count > 0) {
+        if (partial == null) partial = .file_rows_max;
+        var msg_buf: std.Io.Writer.Allocating = .init(arena);
+        const w = &msg_buf.writer;
+        w.print(
+            "per-file AST row/node limit truncated {d} file(s)",
+            .{truncated_count},
+        ) catch return error.OutOfMemory;
+        if (truncated_files.items.len > 0) {
+            w.writeAll(" (") catch return error.OutOfMemory;
+            const show = @min(truncated_files.items.len, 4);
+            for (truncated_files.items[0..show], 0..) |p, i| {
+                if (i > 0) w.writeAll(", ") catch return error.OutOfMemory;
+                w.writeAll(p) catch return error.OutOfMemory;
+            }
+            if (truncated_count > show) {
+                w.print(", +{d} more", .{truncated_count - show}) catch return error.OutOfMemory;
+            }
+            w.writeAll(")") catch return error.OutOfMemory;
+        }
+        w.writeAll("; narrow with name= or path= for complete results") catch return error.OutOfMemory;
+        try issues.append(arena, .{
+            .kind = .files_unread,
+            .message = msg_buf.written(),
         });
     }
     const pre_agg = gate.stream_distinct != null and !gate.stream_distinct.?.aborted;

@@ -36,7 +36,7 @@ const SCHEMA_SEED: u64 = 0x73_63_68_65_6d_61; // "schema"
 const NO_WORD: u32 = std.math.maxInt(u32);
 /// The version of the text scan rules; a change of the scan that changes rows bumps it, so
 /// `schema_hash` drops buffers of the old scan.
-const SCAN_VERSION: u32 = 2;
+const SCAN_VERSION: u32 = 3;
 
 pub const Input = struct {
     path: []const u8,
@@ -241,13 +241,29 @@ fn encode(
     const scanned = try scan(arena, content, rule);
     const line_starts = try builder_mod.line_starts_of(arena, content);
 
-    const defs = if (line_finder.syntax_of(input.path)) |syntax|
+    const lf_defs = if (line_finder.syntax_of(input.path)) |syntax|
         try line_finder.defs(arena, syntax, content)
     else
         try line_finder.guess_defs(arena, content);
+    const fb_syms = try universal.fallback_extract_symbols(arena, input.path, content);
+    const merged_syms = if (lf_defs.len > 0)
+        try universal.merge_symbol_rows_by_line(
+            arena,
+            fb_syms,
+            try universal.extract_symbols(arena, input.path, content, lf_defs, .unknown),
+        )
+    else
+        fb_syms;
     var def_names: std.ArrayList(u32) = .empty;
-    try def_names.ensureTotalCapacity(arena, defs.len);
-    for (defs) |def| {
+    try def_names.ensureTotalCapacity(arena, merged_syms.len);
+    for (merged_syms) |sym| {
+        const def: Finder.Def = .{
+            .name = sym.name,
+            .kind = sym.kind,
+            .first = sym.line,
+            .last = sym.end_line,
+            .signature = sym.signature,
+        };
         const name_at = offset_in(content, def.name);
         if (name_at) |at| {
             // A def that the line finder saw inside a comment or a string is not code.
