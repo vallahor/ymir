@@ -353,6 +353,7 @@ fn pills(profiles: *SubagentProfiles, ctx: *Context, narrow: bool) Error!void {
             profiles.selected = index;
             profiles.renaming = false;
             profiles.deleting = false;
+            profiles.icon_picker_state.open = false;
             ctx.refresh(@src());
         }
     }
@@ -370,9 +371,13 @@ fn profile_actions(profiles: *SubagentProfiles, ctx: *Context) Error!void {
         .disabled = config.profiles.items.len == model.PROFILES_MAX,
     })) {
         const next = try model.profile_copy(config, selected);
+        if (next < profiles.profile_icons.len) {
+            profiles.profile_icons[next] = profiles.profile_icons[selected];
+        }
         profiles.selected = @fromBackingInt(@as(u8, @intCast(next)));
         profiles.deleting = false;
         profiles.renaming = false;
+        profiles.icon_picker_state.open = false;
         profiles.changed = true;
         ctx.refresh(@src());
     }
@@ -408,12 +413,17 @@ fn profile_actions(profiles: *SubagentProfiles, ctx: *Context) Error!void {
         })) {
             if (profiles.deleting) {
                 if (model.profile_delete(config, selected)) {
+                    for (selected..model.PROFILES_MAX - 1) |i| {
+                        profiles.profile_icons[i] = profiles.profile_icons[i + 1];
+                    }
+                    profiles.profile_icons[model.PROFILES_MAX - 1] = .inherit;
                     const next: u8 = if (selected > 0) selected - 1 else 0;
                     profiles.selected = @fromBackingInt(next);
                     profiles.changed = true;
                 }
                 profiles.deleting = false;
                 profiles.renaming = false;
+                profiles.icon_picker_state.open = false;
             } else {
                 profiles.deleting = true;
             }

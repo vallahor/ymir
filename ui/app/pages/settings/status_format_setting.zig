@@ -229,8 +229,8 @@ pub const WidgetId = enum(u8) {
 };
 
 pub const PALETTE_WIDGETS = [_]WidgetId{
-    .ctx,   .ctx_pct,  .tokens, .cost,     .cache,  .more,
-    .usage, .usage_5h, .model,  .thinking, .branch, .skills,
+    .ctx,      .tokens, .cost,   .more, .usage, .model,
+    .thinking, .branch, .skills, .mode, .plan,  .workflow,
 };
 
 pub const PresetId = enum(u8) { default, compact, minimal, full, hidden };
@@ -256,8 +256,8 @@ pub const PRESETS = [_]Preset{
     .{
         .id = .compact,
         .label = "Compact",
-        .desc = "Context % & cost · More hill · 5h quota",
-        .template = "{ctx%} · {cost} {fill} {more} {fill} {usage:5h}",
+        .desc = "Context & cost · More hill · Quotas",
+        .template = "{ctx} · {cost} {fill} {more} {fill} {usage}",
         .sep = .dot,
     },
     .{
@@ -270,8 +270,8 @@ pub const PRESETS = [_]Preset{
     .{
         .id = .full,
         .label = "Full",
-        .desc = "Metrics + cache · More hill · Branch & quotas",
-        .template = "{ctx} {tokens} {cost} {cache} {fill} {more} {fill} {branch} · {usage}",
+        .desc = "Metrics + model · More hill · Branch & quotas",
+        .template = "{ctx} {tokens} {cost} {model} {fill} {more} {fill} {branch} · {usage}",
         .sep = .space,
     },
     .{
@@ -553,7 +553,8 @@ const FIELDS = [_][2][]const u8{
 
 pub fn draw(setting: *Setting, ctx: *Context) Error!void {
     const tokens = titan.themes.tokens_of(&ctx.options.theme);
-    const current = setting.raw_text();
+    const raw = setting.raw_text();
+    const current = if (std.mem.trim(u8, raw, " \t").len == 0) format.DEFAULT else raw;
     var parsed = ParsedZones.parse(current);
     parsed.sep = setting.sep;
     const is_default = std.mem.eql(u8, current, format.DEFAULT);
@@ -630,7 +631,7 @@ fn draw_preview_card(
         const trimmed = std.mem.trim(u8, current, " \t");
         for (PRESETS, 0..) |preset, idx| {
             const active = std.mem.eql(u8, trimmed, preset.template) or
-                (preset.id == .hidden and parsed.is_empty());
+                (preset.id == .hidden and trimmed.len > 0 and parsed.is_empty());
             var tag_buf: [32]u8 = undefined;
             const tag = std.mem.print(
                 &tag_buf,
@@ -1161,7 +1162,7 @@ fn draw_advanced_card(setting: *Setting, ctx: *Context, current: []const u8) Err
         });
         try titan.spacer(ctx, @src(), .none);
 
-        const preview_text = if (current.len == 0 or std.mem.eql(u8, current, HIDDEN_TEMPLATE))
+        const preview_text = if (std.mem.eql(u8, current, HIDDEN_TEMPLATE))
             "(hidden)"
         else
             utf8_prefix(current, 48);
@@ -1270,7 +1271,7 @@ test "status_format_setting: presets, zone parsing, toggle, and nudge roundtrip"
 
     setting.apply_preset(.compact);
     try testing.expectEqualStrings(
-        "{ctx%} · {cost} {fill} {more} {fill} {usage:5h}",
+        "{ctx} · {cost} {fill} {more} {fill} {usage}",
         setting.value(),
     );
     try testing.expectEqual(Separator.dot, setting.sep);

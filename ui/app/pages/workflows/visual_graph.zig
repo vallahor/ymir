@@ -1143,7 +1143,14 @@ fn append_quoted(out: *std.ArrayList(u8), val: []const u8) void {
             '"' => append_str(out, "\\\""),
             '\\' => append_str(out, "\\\\"),
             '\n' => append_str(out, "\\n"),
+            '\t' => append_str(out, "\\t"),
             '\r' => {},
+            0x00...0x08, 0x0b...0x0c, 0x0e...0x1f, 0x7f => {
+                var esc: [4]u8 = undefined;
+                if (std.mem.print(&esc, "\\x{x:0>2}", .{c})) |s| {
+                    append_str(out, s);
+                } else |_| {}
+            },
             else => if (out.items.len < out.capacity) out.appendAssumeCapacity(c),
         }
     }

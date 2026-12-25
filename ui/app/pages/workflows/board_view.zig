@@ -1385,14 +1385,20 @@ pub fn draw_stage_inspector(
                                 .size = .compact,
                                 .role = .small,
                             })) {
-                                var tmp: [vg.TEXT_BYTES_MAX]u8 = undefined;
-                                const joined = std.mem.print(
-                                    &tmp,
-                                    "{s} {s}",
-                                    .{ stage.task.get(), tok },
-                                ) catch tok;
-                                stage.task.set(joined);
-                                dirty = true;
+                                if (stage.task.len == 0) {
+                                    stage.task.set(tok);
+                                    dirty = true;
+                                } else {
+                                    var tmp: [vg.TEXT_BYTES_MAX]u8 = undefined;
+                                    if (std.mem.print(
+                                        &tmp,
+                                        "{s} {s}",
+                                        .{ stage.task.get(), tok },
+                                    )) |joined| {
+                                        stage.task.set(joined);
+                                        dirty = true;
+                                    } else |_| {}
+                                }
                             }
                         }
                     }

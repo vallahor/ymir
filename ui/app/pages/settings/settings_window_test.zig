@@ -1647,7 +1647,7 @@ test "settings status bar: visual customizer presets, zones, and advanced templa
     // Preset pill updates format bidirectionally
     try s.click("sfmt_preset_compact");
     try testing.expectEqualStrings(
-        "{ctx%} · {cost} {fill} {more} {fill} {usage:5h}",
+        "{ctx} · {cost} {fill} {more} {fill} {usage}",
         s.app.status_format.value(),
     );
 
