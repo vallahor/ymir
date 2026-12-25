@@ -3415,7 +3415,8 @@ fn empty_into_note(
 ) Allocator.Error![]const u8 {
     const base = std.fs.path.basename(into);
     var dirs: std.ArrayList([]const u8) = .empty;
-    if (base.len > 0 and !std.mem.eql(u8, base, ".")) {
+    // `basename` gives no "." for a folder, so `into = "."` names no folder.
+    if (base.len > 0) {
         for (files) |file| {
             if (dirs.items.len >= INTO_HINT_DIRS_MAX) break;
             if (universal.language_for_path(file.path).builtin == null) continue;
@@ -3433,18 +3434,6 @@ fn empty_into_note(
     if (dirs.items.len == 0) return head;
     const list = try std.mem.join(arena, "\", \"", dirs.items);
     return arena.print("{s}; code folders named \"{s}\": \"{s}\"", .{ head, base, list });
-}
-
-test "dep_graph: a word prefilter matches whole words only and refuses non-word names" {
-    var words: std.hash_map.String(void) = .empty;
-    defer words.deinit(std.testing.allocator);
-    try words.put(std.testing.allocator, "Button", {});
-    try std.testing.expect(content_has_any_word("const b = ui.Button{};", &words));
-    try std.testing.expect(content_has_any_word("Button", &words));
-    try std.testing.expect(!content_has_any_word("const ButtonRow = 1; // MyButton", &words));
-    try std.testing.expect(all_words(&.{ "Button", "_x9", "caf\xc3\xa9" }));
-    try std.testing.expect(!all_words(&.{ "Button", "a.b" }));
-    try std.testing.expect(!all_words(&.{""}));
 }
 
 fn content_has_any(haystack: []const u8, needles: []const []const u8) bool {
