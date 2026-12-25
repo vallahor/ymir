@@ -17,11 +17,10 @@ text 24,1 1x1 role=ui color=muted "⊞" icon=folder_plus
 text 26,1 1x1 role=ui color=muted "✎" icon=square_pen
 scissor_start 0,2 27x17
 rectangle 0,2 27x2 color=background radius=round
-text 0,2 1x1 role=ui color=muted "▱" icon=oct_folder
-scissor_start 2,2 23x1
+text 0,2 1x1 role=ui color=faint_text "▾" icon=oct_chevron_down
+scissor_start 2,2 25x1
 text 2,2 8x1 role=bold color=strong "Sessions"
 scissor_end 0,0 0x0
-text 26,2 1x1 role=ui color=faint "▾" icon=oct_chevron_down
 rectangle 0,3 27x1 color=selection radius=round tag=session_0
 text 2,3 1x1 role=ui color=focus "●"
 scissor_start 4,3 18x1

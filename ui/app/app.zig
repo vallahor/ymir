@@ -27,6 +27,7 @@ const palette_file = @import("layouts/overlays/palette.zig");
 const client_plugins = @import("services/client_plugins.zig");
 const settings_file = @import("pages/settings/settings_window.zig");
 const SettingsWindow = settings_file.Window;
+const page_tabs = @import("pages/settings/page_tabs.zig");
 const mention_file = @import("pages/chat/composer/mention.zig");
 const slash_menu_file = @import("pages/chat/composer/slash_menu.zig");
 const skills_menu_file = @import("pages/chat/composer/skills_menu.zig");
@@ -576,6 +577,8 @@ pub const App = struct {
     terminals: @import("pages/terminal/TerminalTabs.zig") = .{},
     storage_page: @import("pages/settings/StoragePage.zig") = .{},
     usage_page: @import("pages/usage/UsagePage.zig") = .{},
+    /// The utility pages that the user popped out to tabs of the center, for this frame.
+    page_tabs: page_tabs.Frame = .{},
     start_worktree: start_view.WorktreePrompt = .{},
     quick_switcher: quick_switcher_file.QuickSwitcher = .{},
     session_search: SessionSearch = .{},
@@ -2702,19 +2705,9 @@ pub const App = struct {
 
     /// Cmd+W: closes Usage or Settings first, else the active subagent tab; never closes Main.
     pub fn close_key(app: *App, ctx: *Context) bool {
-        if (app.profiler.open) {
-            app.profiler.close(ctx);
-            return true;
-        }
-        if (app.usage_page.shown) {
-            app.usage_page.close(ctx);
-            return true;
-        }
-        if (app.settings_window.shown) {
-            app.settings_window.reset();
-            app.palette.close();
-            ctx.focus = .none;
-            ctx.refresh(@src());
+        // A modal is above the page tabs.
+        if (app.shown_page(.modal) orelse app.shown_page(.tab)) |page| {
+            app.close_page(ctx, page);
             return true;
         }
         if (app.active_subagent_tab()) |tab| {
@@ -2728,6 +2721,147 @@ pub const App = struct {
             return true;
         }
         return false;
+    }
+
+    const PageFrame = enum { modal, tab };
+
+    fn page_popped(app: *App, page: page_tabs.Page) *bool {
+        return switch (page) {
+            .settings => &app.settings_window.popped,
+            .usage => &app.usage_page.popped,
+            .profiler => &app.profiler.popped,
+        };
+    }
+
+    fn page_shown(app: *App, page: page_tabs.Page) *bool {
+        return switch (page) {
+            .settings => &app.settings_window.shown,
+            .usage => &app.usage_page.shown,
+            .profiler => &app.profiler.open,
+        };
+    }
+
+    fn shown_page(app: *App, place: PageFrame) ?page_tabs.Page {
+        for ([_]page_tabs.Page{ .profiler, .usage, .settings }) |page| {
+            const popped = app.page_popped(page).*;
+            if (app.page_shown(page).* and popped == (place == .tab)) return page;
+        }
+        return null;
+    }
+
+    fn close_page(app: *App, ctx: *Context, page: page_tabs.Page) void {
+        app.page_popped(page).* = false;
+        switch (page) {
+            .profiler => app.profiler.close(ctx),
+            .usage => app.usage_page.close(ctx),
+            .settings => {
+                app.settings_window.reset();
+                app.palette.close();
+                ctx.focus = .none;
+                ctx.refresh(@src());
+            },
+        }
+    }
+
+    /// Shows the tab of `page`, or the chat for null. The pages that go keep their state.
+    fn select_page_tab(app: *App, ctx: *Context, page: ?page_tabs.Page) void {
+        for (std.enums.values(page_tabs.Page)) |each| {
+            if (!app.page_popped(each).*) continue;
+            if (each == .settings and page != .settings and app.settings_window.shown) {
+                app.palette.close();
+            }
+            app.page_shown(each).* = each == page;
+        }
+        ctx.focus = .none;
+        ctx.refresh(@src());
+    }
+
+    /// Reads the popped pages for this frame. One tab shows: the page that just came wins.
+    fn settle_page_tabs(app: *App, ctx: *Context) void {
+        const previous = app.page_tabs.active;
+        app.page_tabs = .{};
+        var shown: u32 = 0;
+        for (std.enums.values(page_tabs.Page)) |page| {
+            if (!app.page_popped(page).*) continue;
+            app.page_tabs.popped.insert(page);
+            if (!app.page_shown(page).*) continue;
+            shown += 1;
+            if (app.page_tabs.active == null or page != previous) app.page_tabs.active = page;
+        }
+        if (shown > 1) app.select_page_tab(ctx, app.page_tabs.active);
+    }
+
+    /// Draws a utility page in its modal or its tab. True: Cmd+W closed the page.
+    fn draw_page(
+        app: *App,
+        ctx: *Context,
+        page: page_tabs.Page,
+        size: titan.metrics.Size,
+    ) Error!bool {
+        for (ctx.frame_events()) |*event| {
+            if (event.handled or event.data != .key) continue;
+            const key = event.data.key;
+            if (key.action == .press and key.code == .codepoint and
+                key.codepoint == 'w' and key.mods.is_command())
+            {
+                ctx.handle(event, @src());
+                _ = app.close_key(ctx);
+                return true;
+            }
+        }
+        app.show_theme(ctx);
+        switch (page) {
+            // Settings reads Escape after its own fields and lists.
+            .settings => {
+                try app.draw_settings(ctx);
+                return false;
+            },
+            .usage => try app.usage_page.draw(ctx, size.width),
+            .profiler => try app.profiler.draw(
+                ctx,
+                &app.ui_state.settings.profiler_live,
+                app.wall_ms,
+                size,
+            ),
+        }
+        if (!app.page_shown(page).*) return false;
+        for (ctx.frame_events()) |*event| {
+            if (event.handled or event.data != .key) continue;
+            const key = event.data.key;
+            if (key.action != .press or key.code != .escape) continue;
+            ctx.handle(event, @src());
+            if (app.page_popped(page).*)
+                app.select_page_tab(ctx, null)
+            else
+                app.close_page(ctx, page);
+            break;
+        }
+        return false;
+    }
+
+    /// The strip of the popped pages and the page that fills the center. True: a page fills it.
+    fn draw_page_tabs(app: *App, ctx: *Context, center: Center) Error!bool {
+        if (app.page_tabs.popped.count() == 0) return false;
+        switch (try page_tabs.draw_strip(ctx, &app.page_tabs)) {
+            .none => {},
+            .chat => app.select_page_tab(ctx, null),
+            .select => |page| app.select_page_tab(ctx, page),
+            .close => |page| app.close_page(ctx, page),
+        }
+        const page = app.page_tabs.active orelse return false;
+        const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("page_tab_body").flex_col().w(.grow).h(.grow).overflow_hidden());
+        defer box.end(ctx);
+        // The strip or an earlier key of this frame closed it.
+        if (!app.page_shown(page).*) return true;
+        const strip = diff_view.Sizes.of(&ctx.metrics).strip;
+        const size: titan.metrics.Size = .{
+            .width = center.width,
+            .height = @max(0, center.body_height + strip - app.page_tabs.height(ctx)),
+        };
+        if (page == .settings) app.settings_window.panel_size = size;
+        _ = try app.draw_page(ctx, page, size);
+        return true;
     }
 
     /// Lists remembered open sessions present in the sidebar, excluding `current_id`.
@@ -4629,10 +4763,16 @@ pub const App = struct {
             app.settings_window.schema_page == .github;
         if (!github_settings) app.pulls.draft.clear();
         if (app.settings_window.shown and !github_settings and card_row != null) {
-            app.settings_window.reset();
+            if (app.settings_window.popped)
+                app.settings_window.shown = false
+            else
+                app.settings_window.reset();
             app.palette.close();
             ctx.focus = .none;
         }
+        app.settle_page_tabs(ctx);
+        // A popped page draws in the center: its modal stays closed.
+        var tab_modal = false;
         const margin = settings_file.modal_inset(frame_metrics);
         const before_size = settings_file.modal_size(frame_metrics, &app.client_settings);
         var modal_size = before_size;
@@ -4640,7 +4780,11 @@ pub const App = struct {
             .min_size(settings_file.min_modal_size(frame_metrics))
             .resizable(&modal_size).padding(.none)
             .tag("settings_window").close_on_escape(false);
-        const settings = try settings_modal.begin(ctx, @src(), &app.settings_window.shown);
+        const settings = try settings_modal.begin(
+            ctx,
+            @src(),
+            if (app.settings_window.popped) &tab_modal else &app.settings_window.shown,
+        );
         if (settings.card != null) {
             defer settings_modal.end(ctx);
             app.settings_window.sync_modal_size(
@@ -4650,19 +4794,7 @@ pub const App = struct {
                 modal_size,
                 settings.size,
             );
-            for (ctx.frame_events()) |*event| {
-                if (event.handled or event.data != .key) continue;
-                const key = event.data.key;
-                if (key.action == .press and key.code == .codepoint and
-                    key.codepoint == 'w' and key.mods.is_command())
-                {
-                    ctx.handle(event, @src());
-                    _ = app.close_key(ctx);
-                    return;
-                }
-            }
-            app.show_theme(ctx);
-            try app.draw_settings(ctx);
+            if (try app.draw_page(ctx, .settings, settings.size)) return;
             if (!app.settings_window.shown) ctx.focus = .none;
         } else if (settings.closed == .outside_press) {
             app.palette.close();
@@ -4671,69 +4803,26 @@ pub const App = struct {
         const usage_modal = titan.components.Dialog.new().inset(margin)
             .max_size(@TypeOf(app.usage_page).modal_max_size(frame_metrics))
             .padding(.none).tag("usage_screen").close_on_escape(false);
-        const usage = try usage_modal.begin(ctx, @src(), &app.usage_page.shown);
+        const usage = try usage_modal.begin(
+            ctx,
+            @src(),
+            if (app.usage_page.popped) &tab_modal else &app.usage_page.shown,
+        );
         if (usage.card != null) {
             defer usage_modal.end(ctx);
-            for (ctx.frame_events()) |*event| {
-                if (event.handled or event.data != .key) continue;
-                const key = event.data.key;
-                if (key.action == .press and key.code == .codepoint and
-                    key.codepoint == 'w' and key.mods.is_command())
-                {
-                    ctx.handle(event, @src());
-                    _ = app.close_key(ctx);
-                    return;
-                }
-            }
-            app.show_theme(ctx);
-            try app.usage_page.draw(ctx, usage.size.width);
-            if (app.usage_page.shown) {
-                for (ctx.frame_events()) |*event| {
-                    if (event.handled or event.data != .key) continue;
-                    const key = event.data.key;
-                    if (key.action == .press and key.code == .escape) {
-                        ctx.handle(event, @src());
-                        app.usage_page.close(ctx);
-                        break;
-                    }
-                }
-            }
+            if (try app.draw_page(ctx, .usage, usage.size)) return;
         }
         const profiler_modal = titan.components.Dialog.new().inset(margin)
             .max_size(profiler_view.ProfilerView.modal_max_size(frame_metrics))
             .padding(.none).tag("profiler_modal").close_on_escape(false);
-        const profiler = try profiler_modal.begin(ctx, @src(), &app.profiler.open);
+        const profiler = try profiler_modal.begin(
+            ctx,
+            @src(),
+            if (app.profiler.popped) &tab_modal else &app.profiler.open,
+        );
         if (profiler.card != null) {
             defer profiler_modal.end(ctx);
-            for (ctx.frame_events()) |*event| {
-                if (event.handled or event.data != .key) continue;
-                const key = event.data.key;
-                if (key.action == .press and key.code == .codepoint and
-                    key.codepoint == 'w' and key.mods.is_command())
-                {
-                    ctx.handle(event, @src());
-                    _ = app.close_key(ctx);
-                    return;
-                }
-            }
-            app.show_theme(ctx);
-            try app.profiler.draw(
-                ctx,
-                &app.ui_state.settings.profiler_live,
-                app.wall_ms,
-                profiler.size,
-            );
-            if (app.profiler.open) {
-                for (ctx.frame_events()) |*event| {
-                    if (event.handled or event.data != .key) continue;
-                    const key = event.data.key;
-                    if (key.action == .press and key.code == .escape) {
-                        ctx.handle(event, @src());
-                        app.profiler.close(ctx);
-                        break;
-                    }
-                }
-            }
+            if (try app.draw_page(ctx, .profiler, profiler.size)) return;
         }
         // The workspace still draws. Only the modal and end-of-frame focus/scroll see input.
         const events = ctx.events.items;
@@ -4828,7 +4917,9 @@ pub const App = struct {
                     app.terminals.take_wheel(ctx);
             }
         }
-        const blocking_modal = app.quit_dialog.open or app.cleanup.open or
+        app.status.customizer.keys(ctx);
+        const blocking_modal = app.page_tabs.active != null or
+            app.quit_dialog.open or app.cleanup.open or
             app.end_session.open or app.held_mail.open or app.layout_dialog.open or
             app.profiler.open or app.drafts_dialog.open;
         var splitter_buf: [frame_layout.SPLITTER_RECTS_MAX]titan.metrics.Rect = undefined;
@@ -4971,7 +5062,7 @@ pub const App = struct {
         app.show_theme(ctx);
         // A key of this frame may have changed the card's mode.
         const notice = app.grammars.notice();
-        const popup: Popup = if (settings.card != null)
+        const popup: Popup = if (settings.card != null or app.page_tabs.active != null)
             .none
         else if (subagent_view)
             if (app.palette.shown and !app.palette.from_footer) .palette else .none
@@ -5048,7 +5139,7 @@ pub const App = struct {
         const pane_height = @max(0, cards_height - tab_height);
         // The host strip sits above the composer: the timeline gives up its height.
         const strips = app.host_status.height(ctx) + app.exited_strip_height(ctx) +
-            app.late_prompt_height(ctx);
+            app.late_prompt_height(ctx) + app.page_tabs.height(ctx);
         const available = @max(0, pane_height - bottom - strips);
         const lines_total = frame_metrics.lines_in(available);
         const status_lines: u16 = @min(1, lines_total);
@@ -5262,6 +5353,7 @@ pub const App = struct {
             return;
         }
         if (subagent_view or app.active_subagent_tab() != null) return;
+        if (app.page_tabs.active != null) return;
         switch (popup) {
             .card => app.card.swallow_keys(ctx),
             .grammars => if (notice) app.late_keys(ctx) else app.grammars.swallow_keys(ctx),
@@ -5323,6 +5415,7 @@ pub const App = struct {
         app.status.more.close();
         app.skills.close();
         app.profiler.open_modal(app.current() orelse "");
+        if (app.profiler.popped) app.select_page_tab(ctx, .profiler);
         ctx.refresh(@src());
     }
 
@@ -6953,7 +7046,7 @@ pub const App = struct {
         const bottom: f32 = if (pixels) @floatFromInt(frame_metrics.space(.lg)) else 0;
         const pane_height = @max(0, chat.height - tab_height);
         const strips = app.host_status.height(ctx) + app.exited_strip_height(ctx) +
-            app.late_prompt_height(ctx);
+            app.late_prompt_height(ctx) + app.page_tabs.height(ctx);
         const available = @max(0, pane_height - bottom - strips);
         const lines_total = frame_metrics.lines_in(available);
         const status_lines: u16 = @min(1, lines_total);
@@ -7007,6 +7100,7 @@ pub const App = struct {
         const above = center.above;
         const card_row = center.card_row;
         try frame_layout.card_begin(ctx, @src(), .center, center.width);
+        if (try app.draw_page_tabs(ctx, center)) return frame_layout.card_end(ctx);
         const sizes: diff_view.Sizes = .of(&ctx.metrics);
         const before = app.active_subagent_tab();
         var flow: ?elements.Tree = null;
@@ -7648,6 +7742,7 @@ pub const App = struct {
         if (app.current()) |id| if (app.find_session(id)) |index| {
             app.status.held_count = app.sessions.items[index].held_mail;
         };
+        if (pixels) app.set_status_facts();
         const action = try app.status.draw_format(
             ctx,
             app.turn_running(),
@@ -7656,6 +7751,11 @@ pub const App = struct {
             availability,
             app.status_format.value(),
         );
+        if (row) |box| {
+            const customizer = &app.status.customizer;
+            try customizer.draw(ctx, box.id, app.status_format.value());
+            if (customizer.take()) |layout| app.status_format.set_zones(&layout);
+        }
         switch (action) {
             .none => {},
             .opened => {
@@ -7687,6 +7787,32 @@ pub const App = struct {
         }
         if (availability) |more| {
             try app.draw_more(ctx, action, more, if (button) |b| b.loaded else 0);
+        }
+    }
+
+    /// What the row's branch, host, plan and workflow fields show.
+    fn set_status_facts(app: *App) void {
+        const facts = &app.status.facts;
+        facts.* = .{};
+        if (app.git.has_repo) facts.set(.branch, app.git.branch());
+        facts.set(.host, switch (app.host_status.state) {
+            .hidden, .online => "Host connected",
+            .starting => "Host starting",
+            .failed, .retrying => "Host offline",
+            .stale => "Host outdated",
+            .incompatible => "Host incompatible",
+            .stopping => "Host restarting",
+            .observing => "Read-only",
+        });
+        if (app.plan.cached(app.plan.shown)) |plan| {
+            if (plan.state == .open) facts.set(.plan, plan.title);
+        }
+        const count = app.subagents.count;
+        for (app.subagents.meta[0..count], app.subagents.states[0..count]) |*meta, state| {
+            if (!state.is_live() or !workflow_opening.is_workflow(meta)) continue;
+            const name = meta.workflow_name.get();
+            facts.set(.workflow, if (name.len > 0) name else "Workflow");
+            break;
         }
     }
 
@@ -8426,8 +8552,10 @@ pub const App = struct {
         app.status.more.close();
         app.skills.close();
         app.palette.close();
-        if (app.settings_window.shown) app.settings_window.reset();
+        if (app.settings_window.shown and !app.settings_window.popped)
+            app.settings_window.reset();
         app.usage_page.open(scope, ctx);
+        if (app.usage_page.popped) app.select_page_tab(ctx, .usage);
         ctx.focus = .none;
         ctx.refresh(@src());
     }
@@ -8445,9 +8573,12 @@ pub const App = struct {
         ctx: *Context,
         page: ?@import("pages/settings/settings_index.zig").Page,
     ) void {
-        app.usage_page.shown = false;
+        if (!app.usage_page.popped) app.usage_page.shown = false;
         app.palette.close();
-        if (page) |target| {
+        if (app.settings_window.popped) {
+            app.select_page_tab(ctx, .settings);
+            if (page) |target| app.settings_window.schema_page = target;
+        } else if (page) |target| {
             app.settings_window.open_page(target);
         } else app.settings_window.open();
         if (app.current() != null and !app.palette.loaded) app.ask(.palette_load);

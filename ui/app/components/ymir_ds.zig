@@ -47,15 +47,20 @@ pub const YmirDS = struct {
 
     pub fn badge_recipe() titan.recipes.BadgeRecipe(ExtraColorRole, BadgeVariant) {
         var r = titan.recipes.default_badge_for(ExtraColorRole, BadgeVariant);
-        const looks = [_]struct { variant: BadgeVariant, role: ExtraColorRole }{
-            .{ .variant = .ok, .role = .status_ok },
-            .{ .variant = .warn, .role = .status_warn },
-            .{ .variant = .failed, .role = .status_failed },
+        const Look = struct {
+            variant: BadgeVariant,
+            fill: tokens.ColorRole,
+            ink: tokens.ColorRole,
+        };
+        const looks = [_]Look{
+            .{ .variant = .ok, .fill = .badge_success_bg, .ink = .badge_success_fg },
+            .{ .variant = .warn, .fill = .badge_warn_bg, .ink = .badge_warn_fg },
+            .{ .variant = .failed, .fill = .badge_danger_bg, .ink = .badge_danger_fg },
         };
         for (looks) |look| {
             const patches = r.variants.getPtr(look.variant);
-            patches.set(.root, .{ .fill = .{ .extra = look.role } });
-            patches.set(.label, .{ .text_color = .{ .core = .canvas } });
+            patches.set(.root, .{ .fill = .{ .core = look.fill } });
+            patches.set(.label, .{ .text_color = .{ .core = look.ink } });
         }
         return r;
     }
@@ -90,30 +95,11 @@ pub const YmirDS = struct {
 /// The controls of Ymir's design system.
 pub const Ymir = titan.With(YmirDS);
 
-fn literal(hex: u24) tokens.ColorValue {
-    return .{ .literal = tokens.rgb(hex) };
+/// The Ymir theme source: the Targino tokens of `ui/ymui/themes.zig`, paired with Ymir Light.
+pub fn targino_source() Ymir.ThemeSource {
+    return .{ .core = tokens.targino_dark_source() };
 }
 
-/// The Ymir theme source: Titan defaults with the dark roles set to Targino (the owner's Zed
-/// theme "Targino Dark Theme", as `ui/ymui/themes.zig` names each key).
-pub fn targino_source() Ymir.ThemeSource {
-    var source: Ymir.ThemeSource = .{};
-    const dark = source.core.colors.getPtr(.dark);
-    dark.set(.canvas, literal(0x121112)); // zed background
-    dark.set(.surface, literal(0x121112)); // zed panel.background
-    dark.set(.surface_raised, literal(0x191319)); // zed elevated_surface.background
-    dark.set(.border_default, literal(0x382536)); // zed border
-    dark.set(.border_focus, literal(0x715569)); // zed panel.focused_border
-    dark.set(.ink, literal(0xa98d92)); // zed text
-    dark.set(.ink_muted, literal(0x8d817e)); // user 12-22, as `themes.zig` .muted
-    dark.set(.ink_faint, literal(0x5d595d)); // zed text.disabled
-    dark.set(.accent_fg, literal(0xc07585)); // accent text (user 12-22)
-    dark.set(.subtle_bg_hover, literal(0x20151f)); // zed element.hover
-    dark.set(.danger_fg, literal(0xd98592));
-    dark.set(.success_fg, literal(0x82af5f));
-    dark.set(.warning_fg, literal(0xaf7c55));
-    return source;
-}
 /// Compiles Ymir's Targino theme for `env` (GUI pixel or TUI cell units).
 pub fn compile_targino(env: tokens.ThemeEnv) Ymir.Theme.CompileError!Ymir.Theme {
     const source = targino_source();
@@ -143,7 +129,11 @@ test "ymir_ds: Targino roles and status colors resolve in both units" {
             .root,
             null,
         );
-        try std.testing.expect(tokens.rgba_eql(theme.extra_colors.get(.status_failed), badge.fill));
+        try std.testing.expect(tokens.rgba_eql(theme.core.color(.badge_danger_bg), badge.fill));
+        const curated = titan.themes.canonical_tokens(.targino);
+        try std.testing.expectEqual(curated.raised, theme.core.color(.surface_raised));
+        try std.testing.expectEqual(curated.faint, theme.core.color(.ink_faint));
+        try std.testing.expectEqual(curated.danger, theme.extra_colors.get(.status_failed));
     }
     try std.testing.expectEqual(.secondary, Ymir.DesignSpec.default_button_variant);
 }

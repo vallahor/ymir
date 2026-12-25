@@ -19,11 +19,10 @@ text 151,55 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 175,55 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,84 192x670
 rectangle 10,84 192x148 color=background radius=card
-text 25,93 14x14 role=ui color=muted "▱" icon=oct_folder
-scissor_start 50,92 114x16
+text 25,93 14x14 role=ui color=faint_text "▾" icon=oct_chevron_down
+scissor_start 50,92 140x16
 text 50,92 64x16 role=bold color=strong "Sessions"
 scissor_end 0,0 0x0
-text 175,93 14x14 role=ui color=faint "▾" icon=oct_chevron_down
 text 33,126 14x14 role=ui color=accent "△" icon=pyramid
 scissor_start 58,125 73x16
 text 58,125 72x16 role=medium color=text "Fix the …"

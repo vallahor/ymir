@@ -4,6 +4,8 @@ const titan = @import("titan");
 const elements = titan.elements;
 const div = elements.div;
 const format = @import("../../layouts/status/status_format.zig");
+const zones = @import("../../layouts/status/status_zones.zig");
+const StatusCustomizer = @import("../../layouts/status/StatusCustomizer.zig");
 const state = @import("../../state/state.zig");
 const controls = @import("settings_controls.zig");
 const Setting = @This();
@@ -40,6 +42,12 @@ pub fn value(setting: *const Setting) []const u8 {
     return if (std.mem.eql(u8, text, format.DEFAULT)) "" else text;
 }
 
+/// Takes the zones that the user chose, as the template that draws them.
+pub fn set_zones(setting: *Setting, layout: *const zones.ZoneLayout) void {
+    var buffer: [zones.TEMPLATE_BYTES_MAX]u8 = undefined;
+    setting.restore(layout.write(&buffer));
+}
+
 /// The fields a format can name, with what each shows (src/i18n/i18n.odin:2275, sfmt_help).
 const FIELDS = [_][2][]const u8{
     .{ "{ctx}", "context meter" },
@@ -60,11 +68,25 @@ const FIELDS = [_][2][]const u8{
     .{ "{fill}", "flexible space" },
     .{ "{fill:2}", "flexible space, twice the share" },
     .{ "{more}", "the … button: Skills, plugins" },
+    .{ "{mode}", "permission mode" },
+    .{ "{host}", "host link" },
+    .{ "{plan}", "active plan" },
+    .{ "{workflow}", "active workflow" },
 };
 
 /// Settings → Status bar: the note, the default format field, the fields list and the inherit
 /// note (src/gui/app_statusrow.odin:527-584, texts src/i18n/i18n.odin:2264-2271).
 pub fn draw(setting: *Setting, ctx: *titan.Context) titan.context.Error!void {
+    try controls.note(ctx, @src(), "Zones", .{ .color = .text, .gap_bottom = 2 });
+    {
+        // The lines take their keys from here: the field list below counts from 0 too.
+        const lines = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("sfmt_zones").flex_col().w(.grow));
+        defer lines.end(ctx);
+        if (try StatusCustomizer.draw_zones(ctx, .parse(setting.value()))) |layout| {
+            setting.set_zones(&layout);
+        }
+    }
     try controls.note(
         ctx,
         @src(),

@@ -849,3 +849,25 @@ test "home hub: a long prompt is kept, and a cut at the limit is told" {
     try testing.expectEqual(limit, app.start_worktree.draft().len);
     try testing.expectEqual(1, app.toasts.count);
 }
+
+test "home hub: a quick start fills the draft without a session, then leaves the page" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    const ctx = screen.ctx;
+    const prompt = &screen.app.start_worktree;
+    try testing.expect(try screen.in_start_view("home_quick_tour"));
+    const first = ctx.box_of(ctx.find_tag("home_quick_tour").?).?;
+    const last = ctx.box_of(ctx.find_tag("home_quick_tests").?).?;
+    try testing.expectEqual(first.y, last.y);
+    try testing.expectApproxEqAbs(first.width, last.width, 1);
+    try screen.t.click_tag(ctx, "home_quick_review");
+    try screen.settle();
+    try testing.expect(std.mem.startsWith(u8, prompt.draft(), "Review the uncommitted changes."));
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+    try testing.expect(ctx.find_tag("home_quick") == null);
+    // Enter starts the chat: the focus is in the draft.
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqual(Intent.start_chat, screen.app.take_intent());
+}

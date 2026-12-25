@@ -39,6 +39,7 @@ pub const Unit = tokens.Unit;
 pub const ThemeEnv = tokens.ThemeEnv;
 pub const ThemeSource = tokens.ThemeSource;
 pub const SemanticTokens = tokens.SemanticTokens;
+pub const targino_dark_source = tokens.targino_dark_source;
 pub const CompiledTheme = tokens.CompiledTheme;
 pub const CoreTokens = tokens.CoreTokens;
 pub const SystemAppearance = system_appearance.SystemAppearance;

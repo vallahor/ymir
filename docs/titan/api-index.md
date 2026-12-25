@@ -8,7 +8,7 @@ Each line is `qualified.name | kind | file:line | signature | first doc line`. M
 public container, and of the struct that a public type function returns, follow their
 parent. Search a name with `grep -n` and open the file at the line.
 
-3719 entries.
+3720 entries.
 
 ## levi (506)
 
@@ -521,7 +521,7 @@ levi.style.DecodedStyle | struct | ui/ymui/levi/style.zig:1613 | const DecodedSt
 levi.style.unpack | fn | ui/ymui/levi/style.zig:1696 | inline fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) DecodedStyle
 ```
 
-## titan (3213)
+## titan (3214)
 
 ```text
 titan.base.dismiss.DismissReason | enum | ui/ymui/titan/base/dismiss.zig:5 | const DismissReason = enum(u8) { none, escape, outside_press, focus_loss }
@@ -3668,10 +3668,11 @@ titan.tokens.Unit | alias | ui/ymui/titan/tokens/root.zig:38 | const Unit = toke
 titan.tokens.ThemeEnv | alias | ui/ymui/titan/tokens/root.zig:39 | const ThemeEnv = tokens.ThemeEnv
 titan.tokens.ThemeSource | alias | ui/ymui/titan/tokens/root.zig:40 | const ThemeSource = tokens.ThemeSource
 titan.tokens.SemanticTokens | alias | ui/ymui/titan/tokens/root.zig:41 | const SemanticTokens = tokens.SemanticTokens
-titan.tokens.CompiledTheme | alias | ui/ymui/titan/tokens/root.zig:42 | const CompiledTheme = tokens.CompiledTheme
-titan.tokens.CoreTokens | alias | ui/ymui/titan/tokens/root.zig:43 | const CoreTokens = tokens.CoreTokens
-titan.tokens.SystemAppearance | alias | ui/ymui/titan/tokens/root.zig:44 | const SystemAppearance = system_appearance.SystemAppearance
-titan.tokens.SystemProbe | alias | ui/ymui/titan/tokens/root.zig:45 | const SystemProbe = system_appearance.SystemProbe
+titan.tokens.targino_dark_source | alias | ui/ymui/titan/tokens/root.zig:42 | const targino_dark_source = tokens.targino_dark_source
+titan.tokens.CompiledTheme | alias | ui/ymui/titan/tokens/root.zig:43 | const CompiledTheme = tokens.CompiledTheme
+titan.tokens.CoreTokens | alias | ui/ymui/titan/tokens/root.zig:44 | const CoreTokens = tokens.CoreTokens
+titan.tokens.SystemAppearance | alias | ui/ymui/titan/tokens/root.zig:45 | const SystemAppearance = system_appearance.SystemAppearance
+titan.tokens.SystemProbe | alias | ui/ymui/titan/tokens/root.zig:46 | const SystemProbe = system_appearance.SystemProbe
 titan.tokens.system_appearance.SystemAppearance | enum | ui/ymui/titan/tokens/system_appearance.zig:8 | const SystemAppearance = enum(u8) { light, dark, high_contrast_light, high_contrast_dark }
 titan.tokens.system_appearance.SystemAppearance.mode | fn | ui/ymui/titan/tokens/system_appearance.zig:14 | fn mode(appearance: SystemAppearance) tokens.ThemeMode
 titan.tokens.system_appearance.SystemAppearance.contrast | fn | ui/ymui/titan/tokens/system_appearance.zig:21 | fn contrast(appearance: SystemAppearance) tokens.Contrast

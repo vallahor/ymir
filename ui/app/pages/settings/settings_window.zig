@@ -16,6 +16,7 @@ const Spacing = @import("../../layouts/shell/spacing.zig");
 const FontSettings = @import("FontSettings.zig");
 const settings_fff = @import("settings_fff.zig");
 const settings_plugins = @import("settings_plugins.zig");
+const page_tabs = @import("page_tabs.zig");
 const settings_about = @import("settings_about.zig");
 const model_prices = @import("model_prices.zig");
 const thinking_levels = @import("../../layouts/status/thinking_levels.zig");
@@ -68,9 +69,10 @@ const TitleBar = struct {
     default_size_shown: bool,
     restore_shown: bool,
     restore_disabled: bool,
+    pop_out_shown: bool,
     pressed: Press = .none,
 
-    const Press = enum(u32) { none, default_size, restore, close };
+    const Press = enum(u32) { none, default_size, restore, pop_out, close };
 
     fn render(bar: *TitleBar, _: *elements.Window, cx: *elements.Cx(TitleBar)) Element {
         const chevron: titan.command.Icon = .chevron_right;
@@ -96,9 +98,20 @@ const TitleBar = struct {
             _ = actions.child(restore.tag("settings_restore").disabled(bar.restore_disabled)
                 .tab_index(3).on_click(cx.listener_with(press, @backingInt(Press.restore))));
         }
-        _ = actions.child(titan.components.Button.new("settings_close").tag("settings_close")
-            .label("Close (Esc)").tab_index(0)
-            .on_click(cx.listener_with(press, @backingInt(Press.close))));
+        if (bar.pop_out_shown) {
+            const popped = bar.window.popped;
+            _ = actions.child(titan.components.IconButton
+                .new("settings_pop_out", page_tabs.pop_icon(popped)).tag("settings_pop_out")
+                .tooltip_with(page_tabs.pop_label(popped), .{ .side = .below })
+                .accessible_label(page_tabs.pop_label(popped)).tab_index(3)
+                .on_click(cx.listener_with(press, @backingInt(Press.pop_out))));
+        }
+        // The tab of a popped page has the close button.
+        if (!bar.window.popped) {
+            _ = actions.child(titan.components.Button.new("settings_close").tag("settings_close")
+                .label("Close (Esc)").tab_index(0)
+                .on_click(cx.listener_with(press, @backingInt(Press.close))));
+        }
         return div().tag("settings_header").w_full().h(.{ .fixed = bar.sizes.header })
             .pr(.md).items_center().bg(.raised)
             .child(div().w(.{ .fixed = bar.lead_inset }).h_full())
@@ -218,6 +231,8 @@ const Sizes = struct {
 
 pub const Window = struct {
     shown: bool = false,
+    /// The page is a tab of the center, not a modal.
+    popped: bool = false,
     /// The modal size computed once by `Dialog.begin` for this frame.
     panel_size: titan.metrics.Size = .{ .width = 0, .height = 0 },
     /// About reads local credits and has no page in the editable schema.
@@ -397,6 +412,7 @@ pub const Window = struct {
         const saved_exe_len = window.about_exe_len;
         const saved_grammars = window.about_grammars;
         const saved_unhidden = window.unhidden_project;
+        const saved_popped = window.popped;
         window.* = .{
             .search_undo = window.search_undo,
             .prices = saved_prices,
@@ -405,6 +421,7 @@ pub const Window = struct {
             .about_exe_len = saved_exe_len,
             .about_grammars = saved_grammars,
             .unhidden_project = saved_unhidden,
+            .popped = saved_popped,
         };
     }
 
@@ -822,14 +839,21 @@ pub const Window = struct {
             .sizes = sizes,
             .lead_inset = lead_inset,
             .default_size_shown = ctx.metrics.unit == .pixel and
-                !editing and !window.confirm and is_custom_size(client_settings),
+                !window.popped and !editing and !window.confirm and
+                is_custom_size(client_settings),
             .restore_shown = window.schema_page != null and !editing and !window.confirm,
             .restore_disabled = window.restoring != null or !dirty,
+            .pop_out_shown = ctx.metrics.unit == .pixel and !editing,
         };
         try elements.mount(ctx, TitleBar, &bar, TitleBar.render);
         if (bar.pressed == .default_size) {
             client_settings.settings_w = MODAL_DEFAULT_W;
             client_settings.settings_h = MODAL_DEFAULT_H;
+            ctx.refresh(@src());
+        }
+        if (bar.pressed == .pop_out) {
+            window.popped = !window.popped;
+            ctx.focus = .none;
             ctx.refresh(@src());
         }
         if (bar.pressed == .close) window.close(ctx, palette);

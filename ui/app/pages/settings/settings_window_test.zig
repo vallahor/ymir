@@ -1626,6 +1626,8 @@ test "settings status bar: the format note, fields list and inherit note" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
+    // The zone rows are above the note: the whole page needs a tall window.
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1400 }, 1);
     s.app.settings_window.open_page(.status_bar);
     try s.settle();
     try testing.expect(try s.shows_wrapped("What the line above the composer shows. {field} " ++
@@ -3369,4 +3371,97 @@ test "settings chat: word editing mode toggles granular vs standard and updates 
     try s.renderer.press_key(.backspace, .{ .super = true });
     try s.settle();
     try testing.expectEqualStrings("", s.app.composer.text());
+}
+
+test "settings window: pops out to a tab, keeps its page, and docks back to the modal" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.nav("appearance");
+    try s.click("settings_pop_out");
+    try testing.expect(s.app.settings_window.popped);
+    try testing.expect(s.has("page_tabs") and s.has("page_tab_body"));
+    try testing.expect(s.has("settings_header") and !s.has("settings_close"));
+    try testing.expect(!s.has("settings_window"));
+    try testing.expectEqual(.appearance, s.app.settings_window.schema_page);
+
+    // The chat comes back with its draft; the page waits behind its tab.
+    try s.click("page_tab_chat");
+    try testing.expect(s.has("page_tabs") and !s.has("page_tab_body"));
+    try testing.expect(!s.has("settings_header"));
+    try testing.expectEqualStrings("Keep my draft", s.app.composer.text());
+    try s.click("page_tab_settings");
+    try testing.expect(s.has("settings_header"));
+    try testing.expectEqual(.appearance, s.app.settings_window.schema_page);
+
+    try s.click("settings_pop_out");
+    try testing.expect(!s.app.settings_window.popped);
+    try testing.expect(s.has("settings_close") and !s.has("page_tabs"));
+    try testing.expectEqual(.appearance, s.app.settings_window.schema_page);
+
+    try s.click("settings_pop_out");
+    try s.click("page_tab_close_settings");
+    try testing.expect(!s.has("page_tabs") and !s.has("settings_header"));
+}
+
+test "page tabs: Usage and Profiler pop out side by side and Escape returns to the chat" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.click("settings_close");
+    try s.click("side_usage");
+    try s.click("usage_pop_out");
+    try testing.expect(s.has("page_tab_usage") and !s.has("usage_close"));
+    s.app.open_profiler(s.ctx);
+    try s.settle();
+    try s.click("profiler_pop_out");
+    try testing.expect(s.has("page_tab_usage") and s.has("page_tab_profiler"));
+    try testing.expect(s.app.profiler.open and !s.app.usage_page.shown);
+    try s.click("page_tab_usage");
+    try testing.expect(s.app.usage_page.shown and !s.app.profiler.open);
+    try s.press(.escape);
+    try testing.expect(!s.app.usage_page.shown and s.has("page_tab_usage"));
+    try testing.expect(!s.has("page_tab_body"));
+
+    // The sidebar opens a popped page over the tab that shows, in each order.
+    try s.click("page_tab_profiler");
+    try s.click("side_usage");
+    try testing.expectEqual(.usage, s.app.page_tabs.active);
+    try testing.expect(s.app.usage_page.shown and !s.app.profiler.open);
+    s.app.open_profiler(s.ctx);
+    try s.settle();
+    try testing.expectEqual(.profiler, s.app.page_tabs.active);
+    try testing.expect(!s.app.usage_page.shown and s.app.profiler.open);
+}
+
+test "status customizer: right click opens it, a zone moves its item, Reset and Escape" {
+    const zones = @import("../../layouts/status/status_zones.zig");
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.click("settings_close");
+    try testing.expect(!s.has("status_customizer"));
+    const row = try s.rect("status");
+    for ([_]titan.event.ButtonAction{ .press, .release }) |action| {
+        try s.renderer.push(.{ .mouse = .{
+            .position = row.center(),
+            .button = .right,
+            .action = action,
+        } });
+    }
+    try s.settle();
+    try testing.expect(s.has("status_customizer"));
+    const card = try s.rect("status_customizer");
+    try testing.expect(card.y >= 0 and card.y + card.height <= row.y);
+
+    const before: zones.ZoneLayout = .parse(s.app.status_format.value());
+    const target: zones.StatusZone = if (before.zones.get(.model) == .right) .left else .right;
+    try s.click(if (target == .right) "status_zone_model_right" else "status_zone_model_left");
+    const after: zones.ZoneLayout = .parse(s.app.status_format.value());
+    try testing.expectEqual(target, after.zones.get(.model));
+    try testing.expect(s.has("status_customizer"));
+
+    try s.press(.escape);
+    try testing.expect(!s.has("status_customizer"));
+    try testing.expectEqualStrings("Keep my draft", s.app.composer.text());
 }

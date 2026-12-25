@@ -5,6 +5,7 @@ const UsagePage = @This();
 const std = @import("std");
 const titan = @import("titan");
 const ymir_client = @import("ymir_client");
+const page_tabs = @import("../settings/page_tabs.zig");
 const wire = ymir_client.wire;
 const format = ymir_client.usage_format;
 const Gap = titan.components.Gap;
@@ -177,6 +178,8 @@ const Rates = struct {
 pub const OverridesState = enum(u8) { idle, requested, ready, failed };
 
 shown: bool = false,
+/// The page is a tab of the center, not a modal.
+popped: bool = false,
 scope: wire.UsageScope = .global,
 window: wire.UsageWindow = .d30,
 group_by: wire.UsageGroupBy = .model,
@@ -765,6 +768,9 @@ fn draw_header_actions(page: *UsagePage, ctx: *titan.Context, layout: Layout) Er
     })) {
         page.request(ctx);
     }
+    try page_tabs.pop_button(ctx, &page.popped, "usage_pop_out");
+    // The tab of a popped page has the close button.
+    if (page.popped) return;
     if (try IconButton.button(ctx, @src(), .close, .{
         .shape = .action,
         .side = layout.action_side,

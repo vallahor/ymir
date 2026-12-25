@@ -3671,7 +3671,7 @@ fn side_name(
             fit_text(ctx, .small, place, @max(0, room), &place_buffer)
         else
             place;
-        row = row.child(elements.text(shown_place).text_role(.small).text_color(.muted)
+        row = row.child(elements.text(shown_place).text_role(.small).text_color(.faint_text)
             .whitespace_nowrap());
     }
     if (branch.len > 0) {
@@ -3725,8 +3725,9 @@ fn format_project_tooltip(
     return buf[0..len];
 }
 
-/// A project's header: its folder, name and branch; folded: the dot of its most urgent hidden
-/// session and its session count; hover actions; drag handle and drop line; the chevron at the right.
+/// A project's header: the fold chevron, its name, place and branch, and a pin when it is pinned;
+/// folded: the dot of its most urgent hidden session and its session count; hover actions; drag
+/// handle and drop line.
 fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card: bool) Error!void {
     const state = &app.side.projects[head.project];
     const pixels = ctx.metrics.unit == .pixel;
@@ -3782,12 +3783,15 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
     var row = try tree.begin(ctx, kit.SideRow.header(id, hit, look)
         .tag(tag).border(drop_line_border(show_drop)).border_color(.accent));
     try row.lower(ctx, kit.Gap.w(@as(f32, @floatFromInt(head.depth)) * sizes.icon_tile));
-    const folder_color: ColorToken = if (hot) .text else .muted;
-    try row.lower(ctx, kit.SideRow.icon(.oct_folder, sizes.icon_tile, folder_color));
+    try fold_chevron(ctx, &row, sizes, head.folded, hot);
     const name_color: ColorToken = if (card or hot) .strong else .text;
     const name = project_name(app, head.project);
     try side_name(ctx, name, project_place(app, head.project), state.branch.get(), name_color);
-    if (hot and can_actions) {
+    const actions = hot and can_actions;
+    if (head.pinned and !actions) {
+        try row.lower(ctx, kit.SideRow.icon(.oct_pin, sizes.icon_tile, .faint_text));
+    }
+    if (actions) {
         const pin_tip = if (head.pinned) "Unpin" else "Pin";
         const side = sizes.action_button;
         const pin_look: kit.IconButton.Options = .{
@@ -3810,9 +3814,23 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
         const dot = if (head.status != .idle) status_color(head.status) else .none;
         try row.lower(ctx, kit.FoldSummary.new(dot, head.sessions));
     }
-    const chevron = kit.Chevron.icon_in(.octicon, !head.folded);
-    try row.lower(ctx, kit.SideRow.icon(chevron, sizes.icon_tile, .faint));
     row.end(ctx);
+}
+
+/// The fold mark at the start of a group header.
+fn fold_chevron(
+    ctx: *Context,
+    row: *elements.Tree,
+    sizes: Sizes,
+    folded: bool,
+    hot: bool,
+) Error!void {
+    const color: ColorToken = if (hot) .text else .faint_text;
+    try row.lower(ctx, kit.SideRow.icon(
+        kit.Chevron.icon_in(.octicon, !folded),
+        sizes.icon_tile,
+        color,
+    ));
 }
 
 /// Separate No Project section header (draw_loose, src/gui/app_sidebar.odin:1012-1030).
@@ -3834,15 +3852,14 @@ fn draw_loose(app: *App, ctx: *Context, sizes: Sizes, head: LooseHead, card: boo
     }
     const hot = hit.hovered or new_hit.hovered;
     const show_drop = app.side.drag.dragging and app.side.drag.drop_at_end;
-    const archive_color: ColorToken = if (hot) .muted else .faint;
     const name_color: ColorToken = if (hot or card) .strong else .muted;
     var tree = elements.open(ctx);
     defer tree.close();
     const look: kit.SideRow.Look = .{ .height = sizes.folder, .hot = hot };
     var row = try tree.begin(ctx, kit.SideRow.header(id, hit, look)
         .tag("project_loose").border(drop_line_border(show_drop)).border_color(.accent));
-    try row.lower(ctx, kit.SideRow.icon(.archive, sizes.icon_tile, archive_color));
-    try row.lower(ctx, kit.SideRow.label("No Project", .ui, name_color));
+    try fold_chevron(ctx, &row, sizes, head.folded, hot);
+    try row.lower(ctx, kit.SideRow.label("No Project", .bold, name_color));
     if (hot and pixels and !app.side.cmd_held) {
         const new_look: kit.IconButton.Options = .{
             .shape = .action,
@@ -3856,8 +3873,6 @@ fn draw_loose(app: *App, ctx: *Context, sizes: Sizes, head: LooseHead, card: boo
         const dot = if (head.status != .idle) status_color(head.status) else .none;
         try row.lower(ctx, kit.FoldSummary.new(dot, head.sessions));
     }
-    const chevron = kit.Chevron.icon_in(.octicon, !head.folded);
-    try row.lower(ctx, kit.SideRow.icon(chevron, sizes.icon_tile, .faint));
     row.end(ctx);
 }
 
