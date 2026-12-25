@@ -30,6 +30,7 @@ pub const WaitingKind = enum(u8) {
     ask_user,
     wait_continue,
     mcp_auth,
+    failed,
 
     pub fn label(kind: WaitingKind) []const u8 {
         return switch (kind) {
@@ -37,6 +38,7 @@ pub const WaitingKind = enum(u8) {
             .ask_user => "Question",
             .wait_continue => "Continue",
             .mcp_auth => "MCP auth",
+            .failed => "Error",
         };
     }
 
@@ -46,6 +48,7 @@ pub const WaitingKind = enum(u8) {
             .ask_user => .circle_alert,
             .wait_continue => .clock,
             .mcp_auth => .link,
+            .failed => .circle_alert,
         };
     }
 
@@ -53,6 +56,7 @@ pub const WaitingKind = enum(u8) {
         return switch (kind) {
             .approval, .ask_user, .mcp_auth => .warning,
             .wait_continue => .accent,
+            .failed => .danger,
         };
     }
 };

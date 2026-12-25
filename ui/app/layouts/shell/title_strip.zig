@@ -48,13 +48,43 @@ pub const Crumbs = struct {
     project_entries: []const crumb_menu.ProjectEntry = &.{},
 };
 
-/// The empty parts of the strip that drag the window. A replayed row keeps the IDs of its last
-/// build here.
+/// Always-expand defaults for Codemode cards controlled from the shell header popover.
+pub const CmExpandDefaults = struct {
+    codemode: bool = false,
+    ran: bool = false,
+    output: bool = false,
+
+    pub fn all_on(self: CmExpandDefaults) bool {
+        return self.codemode and self.ran and self.output;
+    }
+
+    pub fn any_on(self: CmExpandDefaults) bool {
+        return self.codemode or self.ran or self.output;
+    }
+
+    pub fn set_all(self: *CmExpandDefaults, on: bool) void {
+        self.codemode = on;
+        self.ran = on;
+        self.output = on;
+    }
+};
+
+/// State for the shell header Codemode expand-defaults quick popover.
+pub const CmExpandState = struct {
+    open: bool = false,
+    defaults: CmExpandDefaults = .{},
+    anchor_id: titan.Id = .none,
+    overlay_id: titan.Id = .none,
+};
+
+/// The empty parts of the strip that drag the window, plus shell header popover state.
+/// A replayed row keeps the IDs of its last build here.
 pub const Drag = struct {
     pad: titan.Id = .none,
     left: titan.Id = .none,
     middle: titan.Id = .none,
     project: titan.Id = .none,
+    cm_expand: CmExpandState = .{},
 };
 
 pub const Action = union(enum) {
@@ -104,7 +134,8 @@ pub fn draw(
         "/btw"
     else
         "Main";
-    const key = view_key.hash(.{ .title = .{
+    const active_proj_info = active_project_profile(app);
+    const base_key = view_key.hash(.{ .title = .{
         .project = crumbs.project,
         .project_place = crumbs.project_place,
         .project_root = crumbs.project_root,
@@ -127,6 +158,12 @@ pub fn draw(
         .can_back = app.nav_history.can_back(),
         .can_forward = app.nav_history.can_forward(),
     } });
+    var key_hasher: std.hash.Wyhash = .init(base_key);
+    key_hasher.update(active_proj_info.name);
+    std.hash.autoHash(&key_hasher, active_proj_info.strict);
+    std.hash.autoHash(&key_hasher, drag.cm_expand.open);
+    std.hash.autoHash(&key_hasher, drag.cm_expand.defaults);
+    const key = key_hasher.final();
     // A replayed row keeps the crumb IDs of its last build in `menu`.
     if (try titan.view.begin(ctx, @src(), key)) {
         defer titan.view.end(ctx);
@@ -165,22 +202,24 @@ pub fn draw(
             );
             if (left_hit.fired) action = .{ .toggle = .left };
             if (nav_visible) {
-                const back_hit = try icon_box(
+                const back_hit = try icon_box_disabled(
                     ctx,
                     @src(),
                     .chevron_left,
                     sizes.toggle,
                     false,
+                    !app.nav_history.can_back(),
                     "hdr_nav_back",
                     if (app.nav_history.can_back()) "Back (⌘[)" else "No previous page",
                 );
                 if (back_hit.fired and app.nav_history.can_back()) action = .nav_back;
-                const fwd_hit = try icon_box(
+                const fwd_hit = try icon_box_disabled(
                     ctx,
                     @src(),
                     .chevron_right,
                     sizes.toggle,
                     false,
+                    !app.nav_history.can_forward(),
                     "hdr_nav_fwd",
                     if (app.nav_history.can_forward()) "Forward (⌘])" else "No next page",
                 );
@@ -271,6 +310,29 @@ pub fn draw(
             );
             if (menu_btn.fired) action = .{ .session_menu = menu_btn.id };
         }
+        if (pixels and (active_proj_info.strict or active_proj_info.name.len > 0)) {
+            const prof_label = if (active_proj_info.name.len > 0)
+                active_proj_info.name
+            else
+                "Isolated";
+            const prof_color: ColorToken = if (active_proj_info.strict) .warning else .muted;
+            var prof_tree = elements.open(ctx);
+            defer prof_tree.close();
+            const prof_id = try ctx.make_id(@src(), .none);
+            try kit.Gap.put_w(ctx, @src(), @floatFromInt(ctx.metrics.space(.sm)));
+            var prof_el = div().with_id(prof_id).tag("hdr_profile_lock").flex_row()
+                .h(.{ .fixed = sizes.chip }).px(.toolbar_pad).gap(.xs).items_center()
+                .rounded(.field);
+            if (active_proj_info.strict) {
+                prof_el = prof_el.child(kit.Icon.new(.lock).icon_size(.small)
+                    .text_color(prof_color));
+            }
+            prof_el = prof_el.child(elements.text(prof_label).text_role(.small)
+                .text_color(prof_color).whitespace_nowrap());
+            try prof_tree.lower(ctx, prof_el);
+            try titan.Tooltip.new(prof_id).text("Project credential profile")
+                .side(.below).show(ctx);
+        }
         const right = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).size_full()
             .items_center());
         drag.middle = try grow(ctx, @src());
@@ -290,6 +352,22 @@ pub fn draw(
             try kit.Gap.put_w(ctx, @src(), @floatFromInt(ctx.metrics.space(.xs)));
         }
         if (wide_actions) {
+            const cm_lit = drag.cm_expand.open or drag.cm_expand.defaults.any_on();
+            const cm_hit = try icon_box(
+                ctx,
+                @src(),
+                .expand_all,
+                sizes.toggle,
+                cm_lit,
+                "hdr_cm_expand",
+                "Codemode expand defaults (Codemode / Ran / Output)",
+            );
+            drag.cm_expand.anchor_id = cm_hit.id;
+            if (cm_hit.fired) {
+                drag.cm_expand.open = !drag.cm_expand.open;
+                ctx.refresh(@src());
+            }
+            try kit.Gap.put_w(ctx, @src(), @floatFromInt(ctx.metrics.space(.xs)));
             if (crumbs.session_open) {
                 const find_hit = try icon_box(
                     ctx,
@@ -321,8 +399,10 @@ pub fn draw(
                 try btw_tree.lower(
                     ctx,
                     div().with_id(btw_id).tag("hdr_btw").semantic(.button)
-                        .h(.{ .fixed = sizes.toggle }).px(.sm).rounded(.round)
+                        .h(.{ .fixed = sizes.toggle }).px(.toolbar_pad).gap(.xs).rounded(.round)
                         .items_center().bg(btw_fill)
+                        .child(kit.Icon.new(.message_square).icon_size(.small)
+                            .text_color(btw_color))
                         .child(elements.text("btw").text_role(.small).text_color(btw_color)
                         .whitespace_nowrap()),
                 );
@@ -429,7 +509,133 @@ pub fn draw(
             action = .{ .select = choice };
         }
     }
+    if (pixels) {
+        try draw_cm_expand_popover(ctx, &drag.cm_expand);
+    }
     return action;
+}
+
+const ProjectProfileInfo = struct {
+    name: []const u8 = "",
+    strict: bool = false,
+};
+
+fn active_project_profile(app: *const App) ProjectProfileInfo {
+    const root = app.project_root();
+    const count = @max(@as(u8, 1), app.side.project_count);
+    for (0..count) |i| {
+        const proj = &app.side.projects[i];
+        if (root.len > 0 and std.mem.eql(u8, proj.cwd.get(), root)) {
+            return .{ .name = proj.profile_name.get(), .strict = proj.strict_isolation };
+        }
+    }
+    const first = &app.side.projects[0];
+    return .{ .name = first.profile_name.get(), .strict = first.strict_isolation };
+}
+
+fn draw_cm_expand_popover(ctx: *Context, cm: *CmExpandState) Error!void {
+    const anchor = ctx.find_tag("hdr_cm_expand") orelse cm.anchor_id;
+    const pop_w = @min(
+        ctx.metrics.px(274, 34),
+        @max(ctx.metrics.px(200, 24), ctx.metrics.size.width - ctx.metrics.px(16, 2)),
+    );
+    const pop_h = ctx.metrics.px(246, 12);
+    const res = try titan.Popover.new()
+        .tag("cm_expand_popover")
+        .side(.below)
+        .align_to(.end)
+        .width(pop_w)
+        .height(pop_h)
+        .begin(ctx, @src(), anchor, &cm.open);
+    if (res.card == null) return;
+    defer res.end(ctx);
+    cm.overlay_id = res.card.?;
+
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var body = try tree.begin(ctx, div().at(@src()).flex_col().size_full().p(.lg).gap(.md));
+    defer body.end(ctx);
+    var hdr = try tree.begin(ctx, div().at(@src()).flex_row().w(.grow).items_center().gap(.sm));
+    try hdr.lower(ctx, elements.text("Always Expand").text_role(.bold).text_color(.strong)
+        .whitespace_nowrap());
+    try hdr.lower(ctx, div().flex_1());
+    try hdr.lower(ctx, elements.text("Codemode cards").text_role(.small).text_color(.muted)
+        .whitespace_nowrap());
+    hdr.end(ctx);
+
+    try tree.lower(ctx, kit.Rule.h(kit.Rule.hairline(ctx)).id("cm_exp_r1").bg(.border_variant));
+
+    var all_on = cm.defaults.all_on();
+    if (try draw_cm_expand_row(
+        ctx,
+        @src(),
+        0,
+        "Codemode + Ran + Output",
+        "Expand all three sections",
+        &all_on,
+        "cm_expand_all",
+    )) {
+        cm.defaults.set_all(all_on);
+        ctx.refresh(@src());
+    }
+
+    try tree.lower(ctx, kit.Rule.h(kit.Rule.hairline(ctx)).id("cm_exp_r2").bg(.border_variant));
+
+    if (try draw_cm_expand_row(
+        ctx,
+        @src(),
+        1,
+        "Codemode",
+        "Lua script body",
+        &cm.defaults.codemode,
+        "cm_expand_code",
+    )) ctx.refresh(@src());
+    if (try draw_cm_expand_row(
+        ctx,
+        @src(),
+        2,
+        "Ran",
+        "Executed calls & diffs",
+        &cm.defaults.ran,
+        "cm_expand_ran",
+    )) ctx.refresh(@src());
+    if (try draw_cm_expand_row(
+        ctx,
+        @src(),
+        3,
+        "Output",
+        "Return tables & logs",
+        &cm.defaults.output,
+        "cm_expand_output",
+    )) ctx.refresh(@src());
+}
+
+fn draw_cm_expand_row(
+    ctx: *Context,
+    comptime src: SourceLocation,
+    row_idx: usize,
+    title: []const u8,
+    subtitle: []const u8,
+    on: *bool,
+    tag: []const u8,
+) Error!bool {
+    const base = (row_idx + 1) * 16;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var col = try tree.begin(ctx, div().key(base).flex_col().w(.grow).gap(.xs));
+    var top = try col.begin(ctx, div().key(base + 1).flex_row().w(.grow)
+        .items_center().gap(.md));
+    const flipped = try kit.Toggle.draw(ctx, src, title, on, .{
+        .tag = tag,
+        .size = .compact,
+        .label_placement = .before,
+        .hint = subtitle,
+    });
+    top.end(ctx);
+    try col.lower(ctx, elements.text(subtitle).key(base + 2).text_role(.small)
+        .text_color(.muted).whitespace_nowrap());
+    col.end(ctx);
+    return flipped;
 }
 
 /// An empty box that takes the space left in the row; its ID for the drag rectangles.
@@ -534,6 +740,19 @@ fn icon_box(
     tag: []const u8,
     tip: []const u8,
 ) Error!IconHit {
+    return icon_box_disabled(ctx, src, icon, size, on, false, tag, tip);
+}
+
+fn icon_box_disabled(
+    ctx: *Context,
+    src: SourceLocation,
+    icon: Icon,
+    size: f32,
+    on: bool,
+    disabled: bool,
+    tag: []const u8,
+    tip: []const u8,
+) Error!IconHit {
     const id = try ctx.make_id(src, .none);
     const hit = try kit.IconButton.draw(ctx, id, icon, .{
         .tag = tag,
@@ -545,6 +764,7 @@ fn icon_box(
         .tooltip_text = tip,
         .tab_index = 1,
         .on = on,
+        .disabled = disabled,
     });
     return .{ .id = id, .fired = hit.fired() };
 }

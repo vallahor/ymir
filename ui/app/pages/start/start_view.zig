@@ -30,11 +30,11 @@ pub const TWO_COL_MIN_WIDTH: f32 = 860;
 /// Recent sessions shown per filtered vs unfiltered list.
 const EMPTY_RECENT = 8;
 const UNFILTERED_RECENT = 5;
-/// Maximum width of the main content column (card, sessions, worktrees), in logical px.
-pub const RECENT_WIDTH_MAX: f32 = 640;
+/// Maximum width of the centered Home Hub content column (matches Workbench v2 820px).
+pub const RECENT_WIDTH_MAX: f32 = 820;
 const PROJECTS_COL_WIDTH: f32 = 240;
 const MAIN_COL_MIN_WIDTH: f32 = 340;
-const MAIN_COL_MAX_WIDTH: f32 = 640;
+const MAIN_COL_MAX_WIDTH: f32 = 820;
 const TWO_COL_GUTTER: f32 = 96;
 const TAG_BYTES_MAX = 32;
 const AGE_BYTES_MAX = sidebar.TAG_BYTES_MAX;
@@ -428,6 +428,8 @@ fn draw_project_pill(
     icon: titan.command.Icon,
     label: []const u8,
     count_text: []const u8,
+    locked: bool,
+    lock_tag: []const u8,
     active: bool,
 ) Error!bool {
     const tokens = titan.themes.tokens_of(&ctx.options.theme);
@@ -447,15 +449,22 @@ fn draw_project_pill(
         tokens.surface_2;
     const ink: titan.command.ColorToken = if (active or hit.hovered) .strong else .muted;
     const icon_ink: titan.command.ColorToken = if (active) .accent_text else .muted;
+    const pill_h = ctx.metrics.px(26, 1);
     var tree = elements.open(ctx);
     defer tree.close();
     var pill = div().with_id(id).hit(hit).tag(tag).semantic(.button)
-        .accessible_label(label).flex_row().h(.{ .fixed = ctx.metrics.control_height(.compact) })
-        .px(.md).gap(.xs).items_center().rounded(.pill)
+        .accessible_label(label).flex_row().h(.{ .fixed = pill_h })
+        .px(.md).gap(.sm).items_center().rounded(.pill)
         .bg(.surface).fill_override(fill_col)
         .border(.thin).border_color(.border).border_override(border_col)
         .child(elements.text(icon.glyph()).icon(icon).icon_size(.small).text_color(icon_ink))
         .child(elements.text(label).text_role(.small).text_color(ink).whitespace_nowrap());
+    if (locked) {
+        pill = pill.child(
+            div().tag(lock_tag).items_center()
+                .child(kit.Icon.new(.lock).icon_size(.small).text_color(.warning)),
+        );
+    }
     if (count_text.len > 0) {
         pill = pill.child(
             elements.text(count_text).text_role(.small).text_color(.faint_text).whitespace_nowrap(),
@@ -475,7 +484,8 @@ fn draw_projects_bar(ctx: *Context, app: *const App, max_width: f32) Error!Actio
     var tree = elements.open(ctx);
     defer tree.close();
     var bar = try tree.begin(ctx, div().at(@src()).tag("home_projects_col").flex_row()
-        .w(.{ .fixed = max_width }).justify_center().items_center().gap(.sm).overflow_x_hidden());
+        .w(.{ .fixed = max_width }).justify_center().items_center().gap(.toolbar_pad)
+        .overflow_x_hidden());
     defer bar.end(ctx);
 
     var shown_projects: usize = 0;
@@ -496,6 +506,9 @@ fn draw_projects_bar(ctx: *Context, app: *const App, max_width: f32) Error!Actio
         const sess_count = project_session_count(app, p_idx);
         var tag_buf: [TAG_BYTES_MAX]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "home_project_{d}", .{p_idx}) catch "home_project";
+        var lock_buf: [TAG_BYTES_MAX]u8 = undefined;
+        const lock_tag = std.mem.print(&lock_buf, "home_project_lock_{d}", .{p_idx}) catch
+            "home_project_lock";
         var meta_buf: [32]u8 = undefined;
         const meta: []const u8 = if (sess_count > 0)
             std.mem.print(&meta_buf, "{d}", .{sess_count}) catch ""
@@ -509,6 +522,8 @@ fn draw_projects_bar(ctx: *Context, app: *const App, max_width: f32) Error!Actio
             .oct_folder,
             raw_name,
             meta,
+            proj.strict_isolation,
+            lock_tag,
             is_active,
         )) {
             action = .{ .focus_project = p_idx };
@@ -530,6 +545,8 @@ fn draw_projects_bar(ctx: *Context, app: *const App, max_width: f32) Error!Actio
             .archive,
             "No project",
             np_meta,
+            false,
+            "",
             no_proj,
         )) {
             action = .focus_no_project;
@@ -542,7 +559,9 @@ fn draw_projects_bar(ctx: *Context, app: *const App, max_width: f32) Error!Actio
         .none,
         "home_open_folder",
         .folder_plus,
-        "Open folder",
+        "Open folder…",
+        "",
+        false,
         "",
         false,
     )) {
@@ -759,6 +778,7 @@ fn shows_quick_starts(app: *const App) bool {
 
 /// Three cards that put a first prompt in the draft. The user reads it, then starts.
 fn draw_quick_starts(ctx: *Context, prompt: *WorktreePrompt) Error!void {
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     var tree = elements.open(ctx);
     defer tree.close();
     var cards = try tree.begin(ctx, div().at(@src()).tag("home_quick").flex_row().w(.grow)
@@ -767,11 +787,15 @@ fn draw_quick_starts(ctx: *Context, prompt: *WorktreePrompt) Error!void {
     for (QUICK_STARTS, 0..) |quick, index| {
         const id = try ctx.make_id(@src(), .{ .number = index });
         const hit = try titan.element.interact(ctx, @src(), id, .{});
+        const card_fill = if (hit.hovered) tokens.hover else tokens.surface_2;
+        const card_border = if (hit.hovered) tokens.border_focus else tokens.border;
         try cards.lower(ctx, div().with_id(id).hit(hit).tag(quick.tag).semantic(.button)
-            .accessible_label(quick.title).flex_col().w(.grow).p(.md).gap(.xs)
+            .accessible_label(quick.title).flex_col().w(.grow).p(.lg).gap(.sm)
             .rounded(.card).border_1()
             .border_color(if (hit.hovered) .border_focus else .border)
-            .bg(if (hit.hovered) .hover else .raised)
+            .border_override(card_border)
+            .bg(if (hit.hovered) .hover else .surface)
+            .fill_override(card_fill)
             .child(elements.text(quick.title).text_role(.ui).text_color(.strong))
             .child(elements.text(quick.detail).text_role(.small).text_color(.muted)));
         if (hit.fired()) {
@@ -783,7 +807,8 @@ fn draw_quick_starts(ctx: *Context, prompt: *WorktreePrompt) Error!void {
     }
 }
 
-/// Editorial project header: bold project name, subtle branch pill, and muted folder path.
+/// Editorial project header: hero headline ("What are we building in <project>?"), concise
+/// subtitle, subtle branch pill, and muted folder path.
 fn draw_location_tray(ctx: *Context, app: *const App) Error!void {
     const no_proj = app.start_worktree.no_project;
     const active = active_project_index(app);
@@ -812,16 +837,16 @@ fn draw_location_tray(ctx: *Context, app: *const App) Error!void {
     var tree = elements.open(ctx);
     defer tree.close();
     var tray = try tree.begin(ctx, div().at(@src()).tag("home_location_tray").flex_col()
-        .w(.grow).items_center().gap(.xs));
+        .w(.grow).items_center().gap(.toolbar_pad));
     defer tray.end(ctx);
 
     var top = try tray.begin(ctx, div().at(@src()).flex_row().items_center()
-        .justify_center().gap(.xs));
+        .justify_center().gap(.none));
     if (no_proj) {
         try top.lower(ctx, elements.text("What are we building?").text_role(.h2)
             .text_color(.strong).whitespace_nowrap());
     } else {
-        try top.lower(ctx, elements.text("What are we building in").text_role(.h2)
+        try top.lower(ctx, elements.text("What are we building in ").text_role(.h2)
             .text_color(.strong).whitespace_nowrap());
         try top.lower(ctx, elements.text(proj_name).text_role(.h2)
             .text_color(.accent).whitespace_nowrap());
@@ -829,6 +854,7 @@ fn draw_location_tray(ctx: *Context, app: *const App) Error!void {
             .text_color(.strong).whitespace_nowrap());
     }
     if (branch_name.len > 0) {
+        try top.lower(ctx, kit.Gap.w(@floatFromInt(ctx.metrics.space(.md))));
         _ = try kit.Tag.draw(ctx, @src(), branch_name, .{
             .tag = "home_location_branch",
             .icon = .git_branch,
@@ -838,10 +864,14 @@ fn draw_location_tray(ctx: *Context, app: *const App) Error!void {
     }
     top.end(ctx);
 
+    try tray.lower(ctx, elements.text(
+        "Enter sends, Shift+Enter adds a newline, @ mentions files, / runs commands.",
+    ).tag("home_hero_subtitle").text_role(.small).text_color(.muted).whitespace_nowrap());
+
     if (folder.len > 0) try kit.CutLabel.show(ctx, @src(), folder, .{
         .tag = "home_location_path",
         .role = .small,
-        .color = .muted,
+        .color = .faint_text,
     });
 }
 /// Optimistic start-phase feedback banner with Cancel action (`Esc` also rolls back).

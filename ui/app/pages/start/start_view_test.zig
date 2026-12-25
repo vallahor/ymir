@@ -870,3 +870,17 @@ test "home hub: a quick start fills the draft without a session, then leaves the
     try screen.settle();
     try testing.expectEqual(Intent.start_chat, screen.app.take_intent());
 }
+
+test "home hub workbench v2: 820px max column, hero subtitle, and profile lock badge on pill" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    screen.app.side.projects[0].set_profile("prod", true);
+    try screen.settle();
+    const ctx = screen.ctx;
+    const col = ctx.box_of(ctx.find_tag("home_main_col") orelse return error.NoCol).?;
+    try testing.expectApproxEqAbs(@as(f32, 820), col.width, 1);
+    try testing.expect(ctx.find_tag("home_hero_subtitle") != null);
+    try testing.expect(ctx.find_tag("home_project_lock_0") != null);
+    try testing.expect(screen.has("Open folder…"));
+}

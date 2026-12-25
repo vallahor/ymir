@@ -133,7 +133,7 @@ const Sizes = struct {
     row_gap: f32,
     /// In logical pixels at the ui scale 1.
     const PIXELS: Sizes = .{
-        .search = 32,
+        .search = 28,
         .action_button = kit.IconButton.DEFAULT_SIDE,
         .icon_tile = 16,
         .subagent = 48,
@@ -145,7 +145,7 @@ const Sizes = struct {
         .folder_gap = 8,
         .folded_gap = 2,
         .card_pad = 4,
-        .foot = 44,
+        .foot = 42,
         .row_left = 10,
         .card_indent = 8,
         .row_right = 8,
@@ -271,6 +271,10 @@ pub const Project = struct {
     branch: Name = .{},
     cwd: Root = .{},
     pinned: bool = false,
+    /// Active credential profile label for this project (empty = default/unscoped).
+    profile_name: Name = .{},
+    /// True when the project is strictly isolated to its credential profile.
+    strict_isolation: bool = false,
     /// True when the folder has no `.git` and belongs in the No Project section.
     loose: bool = false,
     /// Worktree indentation depth (0 = main project, 1 = worktree).
@@ -280,6 +284,11 @@ pub const Project = struct {
     /// The rows it lists after "Show more"; 0: `PROJECT_ROWS`, and no "Show less".
     shown: u32 = 0,
     paging: Paging = .{},
+
+    pub fn set_profile(project: *Project, label: []const u8, strict: bool) void {
+        project.profile_name.set(label);
+        project.strict_isolation = strict;
+    }
 };
 /// The older pages of one project's list: the cursor of the next one and its request.
 pub const Paging = struct {
@@ -581,6 +590,104 @@ pub const SubagentPage = struct {
 
 /// The sidebar's state: the projects, the filter, collapse/rename/drag/hover state,
 /// the list's lines and its scroll.
+pub const UpdateStatus = enum(u8) {
+    none,
+    available,
+    downloading,
+    ready,
+    applied,
+};
+
+pub const UpdateNotice = struct {
+    status: UpdateStatus = .none,
+    progress_pct: u8 = 0,
+    popover_open: bool = false,
+    dismissed: bool = false,
+    changelog_requested: bool = false,
+    install_requested: bool = false,
+    button_id: titan.Id = .none,
+    overlay_id: titan.Id = .none,
+    version_bytes: [32]u8 = undefined,
+    version_len: u8 = 0,
+    age_bytes: [32]u8 = undefined,
+    age_len: u8 = 0,
+    notes_bytes: [384]u8 = undefined,
+    notes_len: u16 = 0,
+
+    pub fn visible(self: *const UpdateNotice) bool {
+        return self.status != .none and !self.dismissed;
+    }
+
+    pub fn version(self: *const UpdateNotice) []const u8 {
+        return self.version_bytes[0..self.version_len];
+    }
+
+    pub fn age(self: *const UpdateNotice) []const u8 {
+        return self.age_bytes[0..self.age_len];
+    }
+
+    pub fn notes(self: *const UpdateNotice) []const u8 {
+        return self.notes_bytes[0..self.notes_len];
+    }
+
+    pub fn set(
+        self: *UpdateNotice,
+        status: UpdateStatus,
+        ver: []const u8,
+        age_text: []const u8,
+        notes_text: []const u8,
+    ) void {
+        self.status = status;
+        self.dismissed = false;
+        const v_clip = sidebar_card.clip_grapheme_safe(ver, self.version_bytes.len);
+        @memcpy(self.version_bytes[0..v_clip.len], v_clip);
+        self.version_len = @intCast(v_clip.len);
+        const a_clip = sidebar_card.clip_grapheme_safe(age_text, self.age_bytes.len);
+        @memcpy(self.age_bytes[0..a_clip.len], a_clip);
+        self.age_len = @intCast(a_clip.len);
+        const n_clip = sidebar_card.clip_grapheme_safe(notes_text, self.notes_bytes.len);
+        @memcpy(self.notes_bytes[0..n_clip.len], n_clip);
+        self.notes_len = @intCast(n_clip.len);
+    }
+
+    pub fn dismiss(self: *UpdateNotice) void {
+        self.popover_open = false;
+        self.dismissed = true;
+    }
+
+    pub fn take_install_request(self: *UpdateNotice) bool {
+        const was = self.install_requested;
+        self.install_requested = false;
+        return was;
+    }
+
+    pub fn take_changelog_request(self: *UpdateNotice) bool {
+        const was = self.changelog_requested;
+        self.changelog_requested = false;
+        return was;
+    }
+};
+
+pub const SESSION_META_MAX: usize = 64;
+
+/// Optional per-session Calm Rail display metadata (model label and diff counts).
+pub const SessionMeta = struct {
+    id_bytes: [app_file.SESSION_ID_BYTES_MAX]u8 = undefined,
+    id_len: u16 = 0,
+    model_bytes: [24]u8 = undefined,
+    model_len: u8 = 0,
+    diff_add: i32 = 0,
+    diff_del: i32 = 0,
+
+    pub fn id(self: *const SessionMeta) []const u8 {
+        return self.id_bytes[0..self.id_len];
+    }
+
+    pub fn model(self: *const SessionMeta) []const u8 {
+        return self.model_bytes[0..self.model_len];
+    }
+};
+
 pub const Side = struct {
     /// Project 0 is the app's project; its name is the app's when the fixture gives none.
     projects: [PROJECTS_MAX]Project = @splat(.{}),
@@ -588,6 +695,15 @@ pub const Side = struct {
     /// Fold toggle for the separate No Project section.
     loose_folded: bool = false,
     loose_shown: u32 = 0,
+    /// Collapse toggle for the Pinned section header.
+    pinned_collapsed: bool = false,
+    /// Project index whose settings Gear button was clicked (Wave 3 settings scope hook).
+    requested_project_settings: ?u8 = null,
+    /// Footer update badge and interactive update popover state.
+    update: UpdateNotice = .{},
+    /// Optional per-session Calm Rail metadata (short model label, +add -del diff badge).
+    session_meta: [SESSION_META_MAX]SessionMeta = @splat(.{}),
+    session_meta_count: u8 = 0,
     /// Only the open session and the running ones (the eye).
     active_only: bool = false,
     /// Session ordering inside each project group.
@@ -642,6 +758,48 @@ pub const Side = struct {
     items: []Item = &.{},
     item_count: u32 = 0,
     plan_arena: std.heap.ArenaAllocator,
+
+    pub fn take_project_settings_request(side: *Side) ?u8 {
+        const idx = side.requested_project_settings;
+        side.requested_project_settings = null;
+        return idx;
+    }
+
+    pub fn set_session_meta(
+        side: *Side,
+        session_id: []const u8,
+        model_short: []const u8,
+        diff_add: i32,
+        diff_del: i32,
+    ) void {
+        if (session_id.len == 0) return;
+        const slot: *SessionMeta = blk: {
+            for (side.session_meta[0..side.session_meta_count]) |*m| {
+                if (std.mem.eql(u8, m.id(), session_id)) break :blk m;
+            }
+            if (side.session_meta_count < SESSION_META_MAX) {
+                const idx = side.session_meta_count;
+                side.session_meta_count += 1;
+                break :blk &side.session_meta[idx];
+            }
+            break :blk &side.session_meta[SESSION_META_MAX - 1];
+        };
+        const id_clip = sidebar_card.clip_grapheme_safe(session_id, slot.id_bytes.len);
+        @memcpy(slot.id_bytes[0..id_clip.len], id_clip);
+        slot.id_len = @intCast(id_clip.len);
+        const mod_clip = sidebar_card.clip_grapheme_safe(model_short, slot.model_bytes.len);
+        @memcpy(slot.model_bytes[0..mod_clip.len], mod_clip);
+        slot.model_len = @intCast(mod_clip.len);
+        slot.diff_add = diff_add;
+        slot.diff_del = diff_del;
+    }
+
+    pub fn session_meta_of(side: *const Side, session_id: []const u8) ?*const SessionMeta {
+        for (side.session_meta[0..side.session_meta_count]) |*m| {
+            if (std.mem.eql(u8, m.id(), session_id)) return m;
+        }
+        return null;
+    }
 
     pub fn init(gpa: std.mem.Allocator) Side {
         return .{
@@ -1885,16 +2043,18 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
     const pinned = planned.pins.len > 0 or pins_failed;
     if (pinned) {
         try side.add(app.gpa, .{ .line = .{ .pinned_head = @intCast(planned.pins.len) } });
-        for (planned.pins) |ref| {
-            const s_idx = project_indices[ref.project].items[ref.session];
-            try add_session(app, arena, s_idx, true, false, &jump_n);
+        if (!side.pinned_collapsed) {
+            for (planned.pins) |ref| {
+                const s_idx = project_indices[ref.project].items[ref.session];
+                try add_session(app, arena, s_idx, true, false, &jump_n);
+            }
+            if (pins_failed) try side.add(app.gpa, .{ .line = .{ .more = .{
+                .project = 0,
+                .count = 0,
+                .next_page = false,
+                .pins = true,
+            } } });
         }
-        if (pins_failed) try side.add(app.gpa, .{ .line = .{ .more = .{
-            .project = 0,
-            .count = 0,
-            .next_page = false,
-            .pins = true,
-        } } });
     }
     var card = pinned;
 
@@ -2272,17 +2432,25 @@ pub fn derive_waiting_items(app: *const App, out: *WaitingList) void {
     for (0..count) |i| {
         const idx: u32 = @intCast(i);
         const entry = &app.sessions.items[idx];
-        if (entry.waiting_len == 0) continue;
-        const prompt = std.mem.trim(u8, entry.waiting_prompt(), " \t\r\n");
-        if (prompt.len == 0) continue;
-        const kind: WaitingKind = if (is_mcp_auth_prompt(prompt))
-            .mcp_auth
-        else if (entry.waiting_is_ask)
-            .ask_user
-        else
-            .approval;
-        out.append(kind, idx, null, row_title(app, idx, &title_buf), prompt);
-        if (cur_idx != null and cur_idx.? == idx) cur_has_request = true;
+        if (entry.waiting_len > 0) {
+            const prompt = std.mem.trim(u8, entry.waiting_prompt(), " \t\r\n");
+            if (prompt.len > 0) {
+                const kind: WaitingKind = if (is_mcp_auth_prompt(prompt))
+                    .mcp_auth
+                else if (entry.waiting_is_ask)
+                    .ask_user
+                else
+                    .approval;
+                out.append(kind, idx, null, row_title(app, idx, &title_buf), prompt);
+                if (cur_idx != null and cur_idx.? == idx) cur_has_request = true;
+                continue;
+            }
+        }
+        if (entry.failed) {
+            const raw_fail = std.mem.trim(u8, entry.fail_msg(), " \t\r\n");
+            const detail = if (raw_fail.len > 0) raw_fail else "Session failed";
+            out.append(.failed, idx, null, row_title(app, idx, &title_buf), detail);
+        }
     }
 
     // Also inspect the active session's live timeline in case callers derive before a draw pass.
@@ -2447,8 +2615,10 @@ fn draw_waiting_section(
         return 0;
     }
     const pixels = ctx.metrics.unit == .pixel;
-    const pill_h: f32 = if (pixels) sizes.folder else 1;
-    const gap_h: f32 = if (pixels) @floatFromInt(ctx.metrics.space(.xs)) else 0;
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
+    const pill_h: f32 = if (pixels) ctx.metrics.control_height(.default) else 1;
+    const gap_h: f32 = if (pixels) @floatFromInt(ctx.metrics.space(.md)) else 0;
+    const pad_y: f32 = if (pixels) @floatFromInt(ctx.metrics.space(.toolbar_pad)) else 0;
     const pill_id = try ctx.make_id(@src(), .none);
     const pill_hit = try titan.element.interact(ctx, @src(), pill_id, .{ .tab = null });
     if (pill_hit.clicked) {
@@ -2459,25 +2629,42 @@ fn draw_waiting_section(
     const head_text = list.format_header(&head_buf);
     const chevron = kit.Chevron.icon_of(app.side.waiting_expanded);
 
-    const section = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-        .flex_col().w(.{ .fixed = width }));
-    defer section.end(ctx);
+    var sec_tree = elements.open(ctx);
+    var section_el = div().at(@src()).flex_col().w(.{ .fixed = width }).h(.fit);
+    if (pixels) {
+        section_el = section_el.tag("needs_attention_strip").px(.md).py(.toolbar_pad)
+            .gap(.sm).rounded(.card).bg(.surface).fill_override(tokens.badge_warn_bg)
+            .border(.thin).border_color(.warning).border_override(tokens.badge_warn_border);
+    }
+    const section = try sec_tree.begin_and_close(ctx, section_el);
     var tree = elements.open(ctx);
     defer tree.close();
-    try tree.lower(ctx, kit.SideRow.header(pill_id, pill_hit, .{
-        .height = pill_h,
-        .hot = pill_hit.hovered,
-    }).tag("waiting_on_you")
-        .child(kit.SideRow.icon(.triangle_alert, sizes.icon_tile, .warning))
-        .child(kit.SideRow.label(head_text, .small, .strong))
-        .child(kit.SideRow.icon(chevron, sizes.icon_tile, .faint)));
-    var consumed = pill_h;
+    if (pixels) {
+        try tree.lower(ctx, div().with_id(pill_id).hit(pill_hit).tag("waiting_on_you")
+            .semantic(.button).accessible_label("Needs attention").flex_row().w(.grow)
+            .h(.{ .fixed = pill_h }).px(.sm).gap(.sm).items_center().rounded(.round)
+            .bg(if (pill_hit.hovered) .hover else .none)
+            .child(kit.SideRow.icon(.triangle_alert, sizes.icon_tile, .warning))
+            .child(elements.text(head_text).text_role(.small).text_color(.warning)
+                .whitespace_nowrap())
+            .child(div().flex_1())
+            .child(kit.SideRow.icon(chevron, sizes.icon_tile, .warning)));
+    } else {
+        try tree.lower(ctx, kit.SideRow.header(pill_id, pill_hit, .{
+            .height = pill_h,
+            .hot = pill_hit.hovered,
+        }).tag("waiting_on_you")
+            .child(kit.SideRow.icon(.triangle_alert, sizes.icon_tile, .warning))
+            .child(kit.SideRow.label(head_text, .small, .strong))
+            .child(kit.SideRow.icon(chevron, sizes.icon_tile, .faint)));
+    }
+    const border_y: f32 = if (pixels) @floatFromInt(ctx.metrics.border(.thin) * 2) else 0;
+    var consumed = pill_h + 2 * pad_y + border_y;
 
     if (app.side.waiting_expanded) {
         const row_gap = ctx.metrics.gap(.menu_row_gap);
         const rows = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-            .flex_col().w(.grow).pt(.menu_row_gap).gap(.menu_row_gap));
-        defer rows.end(ctx);
+            .flex_col().w(.grow).h(.fit).gap(.menu_row_gap));
         const shown_max: usize = @min(list.slice().len, 6);
         var tag_buf: [32]u8 = undefined;
         var text_buf: [TEXT_BYTES_MAX]u8 = undefined;
@@ -2497,20 +2684,43 @@ fn draw_waiting_section(
                 }) catch item.kind.label()
             else
                 item.kind.label();
-            const row = try kit.ListRow.begin(ctx, @src(), .{
-                .key = .{ .number = idx },
-                .tag = row_tag,
-                .lead = .{ .icon = .{ .icon = item.kind.icon(), .color = item.kind.color() } },
-                .title = summary,
-                .tab_stop = false,
-            });
-            if (try kit.ListRow.end(ctx, row)) {
-                jump_to_waiting_item(app, item);
-                ctx.refresh(@src());
+            if (pixels) {
+                const item_h = ctx.metrics.control_height(.medium);
+                const item_id = try ctx.make_id(@src(), .{ .number = idx });
+                const item_hit = try titan.element.interact(ctx, @src(), item_id, .{ .tab = null });
+                const item_fill = if (item_hit.hovered) tokens.hover else tokens.surface_2;
+                try tree.lower(ctx, div().with_id(item_id).hit(item_hit).tag(row_tag)
+                    .semantic(.button).accessible_label(summary).flex_row().w(.grow)
+                    .h(.{ .fixed = item_h }).px(.toolbar_pad).gap(.sm).items_center()
+                    .rounded(.round).bg(.surface).fill_override(item_fill).overflow_x_hidden()
+                    .child(kit.SideRow.icon(item.kind.icon(), sizes.icon_tile, item.kind.color()))
+                    .child(div().w(.grow).overflow_x_hidden()
+                    .child(elements.text(summary).text_role(.small).text_color(.strong)
+                    .whitespace_nowrap())));
+                if (item_hit.fired()) {
+                    jump_to_waiting_item(app, item);
+                    ctx.refresh(@src());
+                }
+                consumed += item_h + (if (idx > 0) row_gap else 0);
+            } else {
+                const row = try kit.ListRow.begin(ctx, @src(), .{
+                    .key = .{ .number = idx },
+                    .tag = row_tag,
+                    .lead = .{ .icon = .{ .icon = item.kind.icon(), .color = item.kind.color() } },
+                    .title = summary,
+                    .tab_stop = false,
+                });
+                if (try kit.ListRow.end(ctx, row)) {
+                    jump_to_waiting_item(app, item);
+                    ctx.refresh(@src());
+                }
+                consumed += ctx.metrics.control_height(.medium) + (if (idx > 0) row_gap else 0);
             }
-            consumed += row_gap + ctx.metrics.control_height(.medium);
         }
+        rows.end(ctx);
+        if (pixels) consumed += @floatFromInt(ctx.metrics.space(.sm));
     }
+    section.end(ctx);
     if (gap_h > 0) {
         try tree.lower(ctx, kit.Gap.h(gap_h));
         consumed += gap_h;
@@ -2616,13 +2826,19 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     side_drag(app, ctx);
     app.side.hover_card.active = false;
     app.side.assoc_popover.chip_hovered = false;
-    const padding: titan.metrics.Space = if (cells) .none else .md;
+    // Exact symmetric 6px left == 6px right inset in pixel mode: 2px body (.xs) + 4px card (.sm).
+    const padding: titan.metrics.Space = if (cells) .none else .xs;
     const pad: f32 = @floatFromInt(ctx.metrics.space(padding));
     // A side card in cells has its line at its right.
     const border: f32 = if (cells) @floatFromInt(ctx.metrics.border(.thin)) else 0;
     const width: titan.element.Sizing = if (cells) .grow else .{ .fixed = frame.width };
-    const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("sidebar")
-        .flex_col().w(width).h(.grow));
+    var col_tree = elements.open(ctx);
+    var col_el = div().at(@src()).tag("sidebar").flex_col().w(width).h(.grow);
+    if (!cells) {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        col_el = col_el.bg(.surface).fill_override(tokens.sidebar_bg);
+    }
+    const column = try col_tree.begin_and_close(ctx, col_el);
     const top_inset: f32 = if (!cells and ctx.title_inset > 0)
         @round(ctx.metrics.line * 1.4)
     else
@@ -2642,11 +2858,11 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
         const tokens = titan.themes.tokens_of(&ctx.options.theme);
         var hdr_tree = elements.open(ctx);
         const hdr = try hdr_tree.begin_and_close(ctx, div().at(@src()).tag("side_hdr")
-            .flex_row().w(.grow).h(.{ .fixed = hdr_h }).px(.sm).items_center()
+            .flex_row().w(.grow).h(.{ .fixed = hdr_h }).px(.picker_lead).items_center()
             .border(.thin).border_color(.border_variant).border_override(tokens.border_soft)
             .overlay_border()
             .border_sides(.{ .bottom = true, .top = false, .left = false, .right = false }));
-        const inner_w = frame.width - @as(f32, @floatFromInt(ctx.metrics.space(.sm) * 2));
+        const inner_w = frame.width - @as(f32, @floatFromInt(ctx.metrics.space(.picker_lead) * 2));
         try draw_search(app, ctx, sizes, inner_w);
         hdr.end(ctx);
     } else {
@@ -2654,7 +2870,7 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     }
     const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
         .flex_col().w(.grow).h(.grow).px(padding));
-    const search_gap: f32 = if (cells) 0 else @floatFromInt(ctx.metrics.space(.xs));
+    const search_gap: f32 = if (cells) 0 else @floatFromInt(ctx.metrics.space(.sm));
     if (search_gap > 0) try kit.Gap.put_h(ctx, @src(), search_gap);
     const controls_height =
         try draw_view_controls(app, ctx, frame.width - 2 * pad - border);
@@ -2675,8 +2891,8 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
         });
     }
     try titan.spacer(ctx, @src(), .none);
-    try draw_foot(app, ctx, frame.width - 2 * pad - border);
     body.end(ctx);
+    try draw_foot(app, ctx, frame.width - border);
     column.end(ctx);
 }
 
@@ -2686,6 +2902,7 @@ pub fn sidebar_post(app: *App, ctx: *Context) Error!void {
     sync_status_more_usage(app, ctx);
     try draw_target_menu(app, ctx);
     try draw_ctx_menu(app, ctx);
+    if (try draw_update_popover_post(app, ctx)) return;
     if (app.side.ctx_menu.open or app.cleanup.open or app.quit_dialog.open or
         app.end_session.open or app.held_mail.open or app.drafts_dialog.open or
         app.layout_dialog.open or app.side.drag.dragging)
@@ -2702,6 +2919,143 @@ pub fn sidebar_post(app: *App, ctx: *Context) Error!void {
         .need_you => try draw_need_you_card(app, ctx, hc.row, hc.owner),
         .associations => {},
     }
+}
+
+fn draw_update_popover_post(app: *App, ctx: *Context) Error!bool {
+    const upd = &app.side.update;
+    if (!upd.visible() or ctx.metrics.unit != .pixel) {
+        upd.popover_open = false;
+        return false;
+    }
+    const anchor = ctx.find_tag("side_update_btn") orelse upd.button_id;
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
+    const pop_w = @min(
+        ctx.metrics.px(360, 44),
+        @max(ctx.metrics.px(220, 28), ctx.metrics.size.width - ctx.metrics.px(24, 2)),
+    );
+    const pop_h = ctx.metrics.px(224, 10);
+    const res = try titan.Popover.new()
+        .tag("side_update_popover")
+        .side(.above)
+        .align_to(.start)
+        .width(pop_w)
+        .height(pop_h)
+        .begin(ctx, @src(), anchor, &upd.popover_open);
+    if (res.card == null) return false;
+    defer res.end(ctx);
+    upd.overlay_id = res.card.?;
+
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var body = try tree.begin(ctx, div().at(@src()).flex_col().size_full().p(.lg).gap(.md));
+    defer body.end(ctx);
+    var title_buf: [64]u8 = undefined;
+    const title_text: []const u8 = switch (upd.status) {
+        .ready => "Update downloaded — ready to restart",
+        .downloading => std.mem.print(
+            &title_buf,
+            "Downloading update ({d}%)…",
+            .{upd.progress_pct},
+        ) catch "Downloading update…",
+        .applied => "Ymir is up to date",
+        .available, .none => "Update ready to download",
+    };
+
+    var hdr = try tree.begin(ctx, div().at(@src()).flex_row().w(.grow).items_start().gap(.md));
+    var title_col = try hdr.begin(ctx, div().at(@src()).flex_col().w(.grow).gap(.xs));
+    try title_col.lower(ctx, elements.text(title_text).text_role(.bold).text_color(.strong)
+        .whitespace_nowrap());
+    var ver_buf: [80]u8 = undefined;
+    const ver_text: []const u8 = if (upd.version().len > 0 and upd.age().len > 0)
+        std.mem.print(&ver_buf, "{s} · {s}", .{ upd.version(), upd.age() }) catch upd.version()
+    else if (upd.version().len > 0)
+        upd.version()
+    else
+        "New release available";
+    try title_col.lower(ctx, elements.text(ver_text).text_role(.mono).text_color(.muted)
+        .whitespace_nowrap());
+    title_col.end(ctx);
+    if (try kit.IconButton.button(ctx, @src(), .close, .{
+        .tag = "side_update_close",
+        .tooltip_text = "Close update notes",
+        .accessible_label = "Close update notes",
+    })) {
+        upd.popover_open = false;
+        ctx.refresh(@src());
+    }
+    hdr.end(ctx);
+
+    if (upd.status == .downloading) {
+        const pct_f: f32 = @as(f32, @floatFromInt(@min(upd.progress_pct, 100))) / 100.0;
+        const track_w = @max(1, pop_w - ctx.metrics.px(24, 2));
+        const track_h = ctx.metrics.px(4, 1);
+        try tree.lower(ctx, div().tag("side_update_progress").w(.{ .fixed = track_w })
+            .h(.{ .fixed = track_h }).rounded(.pill).bg(.surface)
+            .fill_override(tokens.surface_2)
+            .child(div().w(.{ .fixed = track_w * pct_f }).h(.grow).rounded(.pill).bg(.accent)
+            .fill_override(tokens.accent)));
+    }
+
+    const notes_text = if (upd.notes().len > 0)
+        upd.notes()
+    else
+        "Workbench v2 sidebar Calm Rail, shell header, and Home Hub polish.\n" ++
+            "Improved performance, keyboard navigation, and layout alignment.";
+    var lines_it = std.mem.splitScalar(u8, notes_text, '\n');
+    var note_idx: usize = 0;
+    while (lines_it.next()) |raw_line| {
+        const line_str = std.mem.trim(u8, raw_line, " \t\r");
+        if (line_str.len == 0) continue;
+        if (note_idx >= 4) break;
+        note_idx += 1;
+        var item_row = try tree.begin(ctx, div().at(@src()).key(note_idx).flex_row().w(.grow)
+            .items_start().gap(.sm));
+        try item_row.lower(ctx, elements.text("•").key(note_idx * 2).text_role(.small)
+            .text_color(.muted));
+        try item_row.lower(ctx, elements.text(line_str).key(note_idx * 2 + 1).text_role(.small)
+            .text_color(.text));
+        item_row.end(ctx);
+    }
+
+    try tree.lower(ctx, kit.Rule.h(kit.Rule.hairline(ctx)).bg(.border_variant));
+
+    var foot = try tree.begin(ctx, div().at(@src()).flex_row().w(.grow).items_center().gap(.sm));
+    if (try titan.Button.draw(ctx, @src(), "See changelog", .{
+        .tag = "side_update_changelog",
+        .variant = .subtle,
+        .size = .compact,
+        .role = .small,
+    })) {
+        upd.changelog_requested = true;
+        ctx.refresh(@src());
+    }
+    try foot.lower(ctx, div().flex_1());
+    if (try titan.Button.draw(ctx, @src(), "Dismiss", .{
+        .tag = "side_update_dismiss",
+        .variant = .subtle,
+        .size = .compact,
+        .role = .small,
+    })) {
+        upd.dismiss();
+        ctx.refresh(@src());
+    }
+    if (upd.status == .available or upd.status == .ready) {
+        if (try titan.Button.draw(ctx, @src(), "Install & restart", .{
+            .tag = "side_update_install",
+            .variant = .primary,
+            .size = .compact,
+            .role = .small,
+        })) {
+            upd.install_requested = true;
+            upd.popover_open = false;
+            ctx.refresh(@src());
+        }
+    } else if (upd.status == .applied) {
+        try foot.lower(ctx, elements.text("Up to date").text_role(.small).text_color(.success)
+            .whitespace_nowrap());
+    }
+    foot.end(ctx);
+    return true;
 }
 
 fn draw_assoc_popover_post(app: *App, ctx: *Context) Error!bool {
@@ -2898,20 +3252,15 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
     const button_count = 3;
     const row_gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
     const field_pad: f32 = @floatFromInt(ctx.metrics.space(.md));
-    // A project card's side padding, and a project header's room before its folder.
-    const inset: f32 = if (pixels) @floatFromInt(ctx.metrics.space(.sm)) else 0;
-    const right_inset: f32 = if (pixels) @floatFromInt(ctx.metrics.space(.row_gap)) else 0;
-    const field_left: f32 = @floatFromInt(ctx.metrics.space(.row_gap));
+    const field_left: f32 = @floatFromInt(ctx.metrics.space(.md));
     // Reserve the field's two insets, its icon and its gap before the caption. The buttons
     // keep their targets even when the surrounding card clips the end of the toolbar.
     const field_min = field_left + sizes.icon_tile + 2 * field_pad;
-    const row_min = inset + right_inset + field_min +
-        button_count * (sizes.action_button + row_gap);
+    const row_min = field_min + button_count * (sizes.action_button + row_gap);
     const row_width: titan.element.Sizing =
         if (pixels) .{ .fixed = @max(width, row_min) } else .grow;
     const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
         .tag("side_search_row").flex_row().w(row_width).h(.{ .fixed = sizes.search })
-        .pl(if (pixels) .sm else .none).pr(if (pixels) .row_gap else .none)
         .gap(.sm).items_center());
     const key = view_key.hash(.{ .search = .{
         .width = width,
@@ -3099,7 +3448,7 @@ fn search_build(
     }
     const fill: ColorToken = if (hit.hovered)
         .hover
-    else if (pixels) ctx.options.theme.title_fill else .none;
+    else if (pixels) .code else .none;
     const color: ColorToken = if (hit.hovered) .strong else .muted;
     var buffer: [TEXT_BYTES_MAX]u8 = undefined;
     const caption = if (pixels)
@@ -3110,11 +3459,12 @@ fn search_build(
     defer tree.close();
     const tokens = titan.themes.tokens_of(&ctx.options.theme);
     var field = div().with_id(id).tag("side_search").semantic(.button).flex_row().w(.grow)
-        .h(.{ .fixed = sizes.search }).gap(if (pixels) .row_gap else .md)
-        .bg(fill).rounded(.round).items_center()
+        .h(.{ .fixed = sizes.search }).gap(if (pixels) .toolbar_pad else .md)
+        .bg(fill).rounded(if (pixels) .card else .round).items_center()
         .child(kit.IconTile.new(.oct_search, sizes.icon_tile).text_color(color));
     if (pixels) {
-        field = field.pl(.row_gap).pr(.xs)
+        field = field.pl(.md).pr(.toolbar_pad)
+            .fill_override(if (hit.hovered) tokens.hover else tokens.canvas)
             .border(.thin).border_color(.border_variant).overlay_border()
             .border_override(if (hit.hovered) tokens.border else tokens.border_soft);
     }
@@ -3137,7 +3487,7 @@ fn search_build(
         if (kbd_hit.fired()) app.open_command_palette(ctx);
         field = field.overflow_x_hidden().child(div().w(.grow)).child(
             div().with_id(kbd_id).hit(kbd_hit).tag("side_kbd").semantic(.button)
-                .px(.xs).rounded(.inner)
+                .px(.sm).rounded(.field)
                 .bg(.surface).fill_override(if (kbd_hit.hovered) tokens.hover else tokens.surface_2)
                 .border(.thin).border_color(.border_variant)
                 .border_override(if (kbd_hit.hovered) tokens.border_focus else tokens.border_soft)
@@ -3150,14 +3500,15 @@ fn search_build(
     const filter_active = app.side.active_only or app.side.filter != .all;
     const eye: Icon = if (filter_active) .eye_off else .eye;
     const eye_tip = if (filter_active)
-        "Show all sessions (right-click: sort & filter)"
+        "Show all threads (right-click: sort & filter)"
     else
-        "Show active sessions only (right-click: sort & filter)";
+        "Filter active & unread only (right-click: sort & filter)";
     const eye_look: kit.IconButton.Options = .{
         .shape = .action,
         .side = sizes.action_button,
         .tag = "side_active_only",
         .tooltip_text = eye_tip,
+        .on = filter_active,
     };
     const eye_id = try ctx.make_id(@src(), .none);
     const eye_hit = try kit.IconButton.draw(ctx, eye_id, eye, eye_look);
@@ -3183,7 +3534,7 @@ fn search_build(
         .shape = .action,
         .side = sizes.action_button,
         .tag = "side_open_folder",
-        .tooltip_text = "Open folder",
+        .tooltip_text = "Open project in Hub",
     };
     if (try kit.IconButton.button(ctx, @src(), .folder_plus, open_look)) {
         if (pixels) app.folder_picker_requested = true;
@@ -3192,7 +3543,7 @@ fn search_build(
         .shape = .action,
         .side = sizes.action_button,
         .tag = "side_new_session",
-        .tooltip_text = "New session",
+        .tooltip_text = "New session (⌘N)",
     };
     if (try kit.IconButton.button(ctx, @src(), .square_pen, new_look)) {
         if (pixels) {
@@ -3253,6 +3604,9 @@ fn render_foot_root(app: *App, window: *elements.Window, _: *FootCx) Element {
     std.hash.autoHash(&hasher, app.workflows.open);
     std.hash.autoHash(&hasher, app.profiler.open);
     std.hash.autoHash(&hasher, app.usage_page.shown);
+    std.hash.autoHash(&hasher, app.side.update.visible());
+    std.hash.autoHash(&hasher, @backingInt(app.side.update.status));
+    std.hash.autoHash(&hasher, app.side.update.popover_open);
     var root = elements.view(App, app, render_foot_body)
         .tag("side_foot")
         .flex_row()
@@ -3261,7 +3615,7 @@ fn render_foot_root(app: *App, window: *elements.Window, _: *FootCx) Element {
         .items_center();
     if (ctx.metrics.unit == .pixel) {
         const tokens = titan.themes.tokens_of(&ctx.options.theme);
-        root = root.border(.thin).border_color(.border_variant)
+        root = root.px(.md).border(.thin).border_color(.border_variant)
             .border_override(tokens.border_soft).overlay_border()
             .border_sides(.{ .top = true, .bottom = false, .left = false, .right = false });
     }
@@ -3305,7 +3659,39 @@ fn render_foot_body(app: *App, window: *elements.Window, cx: *FootCx) Element {
                 .accessible_label("Usage")
                 .on_click(cx.listener(on_foot_usage)),
         );
-        _ = row.child(div().size_full());
+        _ = row.child(div().flex_1());
+        if (app.side.update.visible()) {
+            const tokens = titan.themes.tokens_of(&ctx.options.theme);
+            const upd_side = ctx.metrics.px(28, 1);
+            const dot_side = ctx.metrics.px(6, 1);
+            const dot_col = switch (app.side.update.status) {
+                .ready => tokens.success,
+                .applied => tokens.faint,
+                else => tokens.accent,
+            };
+            var upd_btn = div().id("side_update_btn").tag("side_update_btn").semantic(.button)
+                .accessible_label("Update available").flex_row()
+                .w(.{ .fixed = upd_side }).h(.{ .fixed = upd_side })
+                .justify_center().items_center().rounded(.pill)
+                .bg(.raised)
+                .fill_override(if (app.side.update.popover_open)
+                    tokens.selection
+                else
+                    tokens.raised)
+                .border(.thin).border_color(.border)
+                .border_override(if (app.side.update.popover_open)
+                    tokens.border_focus
+                else
+                    tokens.border)
+                .child(kit.Icon.new(.download).icon_size(.small).text_color(.strong))
+                .on_click(cx.listener(on_foot_update));
+            if (app.side.update.status != .applied) {
+                _ = upd_btn.child(div().tag("side_update_dot")
+                    .w(.{ .fixed = dot_side }).h(.{ .fixed = dot_side })
+                    .rounded(.pill).bg(.accent).fill_override(dot_col));
+            }
+            _ = row.child(upd_btn);
+        }
     }
     return row;
 }
@@ -3324,6 +3710,13 @@ fn on_foot_profiler(app: *App, cx: *FootCx) void {
 
 fn on_foot_usage(app: *App, cx: *FootCx) void {
     app.open_usage_screen(cx.window.context(), .global);
+}
+
+fn on_foot_update(app: *App, cx: *FootCx) void {
+    const ctx = cx.window.context();
+    app.side.update.button_id = ctx.find_tag("side_update_btn") orelse .none;
+    app.side.update.popover_open = !app.side.update.popover_open;
+    ctx.refresh(@src());
 }
 /// The height of a line of the list.
 fn line_height(sizes: Sizes, item: Item) f32 {
@@ -3542,8 +3935,9 @@ fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
         y += height;
         if (item.card and card == null) {
             const has_pane_border = ctx.options.theme.rgba(.pane_border).a != 0;
+            const card_px: titan.metrics.Space = if (pixels) .sm else .none;
             card = try elements.open(ctx).begin_and_close(ctx, div().key(at).flex_col()
-                .w(.{ .percent = 1 }).px(if (pixels) .sm else .none)
+                .w(.{ .percent = 1 }).px(card_px)
                 .bg(if (pixels and !has_pane_border) .none else side_card_color(ctx))
                 .rounded(if (pixels) .card else .round));
             if (at == first and card_lead > 0) try kit.Gap.put_h(ctx, @src(), card_lead);
@@ -3577,10 +3971,7 @@ fn draw_line(
     // The row gap under a row with a fill; a tree row's lines run on through it.
     const gap = if (item.gap_after) sizes.row_gap else 0;
     switch (item.line) {
-        .pinned_head => |count| {
-            var line: PlainLine = .{ .sizes = sizes, .line = .{ .pinned = count }, .at = at };
-            try elements.mount(ctx, PlainLine, &line, PlainLine.render);
-        },
+        .pinned_head => |count| try draw_pinned_head(app, ctx, sizes, count),
         .project => |head| try draw_project(app, ctx, sizes, head, item.card),
         .loose => |head| try draw_loose(app, ctx, sizes, head, item.card),
         .session => |session| try draw_session(
@@ -3667,7 +4058,7 @@ const PlainLine = struct {
                 return head;
             },
             .divider => return row.tag("side_divider").h(.{ .fixed = s.divider })
-                .child(div().w(.{ .percent = 1 }).h(.{ .fixed = 1 }).bg(.border)),
+                .child(div().w(.{ .percent = 1 }).h(.{ .fixed = 1 }).bg(.border_variant)),
             .rest => |line| {
                 const owner = line.rest.owner;
                 const count = line.rest.count;
@@ -3829,6 +4220,50 @@ fn format_project_tooltip(
 /// A project's header: the fold chevron, its name, place and branch, and a pin when it is pinned;
 /// folded: the dot of its most urgent hidden session and its session count; hover actions; drag
 /// handle and drop line.
+fn draw_pinned_head(app: *App, ctx: *Context, sizes: Sizes, count: u32) Error!void {
+    const pixels = ctx.metrics.unit == .pixel;
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
+    const id = try ctx.make_id(@src(), .none);
+    const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
+    if (hit.fired()) {
+        app.side.pinned_collapsed = !app.side.pinned_collapsed;
+        ctx.refresh(@src());
+    }
+    var tree = elements.open(ctx);
+    defer tree.close();
+    const look: kit.SideRow.Look = .{ .height = sizes.folder, .hot = hit.hovered };
+    var row = try tree.begin(ctx, kit.SideRow.header(id, hit, look).tag("pinned")
+        .gap(if (pixels) .sm else .md));
+    if (!pixels) try row.lower(ctx, kit.Gap.w(sizes.row_left));
+    try row.lower(ctx, kit.SideRow.icon(
+        .oct_pin,
+        sizes.icon_tile,
+        if (pixels) .accent else .faint,
+    ));
+    try row.lower(ctx, elements.text("Pinned").text_role(.small)
+        .text_color(if (hit.hovered) .strong else .muted).whitespace_nowrap());
+    if (count > 0) {
+        var count_buf: [16]u8 = undefined;
+        const count_text = std.mem.print(&count_buf, "{d}", .{count}) catch "";
+        if (pixels) {
+            try row.lower(ctx, div().tag("pinned_count").px(.toolbar_pad).rounded(.pill)
+                .bg(.surface).fill_override(tokens.surface_2)
+                .border(.thin).border_color(.border_variant).border_override(tokens.border_soft)
+                .child(elements.text(count_text).text_role(.small).text_color(.faint_text)
+                .whitespace_nowrap()));
+        } else {
+            try row.lower(ctx, elements.text(count_text).text_role(.small)
+                .text_color(.faint_text).whitespace_nowrap());
+        }
+    }
+    if (pixels) {
+        try row.lower(ctx, div().flex_1());
+        const chev = kit.Chevron.icon_in(.octicon, !app.side.pinned_collapsed);
+        try row.lower(ctx, kit.SideRow.icon(chev, sizes.icon_tile, .faint_text));
+    }
+    row.end(ctx);
+}
+
 fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card: bool) Error!void {
     const state = &app.side.projects[head.project];
     const pixels = ctx.metrics.unit == .pixel;
@@ -3836,6 +4271,8 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
     // Child header action buttons consume clicks before the enclosing row folds/unfolds.
     var pin_id: titan.Id = .none;
     var pin_hit: titan.element.Interaction = .{ .id = .none };
+    var gear_id: titan.Id = .none;
+    var gear_hit: titan.element.Interaction = .{ .id = .none };
     var new_id: titan.Id = .none;
     var new_hit: titan.element.Interaction = .{ .id = .none };
     if (can_actions) {
@@ -3843,6 +4280,13 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
         pin_hit = try titan.element.interact(ctx, @src(), pin_id, .{ .tab = null });
         if (pin_hit.fired()) {
             state.pinned = !state.pinned;
+            ctx.refresh(@src());
+        }
+        gear_id = try ctx.make_id(@src(), .{ .number = head.project });
+        gear_hit = try titan.element.interact(ctx, @src(), gear_id, .{ .tab = null });
+        if (gear_hit.fired()) {
+            app.side.requested_project_settings = head.project;
+            if (!app.settings_window.shown) app.toggle_settings_window(ctx);
             ctx.refresh(@src());
         }
         new_id = try ctx.make_id(@src(), .{ .number = head.project });
@@ -3854,7 +4298,7 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
     const id = try ctx.make_id(@src(), .{ .number = head.project });
     const hit = try titan.element.interact(ctx, @src(), id, .{ .tab = null });
     if (hit.hovered and hit.pressed and head.depth == 0 and app.side.drag.project == null and
-        !pin_hit.hovered and !new_hit.hovered)
+        !pin_hit.hovered and !gear_hit.hovered and !new_hit.hovered)
     {
         app.side.drag.project = head.project;
         app.side.drag.drag_y = ctx.pointer_any().y;
@@ -3865,14 +4309,16 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
         app.side.ctx_menu.open_row("", project_key(app, head.project), at, false);
         ctx.refresh(@src());
     }
-    if (hit.fired() and !pin_hit.fired() and !new_hit.fired() and !app.side.drag.dropped) {
+    if (hit.fired() and !pin_hit.fired() and !gear_hit.fired() and !new_hit.fired() and
+        !app.side.drag.dropped)
+    {
         set_folded(app, ctx, project_key(app, head.project), !head.folded);
     }
     const dragged = app.side.drag.dragging and app.side.drag.project == head.project;
     const hot = if (app.side.drag.dragging)
         dragged
     else
-        (hit.hovered or pin_hit.hovered or new_hit.hovered);
+        (hit.hovered or pin_hit.hovered or gear_hit.hovered or new_hit.hovered);
     const show_drop = app.side.drag.dragging and head.depth == 0 and
         app.side.drag.drop_target == head.project and !dragged;
 
@@ -3888,9 +4334,30 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
     const name_color: ColorToken = if (card or hot) .strong else .text;
     const name = project_name(app, head.project);
     try side_name(ctx, name, project_place(app, head.project), state.branch.get(), name_color);
+    if (pixels and state.strict_isolation) {
+        var lock_tag_buf: [TAG_BYTES_MAX]u8 = undefined;
+        const lock_tag = std.mem.print(&lock_tag_buf, "project_lock_{d}", .{head.project}) catch
+            "project_lock";
+        const lock_id = try ctx.make_id(@src(), .{ .number = head.project });
+        const lock_color: ColorToken = if (hot) .warning else .faint_text;
+        try row.lower(ctx, div().with_id(lock_id).tag(lock_tag)
+            .w(.{ .fixed = sizes.icon_tile }).h(.{ .fixed = sizes.icon_tile })
+            .justify_center().items_center()
+            .child(kit.Icon.new(.lock).icon_size(.small).text_color(lock_color)));
+        var tip_buf: [NAME_BYTES_MAX + 32]u8 = undefined;
+        const lock_tip = if (state.profile_name.len > 0)
+            std.mem.print(
+                &tip_buf,
+                "Strictly isolated to {s}",
+                .{state.profile_name.get()},
+            ) catch "Credential isolation active"
+        else
+            "Credential isolation active";
+        try titan.Tooltip.new(lock_id).text(lock_tip).side(.beside).show(ctx);
+    }
     const actions = hot and can_actions;
     if (head.pinned and !actions) {
-        try row.lower(ctx, kit.SideRow.icon(.oct_pin, sizes.icon_tile, .faint_text));
+        try row.lower(ctx, kit.SideRow.icon(.oct_pin, sizes.icon_tile, .accent));
     }
     if (actions) {
         const pin_tip = if (head.pinned) "Unpin" else "Pin";
@@ -3903,6 +4370,14 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
             .interaction = pin_hit,
         };
         _ = try kit.IconButton.draw(ctx, pin_id, .oct_pin, pin_look);
+        const gear_look: kit.IconButton.Options = .{
+            .shape = .action,
+            .side = side,
+            .tag = "project_settings",
+            .tooltip_text = "Project settings",
+            .interaction = gear_hit,
+        };
+        _ = try kit.IconButton.draw(ctx, gear_id, .oct_gear, gear_look);
         const new_look: kit.IconButton.Options = .{
             .shape = .action,
             .side = side,
@@ -3986,12 +4461,19 @@ fn assoc_chip_box(
     text: []const u8,
 ) Element {
     const pixels = ctx.metrics.unit == .pixel;
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     const chip = div().with_id(hit.id).tag(tag).semantic(.button).items_center()
         .px(if (pixels) .md else .none).py(if (pixels) .xs else .none)
-        .bg(if (hit.hovered) .hover else .raised).rounded(if (pixels) .round else .none)
+        .bg(if (hit.hovered) .hover else .raised)
+        .rounded(if (pixels) .field else .none)
         .child(elements.fmt_text("{s}", .{text}).text_role(.small).text_color(.accent_text)
         .whitespace_nowrap());
-    return if (pixels) chip.border_1().border_color(.border) else chip;
+    return if (pixels)
+        chip.fill_override(if (hit.hovered) tokens.hover else tokens.badge_accent_bg)
+            .border(.thin).border_color(.border)
+            .border_override(if (hit.hovered) tokens.border_focus else tokens.badge_accent_border)
+    else
+        chip;
 }
 
 /// Inline rename field for a session row: Enter or a press elsewhere commits, Escape cancels
@@ -4248,7 +4730,7 @@ fn draw_session_body(
         .gap(if (ctx.metrics.unit == .pixel) .none else .md);
     if (selected and ctx.metrics.unit == .pixel) {
         const tokens = titan.themes.tokens_of(&ctx.options.theme);
-        row_el = row_el.border(.thin).border_color(.accent)
+        row_el = row_el.border(.focus).border_color(.accent)
             .border_override(tokens.accent).overlay_border()
             .border_sides(.{ .left = true, .right = false, .top = false, .bottom = false });
     }
@@ -4320,12 +4802,25 @@ fn draw_session_body(
     const inset = if (card and ctx.metrics.unit == .pixel) sizes.card_pad * 2 else 0;
     const cell_gap = if (ctx.metrics.unit == .cell and left > 0) gap else 0;
     const min_title: f32 = 64;
-    const cmd_jump = app.side.cmd_held and session.jump_n > 0 and session.jump_n <= 9;
+    const pinned_slot = ctx.metrics.unit == .pixel and session.show_project and
+        session.jump_n > 0 and session.jump_n <= 9;
+    const cmd_jump = (app.side.cmd_held or pinned_slot) and
+        session.jump_n > 0 and session.jump_n <= 9;
     const base_room = frame.width - inset - cell_gap - left - sizes.icon_tile - gap -
         sizes.row_right;
     const show_detail = ctx.metrics.unit != .pixel or cmd_jump or
         base_room - detail_width - gap >= min_title;
     var room = if (show_detail) base_room - detail_width - gap else base_room;
+    const s_meta = app.side.session_meta_of(session_id);
+    const show_dot = ctx.metrics.unit == .pixel and
+        (status == .running or status == .unread or status == .failed);
+    if (show_dot) room -= 8 + gap;
+    if (ctx.metrics.unit == .pixel) {
+        if (s_meta) |meta| {
+            if (meta.model().len > 0) room -= ctx.text_size(.small, meta.model()).width + gap;
+            if (meta.diff_add > 0 or meta.diff_del > 0) room -= 48 + gap;
+        }
+    }
     var fold_buf: [TAG_BYTES_MAX]u8 = undefined;
     const arrow = kit.Chevron.icon_of(!is_subagents_collapsed(app, index));
     const fold_text = if (count > 0)
@@ -4424,6 +4919,53 @@ fn draw_session_body(
             .removable = false,
         });
     }
+    if (show_dot) {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        const dot_side = ctx.metrics.px(6, 1);
+        const dot_col = switch (status) {
+            .running => tokens.accent,
+            .unread => tokens.success,
+            .failed => tokens.danger,
+            else => tokens.faint,
+        };
+        var dot_tag_buf: [TAG_BYTES_MAX]u8 = undefined;
+        const dot_tag = std.mem.print(&dot_tag_buf, "session_dot_{d}", .{index}) catch
+            "session_dot";
+        try inner.lower(ctx, div().tag(dot_tag).semantic(.status)
+            .accessible_label(status_label(status))
+            .w(.{ .fixed = dot_side }).h(.{ .fixed = dot_side }).rounded(.pill)
+            .bg(.accent).fill_override(dot_col));
+    }
+    if (ctx.metrics.unit == .pixel) {
+        if (s_meta) |meta| {
+            if (meta.model().len > 0) {
+                try inner.lower(ctx, elements.text(meta.model()).text_role(.small)
+                    .text_color(.accent_text).whitespace_nowrap());
+            }
+            if (meta.diff_add > 0 or meta.diff_del > 0) {
+                var add_buf: [16]u8 = undefined;
+                var del_buf: [16]u8 = undefined;
+                const add_str = if (meta.diff_add > 0)
+                    std.mem.print(&add_buf, "+{d}", .{meta.diff_add}) catch ""
+                else
+                    "";
+                const del_str = if (meta.diff_del > 0)
+                    std.mem.print(&del_buf, "-{d}", .{meta.diff_del}) catch ""
+                else
+                    "";
+                var diff_box = div().flex_row().items_center().gap(.xs);
+                if (add_str.len > 0) {
+                    _ = diff_box.child(elements.text(add_str).text_role(.small)
+                        .text_color(.success).whitespace_nowrap());
+                }
+                if (del_str.len > 0) {
+                    _ = diff_box.child(elements.text(del_str).text_role(.small)
+                        .text_color(.danger).whitespace_nowrap());
+                }
+                try inner.lower(ctx, diff_box);
+            }
+        }
+    }
     if (show_assoc) {
         var assoc_tag_buf: [TAG_BYTES_MAX]u8 = undefined;
         const assoc_tag = std.mem.print(&assoc_tag_buf, "session_assoc_{d}", .{index}) catch
@@ -4436,16 +4978,39 @@ fn draw_session_body(
             unreachable;
         const tile: titan.element.Sizing = .{ .fixed = sizes.icon_tile };
         try inner.lower(ctx, div().at(@src()).tag(held_tag).semantic(.status)
-            .accessible_label(held_text).w(tile).justify_center().items_center()
+            .accessible_label(held_text).w(tile).h(tile).justify_center().items_center()
             .child(kit.Icon.new(.message_square).text_color(.focus)));
     }
     if (count > 0) {
         var fold_tag: [TAG_BYTES_MAX]u8 = undefined;
         const fold_name = std.mem.print(&fold_tag, "subagent_fold_{d}", .{index}) catch unreachable;
-        try inner.lower(ctx, div().with_id(fold_id).tag(fold_name).semantic(.button).h(.grow)
-            .items_center().child(elements.text(fold_text).text_role(.small).text_color(.muted)));
+        if (ctx.metrics.unit == .pixel) {
+            const tokens = titan.themes.tokens_of(&ctx.options.theme);
+            try inner.lower(ctx, div().with_id(fold_id).tag(fold_name).semantic(.button)
+                .px(.sm).py(.xs).rounded(.field).items_center()
+                .bg(.surface).fill_override(tokens.badge_neutral_bg)
+                .border(.thin).border_color(.border_variant)
+                .border_override(tokens.badge_neutral_border)
+                .child(elements.text(fold_text).text_role(.small).text_color(.muted)
+                .whitespace_nowrap()));
+        } else {
+            try inner.lower(ctx, div().with_id(fold_id).tag(fold_name).semantic(.button).h(.grow)
+                .items_center().child(elements.text(fold_text).text_role(.small)
+                .text_color(.muted)));
+        }
     }
-    if (project_text.len > 0) try inner.lower(ctx, kit.SideRow.meta(project_text, .faint));
+    if (project_text.len > 0) {
+        if (ctx.metrics.unit == .pixel) {
+            const tokens = titan.themes.tokens_of(&ctx.options.theme);
+            try inner.lower(ctx, div().px(.sm).py(.xs).rounded(.field)
+                .bg(.surface).fill_override(tokens.surface_2)
+                .border(.thin).border_color(.border_variant).border_override(tokens.border_soft)
+                .child(elements.text(project_text).text_role(.small).text_color(.faint_text)
+                .whitespace_nowrap()));
+        } else {
+            try inner.lower(ctx, kit.SideRow.meta(project_text, .faint));
+        }
+    }
     // The pin's icon is in the column of the project chevron; its button is wider than that icon.
     const pin_overhang = if (show_detail and ctx.metrics.unit == .pixel)
         (sizes.action_button - sizes.icon_tile) / 2
@@ -4463,12 +5028,9 @@ fn draw_session_body(
         // A press gives the pin button the capture, and then the row is not hovered: the
         // button stays while it is hovered or held, or its release finds no button.
         const pin_shown = hit.hovered or pin_hit.hovered or pin_hit.pressed;
-        const show_pin = pin_shown and ctx.metrics.unit == .pixel and !ungrouped and !cmd_jump;
-        if (cmd_jump) {
-            var cmd_buf: [TAG_BYTES_MAX]u8 = undefined;
-            const cmd_text = std.mem.print(&cmd_buf, "⌘{d}", .{session.jump_n}) catch "";
-            try detail.lower(ctx, kit.SideRow.meta(cmd_text, .faint));
-        } else if (show_pin) {
+        const show_pin = pin_shown and ctx.metrics.unit == .pixel and !ungrouped and
+            !app.side.cmd_held;
+        if (show_pin) {
             const pinned = session_pinned(app, index);
             const pin_tip = if (pinned) "Unpin session" else "Pin session";
             _ = try kit.IconButton.draw(ctx, pin_id, .oct_pin, .{
@@ -4478,6 +5040,10 @@ fn draw_session_body(
                 .tooltip_text = pin_tip,
                 .interaction = pin_hit,
             });
+        } else if (cmd_jump) {
+            var cmd_buf: [TAG_BYTES_MAX]u8 = undefined;
+            const cmd_text = std.mem.print(&cmd_buf, "⌘{d}", .{session.jump_n}) catch "";
+            try detail.lower(ctx, kit.SideRow.meta(cmd_text, .faint));
         } else if (ungrouped) {
             try detail.lower(ctx, kit.SideRow.meta(status_text, status_color(status).text_ink()));
         } else if (app.side.now_s > 0 and active_s > 0) {

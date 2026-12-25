@@ -1,6 +1,7 @@
 const std = @import("std");
 const state_file = @import("../../state/state.zig");
 const tabs = @import("tabs.zig");
+const titan = @import("titan");
 
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -78,4 +79,55 @@ test "tabs StripScroll: wheel axes, reverse setting, step_next/prev, and reveal"
         @as(f32, 0),
         StripScroll.reveal(&starts, &widths, content_w, viewport_w, 290, 0),
     );
+}
+
+test "center tabs bar: hidden on single session, shows utility tabs with close and modal toggle" {
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 960, .height = 600 }, 1));
+    defer t.deinit();
+
+    var state: tabs.CenterTabState = .{};
+    try testing.expect(!state.visible());
+    try testing.expectEqual(@as(f32, 0), state.height(ctx));
+
+    const Harness = struct {
+        state: *tabs.CenterTabState,
+        last: tabs.CenterTabAction = .none,
+
+        pub fn run(self: *@This(), c: *titan.Context) titan.context.Error!void {
+            const act = try tabs.draw_center_tabs(c, "Steer & Queue", self.state);
+            if (act != .none) self.last = act;
+        }
+    };
+
+    var h: Harness = .{ .state = &state };
+    _ = try t.settle(ctx, &h);
+    try testing.expect(ctx.find_tag("center_tabs_bar") == null);
+
+    state.open_tab(.settings);
+    state.open_tab(.usage);
+    try testing.expect(state.visible());
+    try testing.expectApproxEqAbs(@as(f32, 32), state.height(ctx), 1);
+
+    _ = try t.settle(ctx, &h);
+    try testing.expect(ctx.find_tag("center_tabs_bar") != null);
+    try testing.expect(ctx.find_tag("center_tab_session") != null);
+    try testing.expect(ctx.find_tag("center_tab_settings") != null);
+    try testing.expect(ctx.find_tag("center_tab_usage") != null);
+    try testing.expect(ctx.find_tag("center_tab_pop_modal") != null);
+
+    h.last = .none;
+    try t.click_tag(ctx, "center_tab_pop_modal");
+    _ = try t.settle(ctx, &h);
+    try testing.expectEqual(tabs.CenterTabAction{ .pop_to_modal = .usage }, h.last);
+
+    h.last = .none;
+    try t.click_tag(ctx, "center_tab_close_usage");
+    _ = try t.settle(ctx, &h);
+    try testing.expectEqual(tabs.CenterTabAction{ .close_utility = .usage }, h.last);
+
+    state.close_tab(.usage);
+    state.close_tab(.settings);
+    try testing.expect(!state.visible());
 }

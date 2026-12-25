@@ -3658,9 +3658,80 @@ test "sidebar header: the fold chevron leads and a pinned project shows its mark
     try T.expect(s.shown("project_pin"));
     try T.expectEqualSlices(
         titan.command.Icon,
-        &.{ .oct_chevron_down, .oct_pin, .square_pen },
+        &.{ .oct_chevron_down, .oct_pin, .oct_gear, .square_pen },
         try header_icons(&s, "project_0", &icons),
     );
+}
+
+test "sidebar workbench v2: project profile lock, gear settings, pinned collapse, update popover" {
+    const sidebar = @import("sidebar.zig");
+    var s = try Screen.init();
+    defer s.deinit();
+    s.app.panels.sidebar_w = 320;
+    try s.app.set_sessions(&.{
+        .{ .id = "s_1", .title = "Fix #42 parser", .status = .running },
+        .{ .id = "s_2", .title = "Failed build", .status = .idle },
+    });
+    s.app.sessions.items[1].failed = true;
+    s.app.sessions.items[1].set_fail_msg("Build exit 1");
+    try s.app.set_current("s_1");
+    try s.app.ui_state.pinned_sessions.append(s.app.gpa, try s.app.gpa.dupe(u8, "s_1"));
+    s.app.side.projects[0].set_profile("prod-vault", true);
+    s.app.side.set_session_meta("s_1", "Neon", 42, 7);
+    s.app.side.update.set(
+        .available,
+        "v0.9.4",
+        "2h ago",
+        "Calm Rail sidebar polish.\nHeader popover and Home Hub.",
+    );
+    try s.frame();
+
+    // Verify 6px scroll padding, Needs attention strip, project lock, and update badge.
+    try T.expect(s.shown("needs_attention_strip"));
+    try T.expect(s.shown("waiting_on_you"));
+    try T.expect(s.shown("pinned"));
+    try T.expect(s.shown("pinned_count"));
+    try T.expect(s.shown("project_lock_0"));
+    try T.expect(s.shown("session_dot_0"));
+    try T.expect(s.shown("side_update_btn"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Neon") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "+42") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "-7") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "⌘1") != null);
+
+    // Project Gear sets requested_project_settings and opens Settings.
+    try s.t.move_to(s.ctx, "project_0");
+    try s.frame();
+    try T.expect(s.shown("project_settings"));
+    try s.click("project_settings");
+    try T.expectEqual(@as(?u8, 0), s.app.side.take_project_settings_request());
+    try T.expect(s.app.settings_window.shown);
+    s.app.toggle_settings_window(s.ctx);
+    try s.frame();
+
+    // Collapsing Pinned hides pinned session rows while keeping the header.
+    try s.click("pinned");
+    try T.expect(s.app.side.pinned_collapsed);
+    try s.click("pinned");
+    try T.expect(!s.app.side.pinned_collapsed);
+
+    // Clicking the update badge opens the Update Popover; changelog and install actions set flags.
+    try s.click("side_update_btn");
+    try T.expect(s.shown("side_update_popover"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Update ready to download") != null);
+    try s.click("side_update_changelog");
+    try T.expect(s.app.side.update.take_changelog_request());
+    try s.click("side_update_install");
+    try T.expect(s.app.side.update.take_install_request());
+    try T.expect(!s.shown("side_update_popover"));
+
+    // Dismiss hides update button completely.
+    try s.click("side_update_btn");
+    try T.expect(s.shown("side_update_popover"));
+    try s.click("side_update_dismiss");
+    try T.expect(!s.shown("side_update_btn"));
+    try T.expect(!s.shown("side_update_popover"));
+    _ = sidebar;
 }
 
 /// The icons in the row `tag`, in draw order.

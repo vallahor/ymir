@@ -536,3 +536,53 @@ test "header: empty or unmatched project_root does not inherit projects[0] metad
         try testing.expectEqual(root.len > 0, saw_expected_tip);
     }
 }
+
+test "header: codemode expand popover toggles defaults and profile lock badge renders" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s_0", .title = "Workbench v2", .status = .idle },
+    });
+    try app.set_current("s_0");
+    app.side.projects[0].set_profile("work-vault", true);
+
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+
+    // Exact 40px flush alignment across sidebar header and main header.
+    const side_hdr = ctx.box_of(ctx.find_tag("side_hdr") orelse return error.MissingSideHdr).?;
+    const main_hdr = ctx.box_of(ctx.find_tag("title") orelse return error.MissingTitle).?;
+    try testing.expectApproxEqAbs(@as(f32, 40), side_hdr.height, 1);
+    try testing.expectApproxEqAbs(@as(f32, 40), main_hdr.height, 1);
+    try testing.expectApproxEqAbs(side_hdr.y, main_hdr.y, 1);
+
+    // Credential lock badge and Codemode expand button appear in main header.
+    try testing.expect(ctx.find_tag("hdr_profile_lock") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "work-vault") != null);
+    try testing.expect(ctx.find_tag("hdr_cm_expand") != null);
+    try testing.expect(ctx.find_tag("cm_expand_popover") == null);
+
+    // Clicking hdr_cm_expand opens popover; toggling master & individual switches updates state.
+    try t.click_tag(ctx, "hdr_cm_expand");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("cm_expand_popover") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Always Expand") != null);
+
+    try t.click_tag(ctx, "cm_expand_all");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.title_drag.cm_expand.defaults.all_on());
+
+    try t.click_tag(ctx, "cm_expand_ran");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.title_drag.cm_expand.defaults.codemode);
+    try testing.expect(!app.title_drag.cm_expand.defaults.ran);
+    try testing.expect(app.title_drag.cm_expand.defaults.output);
+
+    // Escape closes the popover cleanly.
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("cm_expand_popover") == null);
+}
