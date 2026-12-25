@@ -1,8 +1,9 @@
 .{
     .name = "codemode_fine_tuning",
-    .description = "Deterministic codemode fine-tuning: baseline/mine -> alternating questionnaires (Q) + blind codegen probes (P) -> Fable 5.2 scoring -> implement -> red/blue hardening -> check -> eval suites -> natural real tasks -> replay/peer bench -> Fable 5.2 review",
+    .description = "Deterministic codemode fine-tuning: baseline/mine -> alternating Q+P probes -> scoring -> implement -> red_team -> verify_check -> eval_gate -> natural_real -> replay/peer bench -> final_review",
     .when = "Run any codemode prompt, helper, runtime, result-format, or payload fine-tuning round with zero skipped gates",
     .tags = .{ "codemode", "fine-tuning", "eval", "bench", "adversarial", "review" },
+    .callbacks = "codemode_fine_tuning_cb.lua",
     .inputs = .{
         .{
             .name = "task",
@@ -64,88 +65,9 @@
         .{
             .id = "init",
             .kind = .script,
-            .before =
-            \\local m = args.mode or "full"
-            \\local pr = tonumber(args.probe_rounds or "3")
-            \\local rr = tonumber(args.replay_repeats or "1")
-            \\local pp = tonumber(args.peer_repeats or "2")
-            \\ctx.mode = m
-            \\ctx.base = (args.base and args.base ~= "") and args.base or "HEAD"
-            \\ctx.probe_rounds = pr or 3
-            \\ctx.probe_round = 0
-            \\ctx.eval_suites = (args.eval_suites and args.eval_suites ~= "")
-            \\  and args.eval_suites or "ymir,natural,edit,oss"
-            \\ctx.eval_suite_model = (args.eval_suite_model and args.eval_suite_model ~= "")
-            \\  and args.eval_suite_model or "claude-subscription/claude-sonnet-5-5"
-            \\ctx.eval_model = (args.eval_model and args.eval_model ~= "")
-            \\  and args.eval_model or "claude-subscription/claude-opus-5-5"
-            \\ctx.replay_repeats = rr or 1
-            \\ctx.peer_repeats = pp or 2
-            \\local work = args.existing
-            \\if work and work ~= "" and work:find("^yw_%x+$") then
-            \\  ctx.runs.implement = work
-            \\end
-            \\local hdr = "\n\n--- FINE-TUNING CONTRACT (NON-NEGOTIABLE) ---\n" ..
-            \\  "- mode=" .. m .. " | base=" .. ctx.base ..
-            \\  " | probe_rounds=" .. ctx.probe_rounds ..
-            \\  " | eval_suites=" .. ctx.eval_suites ..
-            \\  " | eval_suite_model=" .. ctx.eval_suite_model ..
-            \\  " | eval_model=" .. ctx.eval_model ..
-            \\  " | replay_repeats=" .. ctx.replay_repeats ..
-            \\  " | peer_repeats=" .. ctx.peer_repeats .. "\n" ..
-            \\  "- Priority order: CORRECTNESS > SPEED > TOKENS (no arbitrary bloat cap).\n" ..
-            \\  "- Speed & smartness goal: teach models the FULL power of codemode + lazy ORM\n" ..
-            \\  "  + symbols{} + parallel batching + scan reuse (`local q = ...`) so they solve\n" ..
-            \\  "  tasks in 1 turn when fast, OR 2 turns (fast scout -> complete compute/edit)\n" ..
-            \\  "  when 2 turns is much faster than 1 heavy scan. Zero timid sampling loops.\n" ..
-            \\  "- Generalist ONLY: NEVER add prompt recipes tailored to one benchmark question.\n" ..
-            \\  "  Teach transferable composition primitives that work on ANY codebase/task.\n" ..
-            \\  "- Preserve closed-world ->{...} contracts, method-call-only : helpers (no\n" ..
-            \\  "  list metatable), try(expr), and sync .agents/skills/codemode-style/SKILL.md.\n" ..
-            \\  "- Never write Lua tostring in prompts, examples, scripts, or new/edited Lua\n" ..
-            \\  "  tests. Never use gemini-4-carbon. Never put local/personal paths in git.\n" ..
-            \\  "- Read EVERY failed script before editing wording (P1205): fix runtime bugs\n" ..
-            \\  "  and text-vs-runtime mismatches in Zig; never add a warning to work around\n" ..
-            \\  "  a runtime defect; never drop an existing guard without checking the failure\n" ..
-            \\  "  it prevents.\n" ..
-            \\  "- Model benchmarks run in Debug via isolated /tmp/ymir-eval-arm (never\n" ..
-            \\  "  overwrite running binaries); host speed uses ReleaseFast bench_query_db.\n" ..
-            \\  "- Critical reviews and scoring default to claude-fable-5-2 at high.\n"
-            \\if work and work ~= "" then
-            \\  hdr = hdr .. "- existing=" .. work ..
-            \\    " (harden/verify this work; do not re-implement from scratch).\n"
-            \\end
-            \\if type(args.accept) == "string" and args.accept ~= "" then
-            \\  hdr = hdr .. "- Extra acceptance criteria: " .. args.accept .. "\n"
-            \\end
-            \\return ctx.task .. hdr
-            ,
-            .script =
-            \\local m = ctx.mode
-            \\if m ~= "full" and m ~= "probe_only" and m ~= "verify_only" then
-            \\  return { ok = false, output = "invalid mode (expected full|probe_only|verify_only): " .. m }
-            \\end
-            \\if m == "verify_only" and not ctx.runs.implement then
-            \\  return { ok = false, output = "verify_only mode requires existing='yw_...' run id" }
-            \\end
-            \\local pr = tonumber(args.probe_rounds or "3")
-            \\if not pr or pr < 1 or pr > 10 then
-            \\  return { ok = false, output = "invalid probe_rounds (expected 1..10)" }
-            \\end
-            \\local rr = tonumber(args.replay_repeats or "1")
-            \\if not rr or rr < 0 or rr > 3 then
-            \\  return { ok = false, output = "invalid replay_repeats (expected 0..3)" }
-            \\end
-            \\local pp = tonumber(args.peer_repeats or "2")
-            \\if not pp or pp < 0 or pp > 3 then
-            \\  return { ok = false, output = "invalid peer_repeats (expected 0..3)" }
-            \\end
-            \\if ctx.eval_model:contains("gemini-4-carbon") or ctx.eval_suite_model:contains("gemini-4-carbon") then
-            \\  return { ok = false, output = "gemini-4-carbon is forbidden (lesson 427)" }
-            \\end
-            \\return { ok = true, output = "validated mode=" .. m .. " base=" .. ctx.base }
-            ,
-            .next = "if not ok then return 'block' end; return ctx.mode == 'verify_only' and 'eval_gate' or 'baseline_mine'",
+            .before = "return cb.prepare(ctx, args)",
+            .script = "return cb.validate_init(ctx, args)",
+            .next = "return cb.route_after_init(ctx, ok)",
             .on_ok = "baseline_mine",
             .on_fail = "block",
         },
@@ -157,30 +79,18 @@
             .effort = .medium,
             .instructions =
             \\PHASE 1 — BASELINE, SURFACE INVENTORY & REAL-ERROR / LATENCY MINING (READ-ONLY).
-            \\Do NOT edit repository files. Complete every step before done{}:
-            \\1. Capture baseline payload stats: `zig build codemode_eval -- --prompt-stats`.
-            \\2. Inventory ground-truth code (never rely on memory):
-            \\   - `server/src/prompts/*.zon` and `.ymir/prompts/*.zon`
-            \\   - `server/src/codemode/{description,help,surface,static_check,schema_check,lazy_collection}.zig`
-            \\   - `server/src/workflow/runtime.zig` (globals/helpers parity)
-            \\   - Relevant decisions in `docs/lessons/decisions/` and `db{from="lessons"}`.
-            \\3. Mine real script failures, wasted turns, redundant scans, and high-latency
-            \\   patterns from recent sessions/runs via `db{from="runs"}` and `session.db`
-            \\   (both `isError = 1` AND multi-turn/slow transcripts where models under-used
-            \\   ORM/symbols/batching or retried glob/filter/edit syntax; group by root cause).
-            \\4. Classify each finding into 3 buckets:
-            \\   - Bucket 1: Zig runtime/VM/glob/ORM defect or text-vs-runtime mismatch (fix runtime!)
-            \\   - Bucket 2: Generalist prompt/composition teaching (never benchmark-specific!)
-            \\   - Bucket 3: Micro-contract to preserve or restore
-            \\5. Output in your done{} summary (ALWAYS call done{status="pass", ...} once
-            \\   the report is complete; report mined defects in the summary, NOT status="issues"):
-            \\   (a) baseline `--prompt-stats` table + exact current prompt text (system + codemode),
-            \\   (b) grouped real-error & wasted-turn findings + 3-bucket table,
-            \\   (c) 6 sharp diagnostic QUESTIONNAIRE prompts targeting why models waste turns,
-            \\       hesitate, or under-use codemode + lazy ORM + symbols{} + batching,
-            \\   (d) initial draft candidate reference (`v0` = current prompt) for Q1.
+            \\Follow docs/codemode-fine-tuning.md Phase 1 without editing repo files:
+            \\1. Capture `zig build codemode_eval -- --prompt-stats` and exact current prompt text.
+            \\2. Inventory ground-truth code: server/src/prompts/*.zon, .ymir/prompts/*.zon,
+            \\   server/src/codemode/{description,help,surface,static_check,schema_check,lazy_collection}.zig,
+            \\   server/src/workflow/runtime.zig, and relevant decisions in docs/lessons/decisions/.
+            \\3. Mine real script failures (`isError=1`) AND slow/multi-turn wasted-scan transcripts
+            \\   from recent runs/sessions; classify into Bucket 1 (Zig runtime/mismatch), Bucket 2
+            \\   (generalist prompt/composition teaching), and Bucket 3 (micro-contracts to keep).
+            \\4. Call done{status="pass", summary=...} with: (a) prompt-stats + current v0 text,
+            \\   (b) grouped findings + 3-bucket table, (c) 6 sharp Q1 diagnostic questions.
             ,
-            .task = "Run Phase 1 (baseline, surface inventory, real-error & wasted-turn mining, Q1 questionnaire, current prompt v0) for:\n{task}",
+            .task = "Run Phase 1 (baseline, surface inventory, error/latency mining, Q1 questions, current v0) for:\n{task}",
             .validate = "result and result.state == 'done' and result.status ~= 'blocked'",
             .on_ok = "questionnaire_fanout",
             .on_fail = "block",
@@ -196,21 +106,7 @@
                     .model = "claude-subscription/claude-sonnet-5-5",
                     .effort = .medium,
                     .worktree = false,
-                    .instructions =
-                    \\PURE READ-ONLY DIAGNOSTIC QUESTIONNAIRE (Q ROUND).
-                    \\- Do NOT read repo files, do NOT query DBs, do NOT run commands, and do NOT
-                    \\  touch backlog{} or plan{} (ignore any injected backlog/plan items).
-                    \\- Inspect ONLY the candidate codemode + system reference in the brief.
-                    \\- Answer concisely and honestly as a model using this prompt under real tasks:
-                    \\  1. Which parts of codemode + lazy ORM + symbols{} power feel unclear,
-                    \\     under-explained, or easy to forget (causing extra turns or grep fallbacks)?
-                    \\  2. Where do you hesitate or burn thinking tokens choosing syntax, filters,
-                    \\     globs, joins/subqueries, batching, or 1-turn vs 2-turn scout+compute?
-                    \\  3. Which lines are bloated, redundant, or over-specific (narrow recipe)?
-                    \\  4. Propose the exact smallest generalist wording/structure changes that make
-                    \\     you solve unfamiliar tasks faster in 1-2 turns with 0 errors.
-                    \\- Immediately call done{status="pass", summary=...} with your numbered answers.
-                    ,
+                    .instructions = "PURE READ-ONLY Q ROUND: no repo/DB/command/backlog/plan access. Inspect ONLY the candidate reference in the brief; answer (1) unclear/under-used ORM+symbols power, (2) thinking/syntax hesitation, (3) bloat or over-specific recipes, (4) smallest generalist edits for faster 1-2 turn execution. Immediately call done{status='pass', summary=...}.",
                     .task = "Diagnostic questionnaire (sonnet-5-5 medium).\n\nLatest candidate & questions:\n{prev}\n\nBaseline & mined friction:\n{stage.baseline_mine}",
                 },
                 .{
@@ -219,21 +115,7 @@
                     .model = "claude-subscription/claude-opus-5-5",
                     .effort = .medium,
                     .worktree = false,
-                    .instructions =
-                    \\PURE READ-ONLY DIAGNOSTIC QUESTIONNAIRE (Q ROUND).
-                    \\- Do NOT read repo files, do NOT query DBs, do NOT run commands, and do NOT
-                    \\  touch backlog{} or plan{} (ignore any injected backlog/plan items).
-                    \\- Inspect ONLY the candidate codemode + system reference in the brief.
-                    \\- Answer concisely and honestly as a model using this prompt under real tasks:
-                    \\  1. Which parts of codemode + lazy ORM + symbols{} power feel unclear,
-                    \\     under-explained, or easy to forget (causing extra turns or grep fallbacks)?
-                    \\  2. Where do you hesitate or burn thinking tokens choosing syntax, filters,
-                    \\     globs, joins/subqueries, batching, or 1-turn vs 2-turn scout+compute?
-                    \\  3. Which lines are bloated, redundant, or over-specific (narrow recipe)?
-                    \\  4. Propose the exact smallest generalist wording/structure changes that make
-                    \\     you solve unfamiliar tasks faster in 1-2 turns with 0 errors.
-                    \\- Immediately call done{status="pass", summary=...} with your numbered answers.
-                    ,
+                    .instructions = "PURE READ-ONLY Q ROUND: no repo/DB/command/backlog/plan access. Inspect ONLY the candidate reference in the brief; answer (1) unclear/under-used ORM+symbols power, (2) thinking/syntax hesitation, (3) bloat or over-specific recipes, (4) smallest generalist edits for faster 1-2 turn execution. Immediately call done{status='pass', summary=...}.",
                     .task = "Diagnostic questionnaire (opus-5-5 medium).\n\nLatest candidate & questions:\n{prev}\n\nBaseline & mined friction:\n{stage.baseline_mine}",
                 },
                 .{
@@ -242,21 +124,7 @@
                     .model = "antigravity/gemini-4-neon",
                     .effort = .medium,
                     .worktree = false,
-                    .instructions =
-                    \\PURE READ-ONLY DIAGNOSTIC QUESTIONNAIRE (Q ROUND).
-                    \\- Do NOT read repo files, do NOT query DBs, do NOT run commands, and do NOT
-                    \\  touch backlog{} or plan{} (ignore any injected backlog/plan items).
-                    \\- Inspect ONLY the candidate codemode + system reference in the brief.
-                    \\- Answer concisely and honestly as a model using this prompt under real tasks:
-                    \\  1. Which parts of codemode + lazy ORM + symbols{} power feel unclear,
-                    \\     under-explained, or easy to forget (causing extra turns or grep fallbacks)?
-                    \\  2. Where do you hesitate or burn thinking tokens choosing syntax, filters,
-                    \\     globs, joins/subqueries, batching, or 1-turn vs 2-turn scout+compute?
-                    \\  3. Which lines are bloated, redundant, or over-specific (narrow recipe)?
-                    \\  4. Propose the exact smallest generalist wording/structure changes that make
-                    \\     you solve unfamiliar tasks faster in 1-2 turns with 0 errors.
-                    \\- Immediately call done{status="pass", summary=...} with your numbered answers.
-                    ,
+                    .instructions = "PURE READ-ONLY Q ROUND: no repo/DB/command/backlog/plan access. Inspect ONLY the candidate reference in the brief; answer (1) unclear/under-used ORM+symbols power, (2) thinking/syntax hesitation, (3) bloat or over-specific recipes, (4) smallest generalist edits for faster 1-2 turn execution. Immediately call done{status='pass', summary=...}.",
                     .task = "Diagnostic questionnaire (gemini-4-neon medium).\n\nLatest candidate & questions:\n{prev}\n\nBaseline & mined friction:\n{stage.baseline_mine}",
                 },
             },
@@ -271,28 +139,19 @@
             .effort = .high,
             .worktree = false,
             .instructions =
-            \\PHASE 2A — SYNTHESIZE QUESTIONNAIRE (Q) INTO CANDIDATE vN + 5 GENERALIST PROBE TASKS.
-            \\Read all 3 questionnaire answers and cross-check against ground-truth Zig runtime
-            \\(Bucket 1 runtime fixes beat Bucket 2 prompt wording). Produce in done{status="pass"}:
-            \\1. Top recurring friction / thinking-drag / under-used capability findings across models.
-            \\2. Full self-contained CANDIDATE REFERENCE (`vN`) for the blind codegen probe (both
-            \\   system head + codemode description). Rules:
-            \\   - Generalist mental models & transferable composition ONLY (zero narrow recipes).
-            \\   - Clearly unlock codemode + lazy ORM (:where pushdown, :agg, :inner_join/:left_join,
-            \\     :top_per/:window, subqueries one_of/not_in, local q = ... reuse, parse_files)
-            \\     + symbols{} (defs/calls/callers/refs/imports, into=, body=true, :read())
-            \\     + smart 1-turn vs 2-turn (fast scout -> complete compute/edit) strategy.
-            \\   - Preserve every closed-world ->{...} contract, tagged raw strings [=x[...]=x],
-            \\     method-only : helpers, try(expr), zero Lua tostring.
-            \\3. Five (5) DIVERSE, GENERALIST, non-trivial blind codegen tasks (phrased like real
-            \\   human requests, NO tool hints!) covering 5 distinct archetypes:
-            \\   (T1) Cross-module impact / callers / refactoring discovery (1-turn or smart 2-turn)
-            \\   (T2) Dead code / unused exports / coupling analysis across dirs (excluding tests)
-            \\   (T3) Multi-file structured config/JSON/log parsing + ORM join/agg/top_per
-            \\   (T4) Bug hunt from an error string -> enclosing def + edit + check + narrow test
-            \\   (T5) Bulk or positional multi-hunk edit + git/db/error-recovery edge case
+            \\PHASE 2A — SYNTHESIZE Q ROUND INTO CANDIDATE vN + 5 DIVERSE GENERALIST PROBE TASKS.
+            \\Cross-check all 3 questionnaire answers against ground-truth Zig runtime (Bucket 1 > Bucket 2).
+            \\Call done{status="pass", summary=...} with:
+            \\1. Top recurring thinking-drag / under-used ORM+symbols findings.
+            \\2. Full self-contained CANDIDATE REFERENCE (`vN`: system + codemode) teaching general,
+            \\   transferable composition (lazy ORM pushdown/joins/subqueries, symbols{into=, body=true},
+            \\   parallel batching, scan reuse, smart 1-turn vs 2-turn scout+compute) with zero narrow
+            \\   benchmark recipes and all closed-world contracts intact.
+            \\3. Five (5) diverse human-phrased tasks (NO tool hints!): (T1) cross-module impact/callers,
+            \\   (T2) dead exports/coupling excluding tests, (T3) multi-file JSON/config parse + ORM join/agg,
+            \\   (T4) error-literal hunt -> enclosing def + edit + check/test, (T5) multi-hunk/bulk edit + git/db.
             ,
-            .task = "Synthesize Q round into self-contained candidate vN + 5 diverse generalist blind probe tasks for:\n{task}\n\nQuestionnaire answers:\n{stage.questionnaire_fanout}\n\nBaseline & mining:\n{stage.baseline_mine}",
+            .task = "Synthesize Q round into candidate vN + 5 generalist blind probe tasks for:\n{task}\n\nQuestionnaire answers:\n{stage.questionnaire_fanout}\n\nBaseline & mining:\n{stage.baseline_mine}",
             .validate = "result and result.state == 'done' and result.status ~= 'blocked'",
             .on_ok = "probe_fanout",
             .on_fail = "block",
@@ -308,17 +167,7 @@
                     .model = "claude-subscription/claude-sonnet-5-5",
                     .effort = .low,
                     .worktree = false,
-                    .instructions =
-                    \\PURE READ-ONLY BLIND CODEGEN PROBE (P ROUND).
-                    \\- Do NOT read repo files, do NOT query DBs, do NOT run commands, do NOT
-                    \\  execute generated scripts, and do NOT touch backlog{} or plan{} (ignore
-                    \\  any open backlog/plan items injected into system context).
-                    \\- Using ONLY the candidate reference in the brief, write the fastest,
-                    \\  smartest, minimal idiomatic Lua codemode script (1 turn, or explicit
-                    \\  fast-scout + compute 2-turn plan only when faster) for EACH of the 5 tasks,
-                    \\  then immediately call done{status="pass", summary=...} with all 5 labeled
-                    \\  Lua blocks plus a concise list of anything ambiguous or bug-prone.
-                    ,
+                    .instructions = "PURE READ-ONLY BLIND P ROUND: no repo/DB/command/backlog/plan access; do not run scripts. Using ONLY candidate vN in the brief, write the fastest, smartest minimal Lua codemode script (1 turn, or explicit fast-scout+compute 2-turn when faster) for each of the 5 tasks, plus ambiguities. Immediately call done{status='pass', summary=...}.",
                     .task = "Blind codegen probe (sonnet-5-5 low).\n\nCandidate vN & 5 tasks:\n{stage.questionnaire_synth}",
                 },
                 .{
@@ -327,17 +176,7 @@
                     .model = "claude-subscription/claude-sonnet-5-5",
                     .effort = .medium,
                     .worktree = false,
-                    .instructions =
-                    \\PURE READ-ONLY BLIND CODEGEN PROBE (P ROUND).
-                    \\- Do NOT read repo files, do NOT query DBs, do NOT run commands, do NOT
-                    \\  execute generated scripts, and do NOT touch backlog{} or plan{} (ignore
-                    \\  any open backlog/plan items injected into system context).
-                    \\- Using ONLY the candidate reference in the brief, write the fastest,
-                    \\  smartest, minimal idiomatic Lua codemode script (1 turn, or explicit
-                    \\  fast-scout + compute 2-turn plan only when faster) for EACH of the 5 tasks,
-                    \\  then immediately call done{status="pass", summary=...} with all 5 labeled
-                    \\  Lua blocks plus a concise list of anything ambiguous or bug-prone.
-                    ,
+                    .instructions = "PURE READ-ONLY BLIND P ROUND: no repo/DB/command/backlog/plan access; do not run scripts. Using ONLY candidate vN in the brief, write the fastest, smartest minimal Lua codemode script (1 turn, or explicit fast-scout+compute 2-turn when faster) for each of the 5 tasks, plus ambiguities. Immediately call done{status='pass', summary=...}.",
                     .task = "Blind codegen probe (sonnet-5-5 medium).\n\nCandidate vN & 5 tasks:\n{stage.questionnaire_synth}",
                 },
                 .{
@@ -346,17 +185,7 @@
                     .model = "claude-subscription/claude-opus-5-5",
                     .effort = .medium,
                     .worktree = false,
-                    .instructions =
-                    \\PURE READ-ONLY BLIND CODEGEN PROBE (P ROUND).
-                    \\- Do NOT read repo files, do NOT query DBs, do NOT run commands, do NOT
-                    \\  execute generated scripts, and do NOT touch backlog{} or plan{} (ignore
-                    \\  any open backlog/plan items injected into system context).
-                    \\- Using ONLY the candidate reference in the brief, write the fastest,
-                    \\  smartest, minimal idiomatic Lua codemode script (1 turn, or explicit
-                    \\  fast-scout + compute 2-turn plan only when faster) for EACH of the 5 tasks,
-                    \\  then immediately call done{status="pass", summary=...} with all 5 labeled
-                    \\  Lua blocks plus a concise list of anything ambiguous or bug-prone.
-                    ,
+                    .instructions = "PURE READ-ONLY BLIND P ROUND: no repo/DB/command/backlog/plan access; do not run scripts. Using ONLY candidate vN in the brief, write the fastest, smartest minimal Lua codemode script (1 turn, or explicit fast-scout+compute 2-turn when faster) for each of the 5 tasks, plus ambiguities. Immediately call done{status='pass', summary=...}.",
                     .task = "Blind codegen probe (opus-5-5 medium).\n\nCandidate vN & 5 tasks:\n{stage.questionnaire_synth}",
                 },
                 .{
@@ -365,17 +194,7 @@
                     .model = "antigravity/gemini-4-neon",
                     .effort = .medium,
                     .worktree = false,
-                    .instructions =
-                    \\PURE READ-ONLY BLIND CODEGEN PROBE (P ROUND).
-                    \\- Do NOT read repo files, do NOT query DBs, do NOT run commands, do NOT
-                    \\  execute generated scripts, and do NOT touch backlog{} or plan{} (ignore
-                    \\  any open backlog/plan items injected into system context).
-                    \\- Using ONLY the candidate reference in the brief, write the fastest,
-                    \\  smartest, minimal idiomatic Lua codemode script (1 turn, or explicit
-                    \\  fast-scout + compute 2-turn plan only when faster) for EACH of the 5 tasks,
-                    \\  then immediately call done{status="pass", summary=...} with all 5 labeled
-                    \\  Lua blocks plus a concise list of anything ambiguous or bug-prone.
-                    ,
+                    .instructions = "PURE READ-ONLY BLIND P ROUND: no repo/DB/command/backlog/plan access; do not run scripts. Using ONLY candidate vN in the brief, write the fastest, smartest minimal Lua codemode script (1 turn, or explicit fast-scout+compute 2-turn when faster) for each of the 5 tasks, plus ambiguities. Immediately call done{status='pass', summary=...}.",
                     .task = "Blind codegen probe (gemini-4-neon medium).\n\nCandidate vN & 5 tasks:\n{stage.questionnaire_synth}",
                 },
             },
@@ -392,39 +211,19 @@
             .before = "ctx.probe_round = (ctx.probe_round or 0) + 1",
             .instructions =
             \\PHASE 2B — BLIND-SPOT SCORING & 3-BUCKET TRIAGE (FABLE 5.2 HIGH).
-            \\Grade all 4 parallel probe outputs against the ground-truth codebase on:
-            \\1. Correctness: valid Lua 5.4, exact closed-world args/enums/return keys,
-            \\   real glob/where/join semantics (verify against server/src/codemode/*.zig!).
-            \\2. Speed & Smartness (CRITICAL):
-            \\   - Did the model exploit ORM pushdown (:where, :agg, :inner_join/:left_join,
-            \\     subqueries one_of/not_in, :top_per, parse_files), symbols{into=, body=true},
-            \\     parallel batching, and `local q = ...` scan reuse?
-            \\   - Did it solve in 1 smart turn (or fast scout + 1 compute turn) with zero
-            \\     timid sampling or redundant full-repo rescans?
-            \\3. Generality: verify candidate vN teaches transferable principles (reject any
-            \\   overfitted single-task recipe).
-            \\4. Relapses & 11-dimension blind spots: Lua tostring, shell-outs, manual loops,
-            \\   unclosed raw brackets, unparenthesized table literals before :, try() on
-            \\   run/git, duplicate Lua table keys in :where, glob directory vs basename traps.
-            \\Rule: restore immediately any micro-contract that caused even 1 model to guess.
-            \\Prefer Zig runtime fixes (Bucket 1) over prompt warnings (Bucket 2).
-            \\- If another alternating Q+P round is needed (round < probe_rounds) to test
-            \\  refined candidate vN+1 + follow-up diagnostic questions, output vN+1 +
-            \\  targeted Q follow-up questions and call done{status="issues", summary=...}.
-            \\- Once converged (or on final round), output the locked Bucket 1/2/3 spec
-            \\  (exact Zig fixes + exact prompt edits + concrete acceptance criteria), and
-            \\  call done{status="pass", summary=...}.
+            \\Grade all 4 probes against ground-truth Zig code on:
+            \\1. Correctness: valid Lua 5.4, closed-world args/enums/keys, real glob/where/join semantics.
+            \\2. Speed & smartness: ORM pushdown/joins/subqueries, symbols{into=, body=true}, batching,
+            \\   scan reuse, smart 1-turn or fast-scout+compute 2-turn (zero timid sampling/rescans).
+            \\3. Generality: reject any single-benchmark recipe; preserve every micro-contract.
+            \\4. 11 edge-case dimensions (docs/codemode-fine-tuning.md §B) & zero relapses.
+            \\- If round < probe_rounds and another Q+P round helps, output vN+1 + targeted follow-up
+            \\  questions and call done{status="issues", summary=...}.
+            \\- Once converged (or on final round), output the locked Bucket 1/2/3 spec + acceptance
+            \\  criteria and call done{status="pass", summary=...}.
             ,
-            .task = "Score P round and produce locked implementation spec (or next Q round candidate vN+1) for:\n{task}\n\nCandidate vN:\n{stage.questionnaire_synth}\n\nProbe outputs:\n{stage.probe_fanout}\n\nBaseline & mining:\n{stage.baseline_mine}",
-            .next =
-            \\if not ok and (ctx.probe_round or 0) < (ctx.probe_rounds or 3) then
-            \\  return "questionnaire_fanout"
-            \\end
-            \\if not ok then return "block" end
-            \\if ctx.mode == "probe_only" then return "done" end
-            \\if args.existing and args.existing ~= "" then return "red_team" end
-            \\return "implement"
-            ,
+            .task = "Score P round and produce locked spec (or next Q round vN+1) for:\n{task}\n\nCandidate vN:\n{stage.questionnaire_synth}\n\nProbe outputs:\n{stage.probe_fanout}\n\nBaseline & mining:\n{stage.baseline_mine}",
+            .next = "return cb.route_after_probe(ctx, args, ok)",
             .on_ok = "implement",
             .on_fail = "block",
         },
@@ -436,30 +235,18 @@
             .effort = .high,
             .skills = .{ "zig-lang", "codemode-style" },
             .instructions =
-            \\PHASE 3A — SURGICAL IMPLEMENTATION IN ISOLATED WORKTREE.
-            \\1. Load zig-lang skill rules before editing .zig files.
-            \\2. Apply Bucket 1 (Zig runtime/VM/glob/ORM/switch/schema_check fixes) BEFORE
-            \\   Bucket 2 (prompt text edits in server/src/prompts/*.zon and matching
-            \\   .ymir/prompts/*.zon overrides + server/src/codemode/description.zig +
-            \\   server/src/agent/prompt.zig + server/src/runner/testdata/model_request/*.json.txt).
-            \\3. Sync .agents/skills/codemode-style/SKILL.md on any contract change.
-            \\4. Add focused regression tests covering EVERY promise of the text (optional
-            \\   args, no-throw contracts, return fields, fixed failure scripts) using
-            \\   std.testing.allocator (0 leaks). Keep every added .zig line <= 100 bytes.
-            \\   Zero Lua tostring, zero hardcoded local paths.
-            \\5. Iterate with `zig build check -Dui=none` only while editing; once done,
-            \\   run `zig fmt --check`, `zig build codemode_eval -- --prompt-stats`,
-            \\   focused `test_server_unit -Dfixtures=false` filters, and
-            \\   `zig build diff_lint -Dbase=<base>` (0 fail / 0 review).
-            \\6. If `.ymir/prompts/*.zon` changed, note `prompts trust` requirement.
-            \\   Commit cleanly (ASD-STE100 message) on the worktree branch before done{}.
-            \\7. BLUE-TEAM REWORK MODE (when Feedback is non-empty): read ALL findings,
-            \\   failed scripts, and error messages first (P1205: group by root cause; fix
-            \\   Zig runtime/text mismatches before touching prompt wording), add failing
-            \\   regression test(s) for each valid blocker, fix surgically, re-verify, and
-            \\   commit cleanly before done{}.
+            \\PHASE 3A — SURGICAL IMPLEMENTATION & BLUE-TEAM REWORK IN ISOLATED WORKTREE.
+            \\1. Apply Bucket 1 (Zig runtime/ORM/schema_check/static_check fixes) BEFORE Bucket 2
+            \\   (server/src/prompts/*.zon, .ymir/prompts/*.zon, description.zig, prompt.zig,
+            \\   all 8 model_request/*.json.txt goldens, .agents/skills/codemode-style/SKILL.md).
+            \\2. Add focused regression tests with std.testing.allocator (0 leaks, lines <= 100 B).
+            \\3. Iterate with `zig build check -Dui=none`; once done run `zig fmt --check`,
+            \\   `zig build codemode_eval -- --prompt-stats`, focused `test_server_unit -Dfixtures=false`
+            \\   filters, and `zig build diff_lint -Dbase=<base>` (0 fail / 0 review).
+            \\4. Commit cleanly (ASD-STE100) before done{}. On rework ({feedback} non-empty), fix EVERY
+            \\   blocker/failed script at its root cause (P1205) with regression tests and commit.
             ,
-            .task = "Implement all locked Bucket 1/2/3 changes (or fix all blue-team rework findings) for:\n{task}\n\nLocked spec:\n{stage.probe_score}\n\nFeedback (if rework):\n{feedback}",
+            .task = "Implement locked Bucket 1/2/3 spec (or fix rework feedback) for:\n{task}\n\nLocked spec:\n{stage.probe_score}\n\nFeedback (if rework):\n{feedback}",
             .on_ok = "red_team",
             .on_fail = "block",
         },
@@ -472,25 +259,23 @@
             .effort = .high,
             .instructions =
             \\PHASE 3B — ADVERSARIAL RED-TEAM AUDIT (FABLE 5.2 HIGH, READ-ONLY).
-            \\Attack the diff in the implement worktree as an adversary. Check EVERY item:
-            \\1. Canonical ORM & static-checker parity:
-            \\   - `server/src/codemode/lazy_collection.zig` (all switches recognize every
-            \\     canonical verb taught in the prompt: :where/:order_by/:limit/:offset/
-            \\     :distinct/:inner_join/:left_join/:union_all/:union/:agg/:top_per/:window).
-            \\   - `server/src/codemode/schema_check.zig` & `static_check.zig` (no no-op arms).
-            \\   - `server/src/codemode/surface.zig` & `help.zig` & `description.zig` parity.
-            \\   - `server/src/workflow/runtime.zig` helper parity.
-            \\2. Closed-world contracts & generality: no missing return fields, no overfitted
-            \\   single-benchmark recipes, no Lua tostring, no gemini-4-carbon, no local paths,
-            \\   `.ymir/prompts/*.zon` and `server/src/prompts/*.zon` in sync, SKILL.md synced,
-            \\   all 8 model_request/*.json.txt goldens valid JSON & synced.
-            \\3. Zig safety: zero leaks, explicit error handling, line width <= 100 bytes,
-            \\   closed sets as enums, generic language-agnostic code (no per-language .zig).
-            \\4. Run `zig build diff_lint -Dbase=<base>` and `zig fmt --check` on changed files.
-            \\Return verdict="request_changes" with exact file:line blockers if ANY defect
-            \\exists; otherwise return verdict="approve".
+            \\Attack the implement worktree diff against:
+            \\1. Canonical ORM & static-checker parity (lazy_collection.zig, schema_check.zig,
+            \\   static_check.zig, surface.zig, help.zig, description.zig, workflow/runtime.zig).
+            \\2. Generalist non-overfitted wording, closed-world contracts, prompts/*.zon sync,
+            \\   SKILL.md sync, all 8 model_request/*.json.txt goldens valid JSON, 0 local paths.
+            \\3. Zig safety, generic language-agnostic code, `zig fmt --check`, `diff_lint -Dbase=<base>`.
+            \\Return verdict="request_changes" with exact file:line blockers on any defect; else "approve".
             ,
             .task = "Adversarial Red-Team audit of implement worktree for:\n{task}\n\nLocked spec:\n{stage.probe_score}",
+            .on_ok = "verify_check",
+            .on_fail = "implement",
+        },
+        .{
+            .id = "verify_check",
+            .kind = .check,
+            .of = "implement",
+            .next = "return cb.route_after_check(ctx, result, ok)",
             .on_ok = "eval_gate",
             .on_fail = "implement",
         },
@@ -501,30 +286,18 @@
             .of = "implement",
             .effort = .high,
             .instructions =
-            \\PHASE 4B — FULL VERIFICATION LADDER, RELEASEFAST ORM & LIVE CODEMODE_EVAL.
-            \\Use `eval_suite_model` from the contract header (never gemini-4-carbon).
-            \\Run EVERY check below (never skip, never overwrite a running binary):
-            \\1. `zig fmt --check` on changed .zig/.zon files, `zig build check -Dui=none`,
-            \\   `zig build doc_check`, `zig build diff_lint -Dbase=<base>` (0 fail/review),
-            \\   and `zig build verify_table -Dbase=<base>`.
-            \\2. `zig build codemode_eval -- --prompt-stats` (compare against Phase 1).
-            \\3. Focused unit & contract tests (0 memory leaks via std.testing.allocator):
-            \\   `zig build test_server_unit -Dfixtures=false -Dfilter=<f>` for:
-            \\   "codemode description", "contract parity", "bench request", "agent prompt",
-            \\   "codemode lazy", "codemode ORM", "vm_golden", "capability".
-            \\4. Host ORM speed benchmark in ReleaseFast (0 PARTIAL) if runtime/ORM changed:
-            \\   `zig build bench_query_db -Doptimize=ReleaseFast -- 2 --orm-only`.
-            \\5. Build isolated Debug arm (NEVER overwrite running binaries):
-            \\   `zig build bench_arm -- /tmp/ymir-eval-arm` (or `./zig-out/bin/ymir-server`
-            \\   in the worktree if `bench_arm` is absent). Run `prompts check --root .`.
-            \\6. Run EVERY live `codemode_eval` suite listed in `eval_suites` (default:
-            \\   `ymir,natural,edit,oss`) against the isolated Debug binary with
-            \\   `--model <eval_suite_model> --thinking medium` (never gemini-4-carbon).
-            \\7. MANDATORY P1205 & SPEED AUDIT: read EVERY failed script AND slow/multi-turn
-            \\   script (>3 calls or redundant scans) across all suites and group by root
-            \\   cause. If any unit/lint/leak fails OR any runtime/text mismatch error occurs,
-            \\   fail (verdict="fail") with exact scripts & error messages so implement fixes
-            \\   them. Otherwise verdict="pass" with full pass/calls/errs/wall_ms table.
+            \\PHASE 4B — VERIFICATION LADDER, RELEASEFAST ORM & LIVE CODEMODE_EVAL.
+            \\Use `eval_suite_model` from the contract header (never gemini-4-carbon):
+            \\1. Run `zig fmt --check`, `zig build check -Dui=none`, `zig build doc_check`,
+            \\   `zig build diff_lint -Dbase=<base>`, `zig build verify_table -Dbase=<base>`,
+            \\   and `zig build codemode_eval -- --prompt-stats`.
+            \\2. Run focused `test_server_unit -Dfixtures=false -Dfilter=<f>` ("codemode description",
+            \\   "contract parity", "bench request", "agent prompt", "codemode lazy", "codemode ORM").
+            \\3. If runtime/ORM changed, run `zig build bench_query_db -Doptimize=ReleaseFast -- 2 --orm-only`.
+            \\4. Build isolated Debug binary (never overwrite running binaries) and run `prompts check --root .`.
+            \\5. Run EVERY suite in `eval_suites` via `codemode_eval` with `--model <eval_suite_model> --thinking medium`.
+            \\6. P1205 & speed audit: inspect EVERY failed script AND slow/multi-turn script (>3 calls);
+            \\   return verdict="fail" with root-cause scripts on any runtime/text defect, else "pass".
             ,
             .task = "Run full Phase 4B verification ladder and live codemode_eval suites for:\n{task}",
             .on_ok = "natural_real",
@@ -538,30 +311,15 @@
             .effort = .high,
             .instructions =
             \\PHASE 4C — NATURAL HUMAN-STYLE REAL TASKS & FULL TRANSCRIPT AUDIT (LESSON 416).
-            \\Use `eval_model` from the contract header (never gemini-4-carbon).
-            \\Explicit eval suites are not enough: audit how models behave on real human
-            \\requests phrased by concept & goal only (NO tool hints!):
-            \\1. Run 3 diverse, realistic human-style tasks against the isolated Debug binary
-            \\   (on diverse queries: e.g. cross-module architecture/usage analysis, bug
-            \\   investigation + fix, and multi-file refactor/check — NO tool hints in prompt).
-            \\2. Inspect the ENTIRE transcript of each run (never only done{}):
-            \\   - Turns & speed: did the model solve in 1 turn or smart 2-turn (fast scout
-            \\     -> complete compute/edit)? Any timid sampling or redundant rescans?
-            \\   - Smartness: did it exploit codemode + lazy ORM + symbols{into=, body=true}
-            \\     + parallel batching + `local q = ...` reuse?
-            \\   - Friction: runtime errors, glob/filter/edit retries, truncations, boilerplate.
-            \\3. Clean up any temporary scratch dirs/worktrees created during testing.
-            \\4. If any recurring runtime or prompt flaw surfaces, return verdict="fail"
-            \\   with exact transcript evidence so implement fixes it; else verdict="pass".
+            \\Use `eval_model` from the contract header (never gemini-4-carbon):
+            \\1. Run 3 diverse human-phrased tasks (NO tool hints: cross-module analysis, bug hunt+fix,
+            \\   multi-file refactor/check) against the isolated Debug binary.
+            \\2. Inspect ENTIRE transcripts: turns, total tool_ms, ORM/symbols/batching/scan-reuse
+            \\   usage, timid sampling, glob/filter/edit retries, errors, boilerplate.
+            \\3. Clean up scratch dirs/worktrees. Return verdict="fail" on recurring flaws, else "pass".
             ,
-            .task = "Run/audit natural human-style real tasks and full transcripts for:\n{task}\n\nEval gate summary:\n{stage.eval_gate}",
-            .next =
-            \\if not ok then return "implement" end
-            \\if (ctx.replay_repeats or 0) == 0 and (ctx.peer_repeats or 0) == 0 then
-            \\  return "final_review"
-            \\end
-            \\return "replay_peer_bench"
-            ,
+            .task = "Run/audit 3 natural human-style tasks and full transcripts for:\n{task}\n\nEval gate:\n{stage.eval_gate}",
+            .next = "return cb.route_after_natural(ctx, ok)",
             .on_ok = "replay_peer_bench",
             .on_fail = "implement",
         },
@@ -573,31 +331,16 @@
             .effort = .high,
             .instructions =
             \\PHASE 4D — REPLAY BENCHMARK & FINAL PEER BENCH (DEBUG).
-            \\Use `eval_model` from the contract header (never gemini-4-carbon).
-            \\Always run when replay_repeats > 0 or peer_repeats > 0; ANY regression fails
-            \\back to implement to start a new fix cycle:
-            \\1. If replay_repeats > 0:
-            \\   - `zig build codemode_eval -- --suite replay --verify-graders --out /tmp/cm_replay_verify`
-            \\     (0 LLM tokens; confirm graders reproduce base bugs).
-            \\   - `zig build codemode_eval -- --suite replay --repeats <replay_repeats>`
-            \\     `--bin /tmp/ymir-eval-arm/bin/ymir-server`
-            \\     `--model <eval_model> --thinking high`
-            \\     `--out /tmp/cm_replay_after`.
+            \\Use `eval_model` from the contract header (never gemini-4-carbon):
+            \\1. If replay_repeats > 0: run `--suite replay --verify-graders` (0 LLM) then
+            \\   `--suite replay --repeats <replay_repeats> --model <eval_model> --thinking high`.
             \\2. If peer_repeats > 0 and `.ymir/local/runs/task-bench-v2/run-v4.sh` exists:
-            \\   - Run `peer_repeats` repeats (Debug arm `/tmp/ymir-eval-arm/bin/ymir-server`)
-            \\     via `run-v4.sh zig <label>-rN /tmp/ymir-eval-arm/bin/ymir-server`
-            \\     using background=true + wait_for (seconds <= 110 per wait).
-            \\   - Audit `metrics.md` AND full `s_bench-messages.jsonl` transcripts vs prior
-            \\     baseline (`task_pass`, `parent_pass`, `calls`, `tool_errs`, `provider_s`,
-            \\     `post_stream_s`, `ctx_max`, `cost_usd`, `token-files = 0`).
-            \\   - If the local peer harness is absent, record explicitly in Not Checked.
-            \\3. Clean up `/tmp/ymir-eval-arm`, `/tmp/cm_eval_*`, `/tmp/cm_replay_*`, and
-            \\   `/tmp/ymir-bv2.*` scratch directories once metrics are captured.
-            \\4. Return verdict="fail" with root-cause failure scripts on ANY regression
-            \\   (loops back to implement); otherwise return verdict="pass" with the full
-            \\   comparison table.
+            \\   run `peer_repeats` repeats via `background=true` + `wait_for` and audit `metrics.md`
+            \\   + `s_bench-messages.jsonl`. Record in Not Checked if harness is absent.
+            \\3. Clean up `/tmp/ymir-eval-arm`, `/tmp/cm_eval_*`, `/tmp/cm_replay_*`, `/tmp/ymir-bv2.*`.
+            \\4. Return verdict="fail" on any regression; else "pass" with full comparison table.
             ,
-            .task = "Run replay suite and final peer bench in Debug and audit transcripts for:\n{task}\n\nPrior gates:\n{stage.eval_gate}\n\nNatural audit:\n{stage.natural_real}",
+            .task = "Run replay/peer bench in Debug and audit transcripts for:\n{task}\n\nEval gate:\n{stage.eval_gate}\n\nNatural audit:\n{stage.natural_real}",
             .on_ok = "final_review",
             .on_fail = "implement",
         },
@@ -610,18 +353,13 @@
             .effort = .high,
             .instructions =
             \\PHASE 5 — INDEPENDENT FINAL DIFF REVIEW & SIGN-OFF (FABLE 5.2 HIGH).
-            \\Independent read-only audit of the complete diff (`<base>..HEAD`) and all
-            \\evidence from eval_gate, natural_real, and replay_peer_bench:
-            \\1. Verify 0 blockers, 0 memory leaks, 0 local/personal paths, 0 Lua tostring,
-            \\   0 gemini-4-carbon, 0 deprecated syntax, generalist prompts (no narrow recipes),
-            \\   SKILL.md & prompts/*.zon & model_request goldens synced.
-            \\2. Verify temporary arms/scratch dirs are cleaned and worktree is clean.
-            \\3. Produce final concise report listing: commit(s), before/after metrics
-            \\   (pass, calls, errs, speed/turns, prompt bytes), every check run, and
-            \\   explicitly what was not checked (e.g. full zig build test at merge time).
-            \\   Approve (verdict="approve") or request changes.
+            \\Audit `<base>..HEAD` and all metrics from eval_gate, natural_real, replay_peer_bench:
+            \\1. Confirm 0 blockers, 0 leaks, 0 local paths, 0 gemini-4-carbon, generalist prompts,
+            \\   prompts/*.zon + SKILL.md + 8 model_request goldens synced, scratch dirs clean.
+            \\2. Report commit(s), before/after metrics, checks run, and Not Checked items.
+            \\   Return verdict="approve" or verdict="request_changes".
             ,
-            .task = "Independent final diff review and merge-readiness sign-off for:\n{task}\n\nEval & natural metrics:\n{stage.eval_gate}\n\n{stage.natural_real}\n\nReplay/peer metrics:\n{stage.replay_peer_bench}",
+            .task = "Independent final diff review for:\n{task}\n\nEval:\n{stage.eval_gate}\n\nNatural:\n{stage.natural_real}\n\nBench:\n{stage.replay_peer_bench}",
             .on_ok = "done",
             .on_fail = "implement",
         },

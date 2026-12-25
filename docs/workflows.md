@@ -173,9 +173,12 @@ Lua 5.4 parser at load time.
 ### Deterministic sandbox rules
 
 - **Available globals:** `args`, `ctx`, `cb`, `json` (`json.encode`/`json.decode`), `re`,
-  codemode data helpers (`:where`, `:map`, `:flat_map`, `:order_by`, `:limit`, `:agg`, `:entries`,
-  etc.), `subagent.*`, `workflow.start`, `wait`, `sleep`, `decide`, `state.mail`, deterministic
-  `math.random` (seeded from workflow owner so replay produces identical results).
+  table/list data helpers (`:where`, `:map`, `:flat_map`, `:order_by`, `:limit`, `:agg`, `:entries`,
+  etc.), standard Lua 5.4 `string.*` (`string.gmatch`, `string.match`, `string.find(s, pat, 1, true)`,
+  `string.gsub`), `subagent.*`, `workflow.start`, `wait`, `sleep`, `decide`, `state.mail`, and
+  deterministic `math.random` (seeded from workflow owner so replay produces identical results).
+  Note: codemode string methods (`:split`, `:trim`, `:contains`) are NOT registered on strings in
+  the workflow VM — use standard `string.*` helpers instead.
 - **Stripped globals:** `debug`, `load`, `loadfile`, `dofile`, `collectgarbage`, `coroutine`,
   `store`, `string.dump`.
 - **String conversion:** convert numbers/booleans with `"" .. n` and tables with `json.encode(t)` (never call the Lua string-conversion global).

@@ -84,7 +84,7 @@ Unknown fields are rejected at load time.
    - Required: `id`, `kind = .parallel`, `branches` (max `16`; each has `id` + either `role`+`task` OR `workflow`+`args`, plus optional `model`, `effort`, `worktree`, `target`, `specialization`, `instructions`, `prompt_mode`, `commands`, `skills`)
    - Optional: `policy` (`.all_ok` default | `.any_ok`), `cancel_losers` (`bool`), `timeout_ms`, `target`, `before`, `validate`, `next`, `on_ok`, `on_fail`
 6. **`.script`** — deterministic pure Lua stage (zero LLM tokens):
-   - Required: `id`, `kind = .script`, `script` (Lua expr or block with `ctx`, `args`, `cb`, `json`, `re`, and codemode data helpers `:where`, `:map`, `:order_by`, `:limit`, `:agg`, `:entries`)
+   - Required: `id`, `kind = .script`, `script` (Lua expr or block with `ctx`, `args`, `cb`, `json`, `re`, table helpers `:where`/`:map`/`:order_by`/`:limit`/`:agg`/`:entries`, and standard Lua `string.gmatch`/`string.match`/`string.find` — NOT codemode `:split`/`:trim`/`:contains` on strings)
    - Return boolean, `{ ok = bool, output = "..." }`, or any value (`nil` counts as ok).
    - Optional: `before`, `validate`, `next`, `on_ok`, `on_fail`
 7. **`.loop`** — bounded loop (`max_iterations` default `10`, max `64`):

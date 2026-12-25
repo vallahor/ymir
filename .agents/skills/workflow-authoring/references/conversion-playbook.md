@@ -163,7 +163,11 @@ return {
             .id = "prepare",
             .kind = .script,
             .script =
-                \\local items = args.modules:split(","):map(function(s) return s:trim() end):where(function(s) return s ~= "" end)
+                \\local items = {}
+                \\for part in string.gmatch(args.modules, "[^,]+") do
+                \\  local s = string.match(part, "^%s*(.-)%s*$")
+                \\  if s ~= "" then items[#items + 1] = s end
+                \\end
                 \\if #items == 0 then
                 \\  return { ok = false, output = "no non-empty modules provided" }
                 \\end
@@ -240,7 +244,12 @@ jobs:
             .id = "init",
             .kind = .script,
             .script =
-                \\ctx.targets = args.targets:split(","):map(function(s) return s:trim() end):where(function(s) return s ~= "" end)
+                \\local targets = {}
+                \\for part in string.gmatch(args.targets, "[^,]+") do
+                \\  local s = string.match(part, "^%s*(.-)%s*$")
+                \\  if s ~= "" then targets[#targets + 1] = s end
+                \\end
+                \\ctx.targets = targets
                 \\ctx.dry_run = (args.dry_run == "true")
                 \\if #ctx.targets == 0 then return { ok = false, output = "empty targets" } end
                 \\return { ok = true, output = "targets=" .. #ctx.targets .. " dry_run=" .. ctx.dry_run }
