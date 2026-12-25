@@ -44,7 +44,10 @@
         .{
             .lang = "zig",
             .prefilter_tokens = .{"@import"},
-            .lower = .{ .import_rules = .{.{
+            .lower = .{ .approx = .{
+                .line_comments = .{"//"},
+                .string_quotes = "\"'",
+            }, .import_rules = .{.{
                 .node = "builtin_function",
                 .kind = .zig_import,
                 .text_prefix = "@import",
@@ -67,7 +70,12 @@
         .{
             .lang = "go",
             .prefilter_tokens = .{"import"},
-            .lower = .{ .import_rules = .{.{
+            .lower = .{ .approx = .{
+                .line_comments = .{"//"},
+                .block_comment_open = "/*",
+                .block_comment_close = "*/",
+                .string_quotes = "\"'`",
+            }, .import_rules = .{.{
                 .node = "import_spec",
                 .target = .field,
                 .target_field = "path",
@@ -85,7 +93,12 @@
         .{
             .lang = "rust",
             .prefilter_tokens = .{"use"},
-            .lower = .{ .import_rules = .{.{
+            .lower = .{ .approx = .{
+                .line_comments = .{"//"},
+                .block_comment_open = "/*",
+                .block_comment_close = "*/",
+                .string_quotes = "\"",
+            }, .import_rules = .{.{
                 .node = "use_declaration",
                 .kind = .use,
                 .target = .field,
@@ -113,7 +126,10 @@
         .{
             .lang = "python",
             .prefilter_tokens = .{"import"},
-            .lower = .{ .import_rules = .{
+            .lower = .{ .approx = .{
+                .line_comments = .{"#"},
+                .string_quotes = "\"'",
+            }, .import_rules = .{
                 .{
                     .node = "import_statement",
                     .target = .field,
@@ -141,7 +157,12 @@
         .{
             .lang = "typescript",
             .prefilter_tokens = .{ "import", "export", "require" },
-            .lower = .{ .import_rules = .{
+            .lower = .{ .approx = .{
+                .line_comments = .{"//"},
+                .block_comment_open = "/*",
+                .block_comment_close = "*/",
+                .string_quotes = "\"'`",
+            }, .import_rules = .{
                 .{
                     .node = "import_statement",
                     .target = .field,
@@ -179,7 +200,12 @@
         .{
             .lang = "tsx",
             .prefilter_tokens = .{ "import", "export", "require" },
-            .lower = .{ .import_rules = .{
+            .lower = .{ .approx = .{
+                .line_comments = .{"//"},
+                .block_comment_open = "/*",
+                .block_comment_close = "*/",
+                .string_quotes = "\"'`",
+            }, .import_rules = .{
                 .{
                     .node = "import_statement",
                     .target = .field,
@@ -217,7 +243,12 @@
         .{
             .lang = "javascript",
             .prefilter_tokens = .{ "import", "export", "require" },
-            .lower = .{ .import_rules = .{
+            .lower = .{ .approx = .{
+                .line_comments = .{"//"},
+                .block_comment_open = "/*",
+                .block_comment_close = "*/",
+                .string_quotes = "\"'`",
+            }, .import_rules = .{
                 .{
                     .node = "import_statement",
                     .target = .field,
@@ -255,7 +286,12 @@
         .{
             .lang = "lua",
             .prefilter_tokens = .{"require"},
-            .lower = .{ .import_rules = .{.{
+            .lower = .{ .approx = .{
+                .line_comments = .{"--"},
+                .block_comment_open = "--[[",
+                .block_comment_close = "]]",
+                .string_quotes = "\"'",
+            }, .import_rules = .{.{
                 .node = "function_call",
                 .callee_in = .{.{ .callee = "require", .kind = .require }},
             }} },
@@ -270,7 +306,12 @@
         .{
             .lang = "java",
             .prefilter_tokens = .{"import"},
-            .lower = .{ .import_rules = .{.{
+            .lower = .{ .approx = .{
+                .line_comments = .{"//"},
+                .block_comment_open = "/*",
+                .block_comment_close = "*/",
+                .string_quotes = "\"'",
+            }, .import_rules = .{.{
                 .node = "import_declaration",
                 .target = .node_text,
                 .trim = " \t\r\n;",
@@ -286,7 +327,12 @@
         .{
             .lang = "php",
             .prefilter_tokens = .{"use"},
-            .lower = .{ .import_rules = .{.{
+            .lower = .{ .approx = .{
+                .line_comments = .{ "//", "#" },
+                .block_comment_open = "/*",
+                .block_comment_close = "*/",
+                .string_quotes = "\"'",
+            }, .import_rules = .{.{
                 .node = "namespace_use_declaration",
                 .kind = .use,
                 .target = .node_text,
@@ -308,7 +354,12 @@
         .{
             .lang = "c",
             .prefilter_tokens = .{"include"},
-            .lower = .{ .import_rules = .{.{
+            .lower = .{ .approx = .{
+                .line_comments = .{"//"},
+                .block_comment_open = "/*",
+                .block_comment_close = "*/",
+                .string_quotes = "\"'",
+            }, .import_rules = .{.{
                 .node = "preproc_include",
                 .kind = .include,
                 .target = .field,
@@ -323,7 +374,12 @@
         .{
             .lang = "cpp",
             .prefilter_tokens = .{"include"},
-            .lower = .{ .import_rules = .{.{
+            .lower = .{ .approx = .{
+                .line_comments = .{"//"},
+                .block_comment_open = "/*",
+                .block_comment_close = "*/",
+                .string_quotes = "\"'",
+            }, .import_rules = .{.{
                 .node = "preproc_include",
                 .kind = .include,
                 .target = .field,
@@ -338,7 +394,12 @@
         .{
             .lang = "ruby",
             .prefilter_tokens = .{"require"},
-            .lower = .{ .import_rules = .{.{
+            .lower = .{ .approx = .{
+                .line_comments = .{"#"},
+                .block_comment_open = "=begin",
+                .block_comment_close = "=end",
+                .string_quotes = "\"'",
+            }, .import_rules = .{.{
                 .node = "call",
                 .callee_in = .{
                     .{ .callee = "require", .kind = .require },
@@ -355,7 +416,12 @@
         .{
             .lang = "csharp",
             .prefilter_tokens = .{"using"},
-            .lower = .{ .import_rules = .{.{
+            .lower = .{ .approx = .{
+                .line_comments = .{"//"},
+                .block_comment_open = "/*",
+                .block_comment_close = "*/",
+                .string_quotes = "\"'",
+            }, .import_rules = .{.{
                 .node = "using_directive",
                 .kind = .using,
                 .target = .node_text,
@@ -371,7 +437,12 @@
             .allow_dir = true,
             .alias_fields = .{"alias"},
             .prefilter_tokens = .{"import"},
-            .lower = .{ .import_rules = .{.{ .node = "import_declaration" }} },
+            .lower = .{ .approx = .{
+                .line_comments = .{"//"},
+                .block_comment_open = "/*",
+                .block_comment_close = "*/",
+                .string_quotes = "\"'`",
+            }, .import_rules = .{.{ .node = "import_declaration" }} },
             .def_decl_nodes = .{
                 "procedure_declaration",
                 "overloaded_procedure_declaration",
@@ -384,9 +455,61 @@
         },
         .{
             .lang = "bash",
+            .lower = .{ .approx = .{
+                .line_comments = .{"#"},
+                .string_quotes = "\"'",
+            } },
             .styles = .{},
             .ref_ident_nodes = .{"variable_name"},
             .ref_ident_parents = .{"command_name"},
         },
+        // Languages with no built-in grammar: approximate text markers only (#1584).
+        .{ .lang = "haskell", .styles = .{}, .extensions = .{ ".hs", ".lhs" }, .lower = .{ .approx = .{
+            .line_comments = .{"--"},
+            .block_comment_open = "{-",
+            .block_comment_close = "-}",
+            .string_quotes = "\"",
+        } } },
+        .{ .lang = "elixir", .styles = .{}, .extensions = .{ ".ex", ".exs" }, .lower = .{ .approx = .{
+            .line_comments = .{"#"},
+            .string_quotes = "\"'",
+        } } },
+        .{ .lang = "gleam", .styles = .{}, .extensions = .{".gleam"}, .lower = .{ .approx = .{
+            .line_comments = .{"//"},
+            .string_quotes = "\"",
+        } } },
+        .{ .lang = "scala", .styles = .{}, .extensions = .{ ".scala", ".sc" }, .lower = .{ .approx = .{
+            .line_comments = .{"//"},
+            .block_comment_open = "/*",
+            .block_comment_close = "*/",
+            .string_quotes = "\"",
+        } } },
+        .{ .lang = "ocaml", .styles = .{}, .extensions = .{ ".ml", ".mli" }, .lower = .{ .approx = .{
+            .block_comment_open = "(*",
+            .block_comment_close = "*)",
+            .string_quotes = "\"",
+        } } },
+        .{ .lang = "nix", .styles = .{}, .extensions = .{".nix"}, .lower = .{ .approx = .{
+            .line_comments = .{"#"},
+            .block_comment_open = "/*",
+            .block_comment_close = "*/",
+            .string_quotes = "\"",
+        } } },
+        .{ .lang = "kotlin", .styles = .{}, .extensions = .{ ".kt", ".kts" }, .lower = .{ .approx = .{
+            .line_comments = .{"//"},
+            .block_comment_open = "/*",
+            .block_comment_close = "*/",
+            .string_quotes = "\"'",
+        } } },
+        .{ .lang = "swift", .styles = .{}, .extensions = .{".swift"}, .lower = .{ .approx = .{
+            .line_comments = .{"//"},
+            .block_comment_open = "/*",
+            .block_comment_close = "*/",
+            .string_quotes = "\"",
+        } } },
+        .{ .lang = "perl", .styles = .{}, .extensions = .{ ".pl", ".pm" }, .lower = .{ .approx = .{
+            .line_comments = .{"#"},
+            .string_quotes = "\"'",
+        } } },
     },
 }
