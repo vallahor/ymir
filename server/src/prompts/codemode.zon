@@ -69,10 +69,10 @@
     .query =
     \\
     \\
-    \\Query tools (path?="."|"f"|{"a","b"}, glob?="*.zig,!*_test.zig"; chain #ref:Collection; Pick: defs/types/refs/callers/imports->symbols{body=true} | literals/comments/errors->grep{body=true} | many files/>400L/JSON->files{}:parse_files | <=800L files->read{}):
-    \\- read{path, lines?={a,b}|{{a,b},..}, tail?<=2000, json?|jsonl?} (.text has N#tag; .content/.lines raw; .lines/.entries/.items are lists: #, [i], :):
+    \\Query tools (path?="."|"f"|{"a","b"}, glob?="*.zig,!*_test.zig"; chain #ref:Collection; Pick: defs/types/refs/callers/imports->symbols{body=true} | literals/comments/errors->grep{body=true} | many files/>800L/JSON->files{}:parse_files | <=800L files->read{}):
+    \\- read{path, lines?={a,b}|{{a,b},..}, tail?<=2000, json?|jsonl?} (.text has N#tag; .content/.lines raw; .lines/.entries/.items are lists: #, [i], :; <=800L file: read whole, never slice):
     \\  path="a" -> {path,content,text,lines,total,first,last,more?} (<=800L/48KiB else lines=/symbols{body=true}; lines={a,b}: .lines[1]=line a)
-    \\  path={"a","b"} or r:read(opts?) -> {items={{path,content,text,total,first,last}},paths,text,more?} (<=400L/file; missing->partial=true)
+    \\  path={"a","b"} or r:read(opts?) -> {items={{path,content,text,total,first,last}},paths,text,more?} (<=800L/file; a cut file says so and sets more=true; missing->partial=true)
     \\  json=true -> {path,data,json,content,text} | jsonl=true -> {rows,items,content,text}
     \\- symbols{kind?="defs"|"refs"|"callers"|"imports"|"calls", path?, into?, glob?, name?, match?, body?, context?, lang?} -> #ref:Collection (AST+fallback; into="<dir|file>" scopes calls/callers/imports/refs via imports/types/re-exports, adding target & via="import"|"type"|"chain"|"name"|"text" on calls/callers/refs [unproved in footer]; name="fn"|{"fn","Type"}; match="a|b"; body=true adds N#tag .text+d.body; context=0..10).
     \\  All: {path,dir,line,test_block(Zig/Rust inline tests; else false)} plus:
@@ -99,7 +99,7 @@
     \\  Order: :having(pred) | :order_by("-col"|"col"|{"a","-b"}) ("-"=desc) | :offset(k) | :limit(n) | :distinct(k?) | :top_per(group, "-col", n) | :window{partition?, order?, limit?, row_number?, rank?, pct?, running_sum?}
     \\  Shape: :select{"a", alias="col", calc=fn(r,i)} (after :where/:order_by) | :rename{old="new"} | :extend{col=val|fn(r,i)} | :pluck("col")->list
     \\  Join: :inner_join(rhs, {on=..., prefix?, select?, drop_rk?}) | :left_join(rhs, same) (on: "col"|{"a","b"}|{l="r"}; drop_rk=true drops right key; unmatched=nil) | :union_all(rhs) | :union(rhs)
-    \\  Files/Regex: files{...}:parse_files({json=true}|{jsonl=true}|fn(content,f)->row|rows|nil) (batched, no 400L cap, adds path/dir) | files{...}:sections(pat?)->{path,dir,index,line,end_line,header,body,lines,bytes} | xs:extract(col, pat, {keep?}?)
+    \\  Files/Regex: files{...}:parse_files({json=true}|{jsonl=true}|fn(content,f)->row|rows|nil) (batched, no 800L cap, adds path/dir) | files{...}:sections(pat?)->{path,dir,index,line,end_line,header,body,lines,bytes} | xs:extract(col, pat, {keep?}?)
     \\  Helpers: :map(k|fn)->list | :flat_map(k|fn?)->list | :group_by(k)->map | :index_by(k,val?)->map | :contains(v)->bool | :slice(first,last?)->str (lines, NOT list; :sub for chars) | :split(sep?)->list | :join(sep?)->str | :entries({leaves=true}?)
     \\  Sinks: :count(pred?)|:sum(k?)->num | :first(pred?)|:last(pred?)|:min_by(k)|:max_by(k)->row? | :any(pred?)|:every(pred)|:none(pred?)->bool | :reduce(init, fn(acc,x,i))->acc
     \\  Pipes (0-hit no-op): :next() | :all(max_pages?=32) | :read(opts?) | :edit(opts) | :rename(new, {dry?,max_files?,expect?})->edit | e:check() (More: help{load="data"}).
@@ -108,7 +108,7 @@
     \\
     \\
     \\Recipes (1 call each):
-    \\%{codemode.query_recipe}- Edit (prefer unique anchor find/with+expect=1 or steps={} [omit expect or pass expect=#steps]; else N#tag edits={}): edit{path=p, find=[=a[old]=a], with=[=b[new]=b], expect=1} | edit{path=p, edits={{lines={"b#tag","c#tag"}, replace=[=e[...]=e]}, {line="d#tag", after=[=e[...]=e]}}}
+    \\%{codemode.query_recipe}- Edit (positional N#tag edits={} after read{}/symbols{body=true}; find/with+expect=1 or steps={} for unread/1-line/bulk): edit{path=p, edits={{lines={"b#tag","c#tag"}, replace=[=e[...]=e]}, {line="d#tag", after=[=e[...]=e]}}} | edit{path=p, find=[=a[old]=a], with=[=b[new]=b], expect=1}
     \\
     ,
     .patterns_read =
@@ -119,7 +119,7 @@
     \\
     ,
     .verify_both =
-    \\- Edit + verify in 1 call: `local c = check{paths={...}}; if not c.ok then return {check=c} end; local t = tests{packages={...}}; return {check_ok=true, tests={ok=t.ok,passed=t.passed,failed=t.failed,failures=t.failures}}`
+    \\- Edit + verify in 1 call: `local c = check{paths={...}}; if not c.ok then return {check=c} end; local t = tests{packages={...}}; return {tests={ok=t.ok,passed=t.passed,failed=t.failed,failures=t.failures}}`
     \\
     ,
     .verify_check =
@@ -133,9 +133,9 @@
     .core_edit =
     \\
     \\Edit, FS & Exec tools:
-    \\- edit (anchor/bulk OR positional, NEVER mix) -> {ok,text,files_changed,edits_applied,changed_paths,by_file?,written} (.text has new N#tag lines):
-    \\  anchor/bulk (preferred when snippet is unique; no #tag needed): edit{path?, glob?, qid?, find, with, steps?={{find,with,regex?},..}, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$, NOT %1; expect=N checks TOTAL changes across all steps: expect=1 for single find/with, omit or expect=#steps for steps={}; steps= atomic).
-    \\  positional: edit{path, lines={a,b}|{"a#tag","b#tag"}|line=N|"N#tag", replace|before|after, edits?, seen?, force?, dry?} (replace="" deletes; "\n" blank; before/after need line=; seen=true plain ints).
+    \\- edit (positional OR anchor/bulk, NEVER mix) -> {ok,text,files_changed,edits_applied,changed_paths,by_file?,written} (.text has new N#tag lines):
+    \\  positional (DEFAULT after read{}/symbols{body=true}; no old text): edit{path, lines={a,b}|{"a#tag","b#tag"}|line=N|"N#tag", replace|before|after, edits?={{lines|line, replace|before|after},..}, seen?, force?, dry?} (1 line: line="N#tag", replace=...; edits={}: disjoint ranges in original numbers, any order, all or nothing; tag mismatch -> nothing written; replace="" deletes; "\n" = 1 empty line; a line end is added only when the text has none; before/after need line=; plain ints from read{} need no seen; seen=true only for lines from check/lint/diff output).
+    \\  anchor/bulk (unread file, 1-line unique change, or many files): edit{path?, glob?, qid?, find, with, steps?={{find,with,regex?},..}, regex?=false, kinds?, max_files?, expect?, dry?} ($1..$9/$$, NOT %1; expect=N = TOTAL replacements over all steps and files, never a file count: 1 for one unique find/with, #steps when each find is unique; a step with 0 matches fails; steps= atomic; path="src", glob="*.zig" = any depth).
     \\- write{path, content} -> str receipt; write{path, append="text"}.
     \\- FS/Utils (no shell; argv or named keys; never throw; help{load="fs"}): mv|cp|mkdir|rm|chmod|ln|touch ->{ok,op,paths,count,dry,text,error?} | stat{path} | disk_free{path?} | du|sha256|which{...}(found,path?)|diff{"-u","a","b"}|diff{a_text=,b_text=}(changed,patch)|tar|unzip ->{ok,text,...}.
     \\- git{"status","-s"} | git{args={...}, dir?, expect?} -> {ok,exit,text,stdout,stderr} (string ops on .stdout; help{load="git"}).
@@ -154,7 +154,7 @@
     \\
     ,
     .tests_line =
-    \\- tests{packages?, names?, seconds?} -> {ok,passed,failed,skipped,failures,text,exit} (no throw; ok=true on packages=all ran).
+    \\- tests{packages?, names?, seconds?} -> {ok,passed,failed,skipped,failures,text,exit} (no throw; names=test-name filter; ok=true on packages=all ran).
     \\
     ,
     .on_demand =

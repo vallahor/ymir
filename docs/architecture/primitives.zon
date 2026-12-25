@@ -140,6 +140,7 @@
             .test_filter = "scout",
             .code = .{
                 "server/src/catalog/",
+                "server/src/code_ir/",
                 "server/src/harness/",
                 "server/src/scout/",
                 "server/src/search/",

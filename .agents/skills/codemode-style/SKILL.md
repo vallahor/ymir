@@ -176,7 +176,7 @@ Wrong (arbitrary partial slices that cut a function in half):
 return read{path="server/src/agent/guide.zig", lines={745, 784}}
 ```
 
-Right (whole symbols by exact name after `outline=true`/`grep{}`, or full read for <=800L files):
+Right (whole symbols by exact name via `symbols{body=true}` in >800L files, or full read via `read{path={...}}` for <=800L files — never slice <=800L files):
 
 ```lua
 return {
@@ -278,12 +278,9 @@ return {
 
 ## Edit and verify
 
-### CM7. Edit by positional `lines`/`line` + `#tag` with tagged `[=tag[...]=tag]` brackets
+### CM7. Positional `lines`/`line` + `#tag` with tagged `[=tag[...]=tag]` brackets (DEFAULT after read)
 
-Put all edits for one file into a single `edits={...}` list (disjoint pre-call ranges; `before` on line `N` and `after` on line `M` are disjoint from a `replace` on `N..M`). Use standard Lua
-tagged raw brackets `[=tag[...]=tag]` (pick a tag absent from the body, e.g. `[=e[...]=e]`,
-`[=edit[...]=edit]`), and close with both `]` brackets. Use `line=N, before|after=[=e[...]=e]` for pure
-insertions, and `lines={a,b}, replace=...` for replacements. Formatters (`zig fmt`) and `run{}` commands that touch a file invalidate prior `read{}` snapshots (`write{content=...}` and `write{append=...}` keep read-state authorized for written/appended lines, and `check{}`/`tests{}` failure snippets authorize their rendered line windows): re-read or pass `seen=true` (positional only, plain int `lines={a,b}` without fake `#00` tags, never with `steps`) when lines come from other compiler/lint/diff output.
+Whenever lines were already shown by `read{}` or `symbols{body=true}`, use positional `edit{}` (zero old text echoed). Put all edits for one file into a single `edits={...}` list (disjoint pre-call ranges in original numbers, any order, applied atomically — tag mismatch writes nothing; `before` on line `N` and `after` on line `M` are disjoint from a `replace` on `N..M`). Use standard Lua tagged raw brackets `[=tag[...]=tag]` (pick a tag absent from the body, e.g. `[=e[...]=e]`, `[=edit[...]=edit]`), and close with both `]` brackets. Use `line="N#tag", replace=...` for a 1-line replace, `line="N#tag", before|after=[=e[...]=e]` for insertions (`"\n"` inserts 1 empty line; a line end is added only when the text has none; `replace=""` deletes), and `lines={"a#tag","b#tag"}, replace=...` for ranges. Plain ints from `read{}` need no `seen` (read history resolves and remaps them). Formatters (`zig fmt`) and `run{}` commands that touch a file invalidate prior `read{}` snapshots (`write{content=...}` and `write{append=...}` keep read-state authorized for written/appended lines, and `check{}`/`tests{}` failure snippets authorize their rendered line windows): re-read or pass `seen=true` (positional only, plain int `lines={a,b}` without fake `#00` tags, never with `steps`) only when lines come from check/lint/diff output.
 
 ```lua
 edit{
@@ -296,7 +293,7 @@ edit{
 ```
 ### CM7b. Single-file anchor & bulk replace (`edit{}` with `find`/`with` or `steps`)
 
-- **Preferred for unique single-site edits (no `#tag` counting needed):** `edit{path=p, find=[=a[old]=a], with=[=b[new]=b], expect=1}` or atomic multi-hunk `steps={{find=..., with=...}, ...}` (`expect=N` checks **total** changes across all steps — use `expect=1` for single `find`/`with`, and omit `expect` or pass `expect=#steps` for `steps={}`). Updates read-state automatically.
+- **Use for unread files, quick 1-line unique edits, or bulk multi-file replacements:** `edit{path=p, find=[=a[old]=a], with=[=b[new]=b], expect=1}` or atomic multi-hunk `steps={{find=..., with=...}, ...}` (`expect=N` counts **total** replacements over all steps and files, never a file count: `1` for one unique `find`/`with`, `#steps` when each `find` is unique; a step with 0 matches fails; `path="src", glob="*.zig"` matches at any depth). Updates read-state automatically.
 - **Single pattern replace-all (no `steps` needed):** replaces every occurrence of `find` with `with`
   in one file (`path=`) or many (`paths=`/`glob=`/`qid=`). Add `kinds={"code"}` to skip comments and
   strings via Tree-sitter.
@@ -406,7 +403,7 @@ return {check = check{paths = {p}}}
 
 ### CM15. Large files (>48 KiB) without `io.open`
 
-Whole-file `read{path=p}` caps at `<=800` lines / `48 KiB`. Check `r.last < r.total`; read targeted slices in one call or read a committed file cleanly with `git{"show", "HEAD:" .. p}`:
+Whole-file `read{path=p}` and batch `read{path={...}}` cap at `<=800` lines per file (`<=48 KiB` single, `<=44 KiB` / `1750` lines total per batch). Check `r.last < r.total`; read targeted slices in one call or read a committed file cleanly with `git{"show", "HEAD:" .. p}`:
 
 ```lua
 local r = read{path = p}

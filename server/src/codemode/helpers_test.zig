@@ -2000,7 +2000,7 @@ test "codemode helpers: fmt, signature and contract" {
 
         .{
             .source = "return signature('read'):match('^[^\\n]+'):match('^[^|]+')",
-            .text = "read{paths={...}} reads every file in one call (400 lines each); " ++
+            .text = "read{path={...}} reads every file in one call (800 lines each); " ++
                 "read{path} whole up to 800 lines. read{path?:string, lines?:boolean",
         },
         // The tools whose path takes a library root end with that line, as the reference's

@@ -617,7 +617,7 @@ test "codemode: signature names a listed tool; an unknown tool raises the discov
         // Case 56: read is listed here. A miss still has no position or excerpt.
         .{
             .source = "return signature('read'):match('^[^|]+')",
-            .text = "read{paths={...}} reads every file in one call (400 lines each); " ++
+            .text = "read{path={...}} reads every file in one call (800 lines each); " ++
                 "read{path} whole up to 800 lines. read{path?:string, lines?:boolean",
         },
         .{
@@ -20355,4 +20355,46 @@ test "codemode grep: enclosing_type works in where, agg, and select with pushdow
     try expect_has(got.text, "w=store.zig:3:Store,store.zig:6:Store");
     try expect_has(got.text, "agg_eq=true");
     try expect_has(got.text, "agg=Store=2,=1");
+}
+test "codemode edit: after newline, delete, atomic tag mismatch, plain ints without seen" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "sample.txt",
+        .data = "alpha\nbeta\ngamma\ndelta\n",
+    });
+    const got = try tree.run(
+        \\local r = read{path="sample.txt"}
+        \\edit{path="sample.txt", line=2, after="\n"}
+        \\local nl_lines = read{path="sample.txt"}.lines
+        \\edit{path="sample.txt", lines={3, 3}, replace=""}
+        \\local del_lines = read{path="sample.txt"}.lines
+        \\local before_bad = read{path="sample.txt"}.content
+        \\local bad = try(edit{
+        \\  path = "sample.txt",
+        \\  edits = {
+        \\    {line = "1#00", replace = "X"},
+        \\    {line = "2#00", replace = "Y"},
+        \\  },
+        \\})
+        \\local after_bad = read{path="sample.txt"}.content
+        \\edit{path="sample.txt", lines={2, 2}, replace="BETA"}
+        \\local plain_lines = read{path="sample.txt"}.lines
+        \\return {
+        \\  nl_ok = (#nl_lines == 5 and nl_lines[3] == "" and nl_lines[4] == "gamma"),
+        \\  del_ok = (#del_lines == 4 and del_lines[3] == "gamma"),
+        \\  bad_ok = (bad.ok == false),
+        \\  atomic_ok = (after_bad == before_bad),
+        \\  plain_ok = (#plain_lines == 4 and plain_lines[2] == "BETA"),
+        \\}
+    );
+    errdefer std.debug.print("edit micro-contracts: {s}\n", .{got.text});
+    try testing.expect(!got.is_error);
+    try expect_has(got.text, "nl_ok: true");
+    try expect_has(got.text, "del_ok: true");
+    try expect_has(got.text, "bad_ok: true");
+    try expect_has(got.text, "atomic_ok: true");
+    try expect_has(got.text, "plain_ok: true");
 }

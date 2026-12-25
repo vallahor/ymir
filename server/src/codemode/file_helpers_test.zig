@@ -3,7 +3,11 @@ const std = @import("std");
 const testing = std.testing;
 const helpers = @import("file_helpers.zig");
 const unified_edit = @import("unified_edit.zig");
+const AgentTool = @import("agent_tool.zig");
+const context_budget = @import("context_budget.zig");
+const unified_read = @import("unified_read.zig");
 const model_text = @import("../harness/model_text.zig");
+const output_cap = @import("../harness/cap.zig");
 
 const Allocator = std.mem.Allocator;
 /// Files in memory: reads give the text, list gives every path that ends with the glob's
@@ -596,5 +600,148 @@ test "unified_edit: format_disk window and simulated syntax error helpers handle
             try testing.expect(info.line >= 1);
             try testing.expect(info.end_line >= info.line);
         },
+    }
+}
+test "unified_read: batch 520L and 680L files return whole under default budget" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var buf_a: std.Io.Writer.Allocating = .init(arena);
+    for (1..521) |i| try buf_a.writer.print("const a_{d:0>3} = {d};\n", .{ i, i });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = buf_a.written() });
+
+    var buf_b: std.Io.Writer.Allocating = .init(arena);
+    for (1..681) |i| try buf_b.writer.print("const b_{d:0>3} = {d};\n", .{ i, i });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = buf_b.written() });
+
+    const c: unified_read.ReadContext = .{ .io = io, .root_path = root_path };
+    const res = try unified_read.execute(arena, &c, .{ .paths = &.{ "a.zig", "b.zig" } });
+    try testing.expectEqual(unified_read.ReadMode.batch, res.mode);
+    try testing.expect(!res.truncated);
+    try testing.expectEqual(@as(usize, 2), res.entries.len);
+    try testing.expectEqual(@as(u32, 520), res.entries[0].last);
+    try testing.expect(!res.entries[0].truncated);
+    try testing.expectEqual(@as(u32, 680), res.entries[1].last);
+    try testing.expect(!res.entries[1].truncated);
+    try testing.expect(std.mem.find(u8, res.text, "[truncated") == null);
+    try testing.expect(std.mem.find(u8, res.text, "outline=true") == null);
+
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .catalog = undefined,
+    };
+    const shown = try tool.capped(arena, "batch-whole", res.text);
+    try testing.expect(shown.complete);
+    try testing.expectEqualStrings(res.text, shown.text);
+
+    // Tight budget cut note tells caller to read remaining paths individually, never outline=true.
+    var tight = c;
+    tight.max_output_bytes = 256;
+    const cut = try unified_read.execute(arena, &tight, .{ .paths = &.{ "a.zig", "b.zig" } });
+    try testing.expect(cut.truncated);
+    try testing.expect(std.mem.find(u8, cut.text, "outline=true") == null);
+    try testing.expect(std.mem.find(u8, cut.text, "individually with read{path=\"...\"") != null);
+    try testing.expect(std.mem.find(u8, cut.text, "symbols{path=, body=true}") != null);
+}
+
+test "unified_read: batch byte, line, and ContextBudget caps stay under agent_tool.capped" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    // Wide files: 3 x 600L (~90 KiB raw) exceed DEFAULT_BATCH_OUTPUT_BYTES (44 KiB).
+    for ([_][]const u8{ "wide_a.zig", "wide_b.zig", "wide_c.zig" }) |name| {
+        var buf: std.Io.Writer.Allocating = .init(arena);
+        for (1..601) |i| {
+            try buf.writer.print("const line_{d:0>3} = \"payload_alpha_beta_value\";\n", .{i});
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = buf.written() });
+    }
+    // Tall short-line files: 3 x 750L = 2250 lines (> cap.OUT_LINES = 2000), ~22 KiB bytes.
+    for ([_][]const u8{ "tall_a.zig", "tall_b.zig", "tall_c.zig" }) |name| {
+        var buf: std.Io.Writer.Allocating = .init(arena);
+        for (1..751) |_| try buf.writer.writeAll("x\n");
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = buf.written() });
+    }
+
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .catalog = undefined,
+    };
+    const c: unified_read.ReadContext = .{ .io = io, .root_path = root_path };
+
+    // 1. Byte-bounded batch cuts per file and stays complete through agent_tool.capped().
+    const wide = try unified_read.execute(arena, &c, .{
+        .paths = &.{ "wide_a.zig", "wide_b.zig", "wide_c.zig" },
+    });
+    try testing.expect(wide.truncated);
+    try testing.expect(wide.text.len <= output_cap.OUT_MAX);
+    try testing.expect(std.mem.find(u8, wide.text, "[truncated: wide_a.zig") != null);
+    const wide_shown = try tool.capped(arena, "batch-wide", wide.text);
+    try testing.expect(wide_shown.complete);
+    try testing.expectEqualStrings(wide.text, wide_shown.text);
+
+    // 2. Line-bounded batch caps total lines <= DEFAULT_BATCH_TOTAL_LINES and is not mid-cut.
+    const tall = try unified_read.execute(arena, &c, .{
+        .paths = &.{ "tall_a.zig", "tall_b.zig", "tall_c.zig" },
+    });
+    try testing.expect(tall.truncated);
+    const tall_lines = std.mem.count(u8, tall.text, "\n");
+    try testing.expect(tall_lines <= unified_read.DEFAULT_BATCH_TOTAL_LINES);
+    try testing.expect(tall_lines < output_cap.OUT_LINES);
+    try testing.expect(std.mem.find(u8, tall.text, "[truncated: tall_a.zig") != null);
+    const tall_shown = try tool.capped(arena, "batch-tall", tall.text);
+    try testing.expect(tall_shown.complete);
+    try testing.expectEqualStrings(tall.text, tall_shown.text);
+
+    // 3. Large dynamic_headroom still clamps batch <= 44 KiB; tight headroom is respected.
+    const large_in: context_budget.BudgetInputs = .{
+        .context_window = 1_000_000,
+        .policy = .dynamic_headroom,
+        .ctx_tokens = 10_000,
+    };
+    const large_cb = context_budget.ContextBudget.for_budget(large_in);
+    try testing.expect(large_cb.inline_code_bytes > unified_read.DEFAULT_BATCH_OUTPUT_BYTES);
+    {
+        const guard = context_budget.WindowGuard.enter_with_budget(large_in);
+        defer guard.exit();
+        const res = try unified_read.execute(arena, &c, .{
+            .paths = &.{ "wide_a.zig", "wide_b.zig", "wide_c.zig" },
+        });
+        try testing.expect(res.truncated);
+        try testing.expect(res.text.len <= unified_read.DEFAULT_BATCH_OUTPUT_BYTES);
+        const shown = try tool.capped(arena, "batch-large-cb", res.text);
+        try testing.expect(shown.complete);
+    }
+    const tight_in: context_budget.BudgetInputs = .{
+        .context_window = 200_000,
+        .policy = .dynamic_headroom,
+        .ctx_tokens = 148_000,
+    };
+    const tight_cb = context_budget.ContextBudget.for_budget(tight_in);
+    try testing.expect(tight_cb.inline_code_bytes < unified_read.DEFAULT_BATCH_OUTPUT_BYTES);
+    {
+        const guard = context_budget.WindowGuard.enter_with_budget(tight_in);
+        defer guard.exit();
+        const res = try unified_read.execute(arena, &c, .{
+            .paths = &.{ "wide_a.zig", "wide_b.zig", "wide_c.zig" },
+        });
+        try testing.expect(res.truncated);
+        try testing.expect(res.text.len <= tight_cb.inline_code_bytes);
+        const shown = try tool.capped(arena, "batch-tight-cb", res.text);
+        try testing.expect(shown.complete);
     }
 }

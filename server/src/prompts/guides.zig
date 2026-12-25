@@ -19,7 +19,7 @@ pub const Kind = enum {
     search,
     /// A read-only call with one read op directly after another read-only call with one read op.
     single_read,
-    /// A second sliced read (offset/limit or lines=) on the same <= 800-line file in one session.
+    /// A first sliced read (offset/limit or lines=) on a <= 800-line file not read whole or edited.
     sliced_read,
     /// A single-file edit{path, find=...} whose matched lines were already shown by read{}.
     old_text_edit,

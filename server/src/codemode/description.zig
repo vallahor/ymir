@@ -649,7 +649,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(u8, desc, "text/rows/items/lines never nil") != null);
         try testing.expect(std.mem.find(u8, desc, "Collection (#ref:Collection") != null);
         try testing.expect(std.mem.find(u8, desc, "NO .stdout--use .text/.tail") != null);
-        try testing.expect(std.mem.find(u8, desc, "<=400L/file") != null);
+        try testing.expect(std.mem.find(u8, desc, "<=800L/file") != null);
         try testing.expect(std.mem.find(u8, desc, "string ops on .stdout") != null);
         try testing.expect(std.mem.find(u8, desc, "- files{path?, glob?, depth?}") != null);
         try testing.expect(std.mem.find(u8, desc, "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"") != null);
@@ -946,7 +946,9 @@ test "codemode description: structural integrity guards against prompt truncatio
         "plan{title,steps={\"...\"}} | " ++
             "plan{step=N,state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"}",
     ) != null);
-    try testing.expect(std.mem.find(u8, main_desc, "  anchor/bulk (") != null);
+    const pos_edit = std.mem.find(u8, main_desc, "  positional (DEFAULT ").?;
+    const anc_edit = std.mem.find(u8, main_desc, "  anchor/bulk (").?;
+    try testing.expect(pos_edit < anc_edit);
     try testing.expect(std.mem.find(u8, main_desc, "multi-file/literal only") == null);
 
     const orch_desc = try build(arena, .{ .form = .orchestrator });
@@ -973,7 +975,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(
         u8,
         main_desc,
-        "expect=N checks TOTAL changes across all steps",
+        "expect=N = TOTAL replacements over all steps and files",
     ) != null);
 }
 
@@ -1041,7 +1043,7 @@ test "codemode description: error forms, result states and the cuts of their rec
     // The edit form shows edit rules; read-only forms show read git and omit write edit rules.
     const edit_desc = try build(arena, .{ .form = .subagent, .report = true });
     try testing.expect(std.mem.find(u8, edit_desc, "replace=\"\" deletes") != null);
-    try testing.expect(std.mem.find(u8, edit_desc, "\"\\n\" blank") != null);
+    try testing.expect(std.mem.find(u8, edit_desc, "\"\\n\" = 1 empty line") != null);
     for ([_]Options{
         .{ .form = .subagent, .report = true, .can_edit = false },
         .{ .form = .oracle },
@@ -1175,7 +1177,9 @@ test "codemode description: dynamic check and tests projection respects capabili
     try testing.expect(std.mem.find(u8, both, ":parse_files(") != null);
     try testing.expect(std.mem.find(u8, both, ":sections(") != null);
     try testing.expect(std.mem.find(u8, both, ":extract(") != null);
-    try testing.expect(std.mem.find(u8, both, "anchor find/with+expect=1") != null);
+    try testing.expect(std.mem.find(u8, both, "positional N#tag edits={}") != null);
+    try testing.expect(std.mem.find(u8, both, "find/with+expect=1") != null);
+    try testing.expect(std.mem.find(u8, both, "check_ok=true") == null);
     try testing.expect(std.mem.find(
         u8,
         both,
