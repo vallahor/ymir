@@ -5541,7 +5541,9 @@ pub const App = struct {
         app.nav_history.navigating = true;
         defer app.nav_history.navigating = false;
         if (target.len == 0) {
-            app.leave_session() catch {};
+            app.leave_session() catch |err| {
+                std.log.warn("nav_step: leave_session failed: {t}", .{err});
+            };
         } else if (app.find_session(target)) |idx| {
             app.ask(.{ .open = idx });
         }

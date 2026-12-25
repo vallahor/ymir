@@ -129,7 +129,8 @@ pub fn draw(
     // A replayed row keeps the crumb IDs of its last build in `menu`.
     if (try titan.view.begin(ctx, @src(), key)) {
         defer titan.view.end(ctx);
-        const wide_actions = pixels and ctx.metrics.size.width >= sizes.crumb_branch_min_width * 1.4;
+        const wide_actions = pixels and
+            ctx.metrics.size.width >= sizes.crumb_branch_min_width * 1.4;
         // The window buttons float over the left of the strip (src/gui/app_header.odin:902).
         {
             var tree = elements.open(ctx);

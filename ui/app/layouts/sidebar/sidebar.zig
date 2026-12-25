@@ -3623,7 +3623,9 @@ const PlainLine = struct {
             .pinned => |count| {
                 var head = row.tag("pinned").h(.{ .fixed = s.folder }).gap(.md)
                     .child(kit.Gap.w(s.row_left))
-                    .child(titan.components.Icon.new(.oct_pin).icon_size(.normal).text_color(.faint))
+                    .child(
+                        titan.components.Icon.new(.oct_pin).icon_size(.normal).text_color(.faint),
+                    )
                     .child(elements.text("Pinned").text_role(.small).text_color(.muted)
                     .whitespace_nowrap());
                 if (count > 0) {
