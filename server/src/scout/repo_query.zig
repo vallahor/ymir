@@ -1729,7 +1729,13 @@ fn run_batch_parallel(
                                     t.src.path,
                                     t.src.data,
                                     defs,
-                                    TestBlocks.find(w_arena, t.builtin, tree, t.src.data) catch {
+                                    TestBlocks.find_with_config(
+                                        w_arena,
+                                        if (shared.code_ir) |p| p.import_cfg else null,
+                                        grammars.builtin_grammar(t.builtin).name,
+                                        tree,
+                                        t.src.data,
+                                    ) catch {
                                         shared.oom.store(true, .release);
                                         return;
                                     },
@@ -3436,9 +3442,8 @@ fn is_code_ir_entity(entity: RepoEntity) bool {
     };
 }
 
-/// Lowers one parsed file with the v0 frontend; null: its rows could not be encoded exactly.
-/// The buffer is owned by `plan.gpa`; the extractor rows and the builder tables live in a
-/// scratch arena of this one file.
+/// Lowers one parsed file with the single-pass `lower_ts` frontend; null: its rows could not be
+/// encoded exactly. The buffer is owned by `plan.gpa`; the scratch arena lives for this one file.
 fn code_ir_lower(
     scout: *Scout,
     plan: *CodeIrPlan,
@@ -3459,21 +3464,26 @@ fn code_ir_lower(
         tree,
         grammar.language,
     )) orelse &.{};
-    const input: code_ir.lower_v0.Input = .{
+    const input: code_ir.lower_ts.Input = .{
         .path = src.path,
         .content = src.data,
         .tree = tree,
         .grammar = grammar,
         .builtin = builtin,
         .defs = defs,
-        .tests = try .find(scratch, builtin, tree, src.data),
+        .tests = try TestBlocks.find_with_config(
+            scratch,
+            plan.import_cfg,
+            grammar.name,
+            tree,
+            src.data,
+        ),
         .import_config = plan.import_cfg,
         .grammar_hash = identity.grammar_hash,
         .schema_hash = identity.schema_hash,
         .type_nodes = try plan.highlighter.type_nodes(scratch, grammar, src.data, tree),
     };
-    const legacy = try code_ir.lower_v0.extract_legacy(scratch, input);
-    return code_ir.lower_v0.lower_rows(plan.gpa, scratch, input, legacy) catch |err| switch (err) {
+    return code_ir.lower_ts.lower(plan.gpa, scratch, input) catch |err| switch (err) {
         error.OutOfMemory => |oom| return oom,
         else => return null,
     };
@@ -3829,15 +3839,23 @@ fn code_ir_scan(
         .without_content = without_content,
     };
     const pinned: ?[]const u8 = if (options.pinned) buffer else null;
-    const nodes: ?[]const u32 = if (options.pre_dropped) |pre_dropped| nodes: {
-        const pushdown = options.pushdown;
-        if (pushdown.predicates.len == 0) break :nodes null;
+    const use_nf = (entity == .calls or entity == .refs) and name_filter.active();
+    const use_pd = options.pre_dropped != null and options.pushdown.predicates.len > 0;
+    const nodes: ?[]const u32 = if (use_pd or use_nf) nodes: {
         const tag = entity_tag(entity);
-        const survivors = (try code_ir_pushdown_nodes(arena, view, source, tag, pushdown)) orelse
-            break :nodes null;
-        const total = view.header.zone.counts[@backingInt(tag)];
-        pre_dropped.* = total - @as(u32, @intCast(survivors.len));
-        break :nodes survivors;
+        const pd: CodeIrPushdown = if (use_pd) options.pushdown else .{};
+        const sel = (try code_ir_pushdown_nodes(
+            arena,
+            view,
+            source,
+            tag,
+            if (use_nf) name_filter else .{},
+            pd,
+        )) orelse break :nodes null;
+        if (use_pd) {
+            options.pre_dropped.?.* = sel.pre_count - @as(u32, @intCast(sel.nodes.len));
+        }
+        break :nodes sel.nodes;
     } else null;
     const scan = code_ir_rows(arena, view, source, entity, nodes, pinned) catch |err| switch (err) {
         error.OutOfMemory => |oom| return oom,
@@ -3862,21 +3880,31 @@ const CodeIrPushdown = struct {
     needles: []const []const u8 = &.{},
 };
 
-/// The nodes whose rows can pass `pushdown`; null: check the rows (a source mismatch).
+/// The nodes whose rows can pass `name_filter` and `pushdown`; null: check the rows.
 fn code_ir_pushdown_nodes(
     arena: Allocator,
     view: code_ir.CodeIr.View,
     source: code_ir.materialize.SourceView,
     tag: code_ir.CodeIr.Tag,
+    name_filter: universal.NameFilter,
     pushdown: CodeIrPushdown,
-) Allocator.Error!?[]const u32 {
+) Allocator.Error!?code_ir.query_eval.Selection {
     const query_eval = code_ir.query_eval;
-    if (query_eval.fuse_excludes(view, pushdown.needles)) return &.{};
-    return query_eval.select(arena, view, source, tag, pushdown.predicates, null) catch |err|
-        switch (err) {
-            error.OutOfMemory => |oom| return oom,
-            error.SourceMismatch, error.TooManyPredicates, error.Unsupported => return null,
-        };
+    if (!name_filter.active() and query_eval.fuse_excludes(view, pushdown.needles)) {
+        return .{ .nodes = &.{}, .pre_count = view.header.zone.counts[@backingInt(tag)] };
+    }
+    return query_eval.select_filtered(
+        arena,
+        view,
+        source,
+        tag,
+        name_filter,
+        pushdown.predicates,
+        null,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => |oom| return oom,
+        error.SourceMismatch, error.TooManyPredicates, error.Unsupported => return null,
+    };
 }
 
 /// The view column of a `where` slot of `entity`; null: no column has the row meaning.
@@ -3905,14 +3933,11 @@ fn code_ir_pushdown_of(
     entity: RepoEntity,
     compiled: ?CompiledWhere,
     drop_immediately: bool,
-    name_filter: universal.NameFilter,
     ast_filtered: bool,
 ) Allocator.Error!CodeIrPushdown {
     const query_eval = code_ir.query_eval;
     const cw = compiled orelse return .{};
     if (!drop_immediately or ast_filtered or !is_code_ir_entity(entity)) return .{};
-    // A name filter drops rows before the gate with no count: keep `gate.dropped` exact.
-    if ((entity == .calls or entity == .refs) and name_filter.active()) return .{};
     const tag = entity_tag(entity);
     const predicates = try arena.alloc(query_eval.Predicate, query_eval.PREDICATES_MAX);
     var count: u32 = 0;
@@ -4411,7 +4436,13 @@ fn scan_file(
                 path,
                 data,
                 defs,
-                try .find(arena, task.builtin, tree, data),
+                try TestBlocks.find_with_config(
+                    arena,
+                    context.import_cfg,
+                    grammars.builtin_grammar(task.builtin).name,
+                    tree,
+                    data,
+                ),
             ),
         },
         .calls => blk: {
@@ -6321,7 +6352,8 @@ fn scan_entity(
         for (scan_name_filter.leaves) |lf| leaf_filter_set.putAssumeCapacity(lf, {});
         scan_name_filter.leaf_set = &leaf_filter_set;
     }
-    var scan_import_cfg: ?import_config.ImportConfig = if (entity == .imports or
+    var scan_import_cfg: ?import_config.ImportConfig = if (entity == .symbols or
+        entity == .imports or
         entity == .refs or
         entity == .calls)
         try import_config.ImportConfig.load(scout.io, arena, scout.access_tree(), null)
@@ -6351,7 +6383,6 @@ fn scan_entity(
         entity,
         compiled_where,
         is_aggregate_query,
-        scan_name_filter,
         ast_inside.len > 0 or ast_not_inside.len > 0,
     ) else .{};
     const file_context: FileScanContext = .{

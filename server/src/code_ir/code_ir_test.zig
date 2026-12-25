@@ -1981,3 +1981,44 @@ test "code_ir: fuse_excludes proves an absent def name and keeps a present one" 
     // A binary fuse filter has rare false positives: most absent names are excluded.
     try testing.expect(excluded >= 2);
 }
+
+test "code_ir: select_filtered applies NameFilter before predicates and tracks pre_count" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const count: u32 = 120;
+    const content = try eval_content(arena, count);
+    const source: materialize.SourceView = .{ .path = "eval.zig", .content = content };
+    const buffer = try build_eval_buffer(gpa, content, count, .line_test_callee, true);
+    defer gpa.free(buffer);
+    const view: CodeIr.View = .init(buffer);
+
+    const wanted = [_][]const u8{ "alpha", "gamma" };
+    const nf: universal.NameFilter = .{ .names = &wanted };
+    const preds = [_]query_eval.Predicate{
+        .{ .column = .kind, .op = .eq_str, .str = "use" },
+        .{ .column = .test_block, .op = .eq_bool, .boolean = false },
+    };
+    const sel = try query_eval.select_filtered(arena, view, source, .ref, nf, &preds, null);
+    const full = try materialize.refs(arena, view, source);
+    var expected_pre: u32 = 0;
+    var expected_pass: u32 = 0;
+    for (full) |row| {
+        if (!nf.matches(row.name)) continue;
+        expected_pre += 1;
+        if (row.kind == .use and row.test_block == false) expected_pass += 1;
+    }
+    try testing.expectEqual(expected_pre, sel.pre_count);
+    try testing.expectEqual(expected_pass, @as(u32, @intCast(sel.nodes.len)));
+    try testing.expect(sel.pre_count > sel.nodes.len);
+
+    // Patched .callee must still match NameFilter on call nodes.
+    const patched_wanted = [_][]const u8{"zeta.alpha"};
+    const call_nf: universal.NameFilter = .{ .names = &patched_wanted };
+    var stats: query_eval.Stats = .{};
+    const call_sel = try query_eval.select_filtered(arena, view, source, .call, call_nf, &.{}, &stats);
+    try testing.expectEqual(@as(u32, 1), call_sel.pre_count);
+    try testing.expectEqual(@as(usize, 1), call_sel.nodes.len);
+    try testing.expectEqual(@as(u32, 1), stats.patch_evals);
+}

@@ -10,6 +10,7 @@ const CodeIr = @import("CodeIr.zig");
 const materialize = @import("materialize.zig");
 const binary_fuse = @import("binary_fuse.zig");
 const regex = @import("../regex/regex.zig");
+const universal = @import("../syntax/universal.zig");
 
 const View = CodeIr.View;
 const Tag = CodeIr.Tag;
@@ -293,6 +294,37 @@ fn fill_dict(view: View, predicate: Predicate, bits: []u64, stats: ?*Stats) void
     if (stats) |counters| counters.dict_evals += count;
 }
 
+fn fill_name_filter_dict(
+    view: View,
+    filter: universal.NameFilter,
+    bits: []u64,
+    stats: ?*Stats,
+) void {
+    @memset(bits, 0);
+    const count = string_count(view);
+    for (0..count) |index| {
+        if (!filter.matches(view.string(.of(@intCast(index))))) continue;
+        bits[index >> 6] |= @as(u64, 1) << @intCast(index & 63);
+    }
+    if (stats) |counters| counters.dict_evals += count;
+}
+
+fn name_filter_passes(
+    context: *const materialize.Context,
+    tag: Tag,
+    filter: universal.NameFilter,
+    bits: []const u64,
+    patched: PatchedFields,
+    node: u32,
+    stats: ?*Stats,
+) bool {
+    if (tag == .call and patched.callee and context.patch(node, .callee) != null) {
+        if (stats) |counters| counters.patch_evals += 1;
+        return filter.matches(context.callee(node));
+    }
+    return dict_bit(bits, context.view.names[node]);
+}
+
 /// The check of one predicate on one node, from the columns and the per-file state.
 fn node_passes(
     context: *const materialize.Context,
@@ -347,6 +379,12 @@ fn node_passes(
     }
 }
 
+/// Result of `select_filtered`: surviving nodes and how many passed the name filter first.
+pub const Selection = struct {
+    nodes: []u32,
+    pre_count: u32,
+};
+
 /// The nodes of `tag` whose rows pass every predicate, in the order `materialize` makes the
 /// rows. `scratch` holds the result and the dictionary bits of a large string table.
 pub fn select(
@@ -357,38 +395,63 @@ pub fn select(
     predicates: []const Predicate,
     stats: ?*Stats,
 ) Error![]u32 {
+    return (try select_filtered(scratch, view, source, tag, .{}, predicates, stats)).nodes;
+}
+
+/// As `select`, evaluating an optional call/ref `name_filter` on the string dictionary before
+/// `predicates`. `pre_count` counts nodes passing `name_filter`, matching `filter_cached_scan`.
+pub fn select_filtered(
+    scratch: Allocator,
+    view: View,
+    source: materialize.SourceView,
+    tag: Tag,
+    name_filter: universal.NameFilter,
+    predicates: []const Predicate,
+    stats: ?*Stats,
+) Error!Selection {
     if (predicates.len > PREDICATES_MAX) return error.TooManyPredicates;
     for (predicates) |predicate| {
         if (!supports(tag, predicate)) return error.Unsupported;
     }
+    const use_nf = (tag == .call or tag == .ref) and name_filter.active();
     const context: materialize.Context = try .init(view, source);
     const patched: PatchedFields = .{
         .line = has_patch(view, .line),
         .test_block = has_patch(view, .test_block),
         .callee = has_patch(view, .callee),
     };
+    const total = materialize.count_of(view, tag);
     // With no test info and no patch, test_block is null on every node: one check per file.
-    if (!patched.test_block and !context.test_known) {
+    if (!use_nf and !patched.test_block and !context.test_known) {
         for (predicates) |predicate| {
             if (predicate.column != .test_block) continue;
-            if (!test_block_passes(predicate.op, null, predicate.boolean)) return &.{};
+            if (!test_block_passes(predicate.op, null, predicate.boolean)) {
+                return .{ .nodes = &.{}, .pre_count = total };
+            }
         }
     }
     const strings = string_count(view);
     const words: u32 = (strings + 63) / 64;
-    var string_predicates: u32 = 0;
+    var string_predicates: u32 = if (use_nf) 1 else 0;
     for (predicates) |predicate| {
         if (column_class(predicate.column) == .string and predicate.column != .kind) {
             string_predicates += 1;
         }
     }
-    var stack_words: [PREDICATES_MAX * DICT_STACK_WORDS]u64 = undefined;
+    var stack_words: [(PREDICATES_MAX + 1) * DICT_STACK_WORDS]u64 = undefined;
     const all_bits: []u64 = if (strings <= DICT_STACK_STRINGS_MAX)
         stack_words[0 .. words * string_predicates]
     else
         try scratch.alloc(u64, words * string_predicates);
-    var kernels: [PREDICATES_MAX]Kernel = undefined;
     var used_words: u32 = 0;
+    var nf_bits: []const u64 = &.{};
+    if (use_nf) {
+        const bits = all_bits[used_words..][0..words];
+        used_words += words;
+        fill_name_filter_dict(view, name_filter, bits, stats);
+        nf_bits = bits;
+    }
+    var kernels: [PREDICATES_MAX]Kernel = undefined;
     for (predicates, kernels[0..predicates.len]) |predicate, *kernel| {
         kernel.* = .{ .predicate = predicate };
         switch (predicate.column) {
@@ -403,15 +466,20 @@ pub fn select(
         }
     }
     assert(used_words == all_bits.len);
-    const out = try scratch.alloc(u32, materialize.count_of(view, tag));
+    const out = try scratch.alloc(u32, total);
     var count: u32 = 0;
+    var pre_count: u32 = 0;
     var it: materialize.NodeIterator = .init(view, tag);
     nodes: while (it.next()) |node| {
+        if (use_nf and !name_filter_passes(&context, tag, name_filter, nf_bits, patched, node, stats)) {
+            continue :nodes;
+        }
+        pre_count += 1;
         for (kernels[0..predicates.len]) |*kernel| {
             if (!node_passes(&context, kernel, patched, node, stats)) continue :nodes;
         }
         out[count] = node;
         count += 1;
     }
-    return out[0..count];
+    return .{ .nodes = out[0..count], .pre_count = pre_count };
 }

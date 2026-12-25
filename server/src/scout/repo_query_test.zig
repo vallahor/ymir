@@ -4906,7 +4906,7 @@ const pushdown_cases = [_]PushdownCase{
         \\"name":{"one_of":["Box","beta","alpha"]}},"group":"name",
     ++
         \\"agg":{"n":"count","files":"count_distinct(path)"}}
-    , .pushdown = false },
+    , .pushdown = true },
     .{ .query =
     \\{"from":"symbols","path":"z","where":{"kind":"function","line":{"gt":2}},
     ++
