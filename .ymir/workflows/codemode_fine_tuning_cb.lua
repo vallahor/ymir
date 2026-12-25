@@ -132,7 +132,7 @@ Write the exact, minimal, idiomatic Lua codemode script you would send for EACH 
 local SCORE = [==[
 PHASE 2 SCORING AND TRIAGE (independent; you may read the repo to verify against the REAL runtime). Grade every script from every model against the real runtime rules: correct API shape, zero syntax traps, zero deprecated calls (git.<verb>), zero manual loops where a helper or pushdown exists, zero shell-outs, zero Lua string-conversion global. Per model report four numbers: correctness (pass/fail per task), boilerplate (manual for loops and script bytes), relapses, distinct ambiguities flagged. The canary (sonnet-5-5 low) must score 100%.
 Sort EVERY defect or ambiguity into: Bucket 1 runtime/API fix (preferred, cite file:line), Bucket 2 prompt/snippet fix (one surgical clause), Bucket 3 noise (ignore). Prefer the shorter candidate when correctness ties.
-Call done{} with the score table, the three bucket lists, and a final line exactly: VERDICT: CLEAN (all models 100% and no Bucket 1/2 items) or VERDICT: FINDINGS.]==]
+Call done{status="pass", verdict="approve", summary=...} (scoring itself succeeded; the final line drives routing) with the score table, the three bucket lists, and a final line exactly: VERDICT: CLEAN (all models 100% and no Bucket 1/2 items) or VERDICT: FINDINGS.]==]
 
 local IMPLEMENT = [==[
 PHASE 3 IMPLEMENT (isolated worktree; zig-lang and codemode-style skills are loaded).
@@ -285,9 +285,10 @@ cb.score_task = function(ctx)
 end
 
 cb.route_probe = function(ctx, result, ok)
-  if not ok then return "block" end
+  local v = last_verdict(ctx.prev)
+  if not ok and v ~= "CLEAN" and v ~= "FINDINGS" then return "block" end
   ctx.round = ctx.round + 1
-  if last_verdict(ctx.prev) == "CLEAN" or ctx.round >= ctx.rounds then
+  if v == "CLEAN" or ctx.round >= ctx.rounds then
     if ctx.mode == "probe_only" then return "done" end
     return "implement"
   end
