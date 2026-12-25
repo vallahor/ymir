@@ -68,6 +68,9 @@ const turn_fold = @import("turn_fold.zig");
 const tool_row = @import("tool_row.zig");
 const timeline_layout = @import("timeline_layout.zig");
 const timeline_rail = @import("timeline_rail.zig");
+const inline_diff_comment = @import("inline_diff_comment.zig");
+pub const ChatWidthMode = timeline_layout.ChatWidthMode;
+pub const InlineDiffCommentEvent = inline_diff_comment.CommentEvent;
 const sidebar = @import("../../../layouts/sidebar/sidebar.zig");
 const inline_chip = @import("../composer/inline_chip.zig");
 const mention_chips = @import("../composer/mention_chips.zig");
@@ -1142,6 +1145,18 @@ pub const View = struct {
     mermaid_source: std.hash_map.Auto(BlockKey, bool) = .empty,
     /// Cached measured height for rendered inline Mermaid diagrams.
     mermaid_heights: std.hash_map.Auto(BlockKey, f32) = .empty,
+    /// Cached measured height for structured `Fx2Output` script rows (zero-drift virtualization).
+    fx2_heights: std.hash_map.Auto(u32, f32) = .empty,
+    /// Input hash for `fx2_heights` so steady-state frames do zero measurement work.
+    fx2_heights_key: u64 = 0,
+    /// Monotonic counter bumped when `.script_raw` toggles so `fx2_heights` refreshes immediately.
+    script_raw_epoch: u32 = 0,
+    /// Optional responsive reading column width override (Comfortable/Wide/Full).
+    chat_width_mode: ?timeline_layout.ChatWidthMode = null,
+    /// Inline diff line-range drag selection, pill, and code comment modal (`F-08`).
+    inline_diff_sel: inline_diff_comment.State = .{},
+    /// Collapsible per-file state for multi-file bulk inline diffs (`renderBulkCallDiffs`).
+    bulk_diff_open: std.hash_map.Auto(u64, bool) = .empty,
     /// Self-contained timeline context menu (image chips and text selection).
     ctx_menu: ctx_menu.CtxMenu = .{},
     user_images_heights: std.hash_map.Auto(u32, f32) = .empty,
@@ -1700,6 +1715,8 @@ pub const View = struct {
         view.fence_wrap.deinit(gpa);
         view.mermaid_source.deinit(gpa);
         view.mermaid_heights.deinit(gpa);
+        view.fx2_heights.deinit(gpa);
+        view.bulk_diff_open.deinit(gpa);
         view.code_scrolls.deinit(gpa);
         view.output_scrolls.deinit(gpa);
         view.clear_lua_displays(gpa);
@@ -1773,6 +1790,10 @@ pub const View = struct {
         view.fence_wrap.clearRetainingCapacity();
         view.mermaid_source.clearRetainingCapacity();
         view.mermaid_heights.clearRetainingCapacity();
+        view.fx2_heights.clearRetainingCapacity();
+        view.fx2_heights_key = 0;
+        view.inline_diff_sel.reset();
+        view.bulk_diff_open.clearRetainingCapacity();
         view.code_scrolls.clearRetainingCapacity();
         view.output_scrolls.clearRetainingCapacity();
         view.output_box_count = 0;
@@ -1872,6 +1893,8 @@ pub const View = struct {
         try shift_blocks(bool, gpa, &view.fence_wrap, added);
         try shift_blocks(bool, gpa, &view.mermaid_source, added);
         try shift_blocks(f32, gpa, &view.mermaid_heights, added);
+        try shift_map(u32, f32, gpa, &view.fx2_heights, added);
+        view.fx2_heights_key = 0;
         try shift_blocks(CodeScrollEntry, gpa, &view.code_scrolls, added);
         try view.flush_all_row_flags(gpa, null);
         try view.flush_turn_folds(gpa);
@@ -2611,10 +2634,69 @@ pub const View = struct {
             .output_closed => view.output_closed.toggle(row),
             .output_full => view.output_full.toggle(row),
             .output_wrap => view.output_wrap.toggle(row),
-            .script_raw => view.script_raw.toggle(row),
+            .script_raw => {
+                view.script_raw.toggle(row);
+                view.script_raw_epoch +%= 1;
+            },
         }
         view.flags_toggled.set(row);
         view.check_from = @min(view.check_from, row);
+    }
+
+    /// Sets the Workbench v2 responsive chat width preset (Comfortable/Wide/Full).
+    pub fn set_chat_width_mode(view: *View, mode: ?timeline_layout.ChatWidthMode) void {
+        view.chat_width_mode = mode;
+    }
+
+    /// Cycles the Workbench v2 responsive chat width preset (`F-07.9`, `⌘\`).
+    pub fn cycle_chat_width(view: *View) timeline_layout.ChatWidthMode {
+        const cur: timeline_layout.ChatWidthMode = view.chat_width_mode orelse .comfortable;
+        const next = cur.next();
+        view.chat_width_mode = next;
+        return next;
+    }
+
+    /// Consumes a pending inline diff comment / quote / copy event (Wave 3 `app.zig` hook).
+    pub fn take_inline_diff_comment(view: *View) ?inline_diff_comment.CommentEvent {
+        return view.inline_diff_sel.take_event();
+    }
+
+    /// Pre-measures exact `Fx2Output` heights for every open structured script row before
+    /// virtualized scroll math (`last_top`, `scroll_list_begin`) runs, guaranteeing zero drift.
+    fn sync_fx2_heights(
+        view: *View,
+        gpa: Allocator,
+        timeline: *const Timeline,
+        ctx: *const Context,
+        width: f32,
+        scale: f32,
+    ) Allocator.Error!void {
+        const cells = ctx.metrics.unit == .cell;
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(std.mem.asBytes(&timeline.revision));
+        hasher.update(std.mem.asBytes(&width));
+        hasher.update(std.mem.asBytes(&scale));
+        hasher.update(std.mem.asBytes(&view.script_raw_epoch));
+        const cells_b: u8 = @intFromBool(cells);
+        hasher.update(&.{cells_b});
+        const hkey = hasher.final();
+        if (view.fx2_heights_key == hkey) return;
+        view.fx2_heights_key = hkey;
+        view.fx2_heights.clearRetainingCapacity();
+        if (cells) return;
+        const row_h = rich.MONO_PITCH * scale;
+        const n = timeline.row_count();
+        for (0..n) |i| {
+            const row_idx: u32 = @intCast(i);
+            const row = timeline.row(row_idx);
+            if (!is_script(row)) continue;
+            if (view.script_raw.isSet(row_idx)) continue;
+            if (script_card.output_of(row).len == 0) continue;
+            const parsed = kit.Fx2Output.parse(row.body);
+            if (!parsed.has_structure()) continue;
+            const h = kit.Fx2Output.measure_height(ctx, width, &parsed, row_h);
+            try view.fx2_heights.put(gpa, row_idx, h);
+        }
     }
 
     /// The lines that tall output `row` is scrolled up from its end, at most `hidden`.
@@ -4345,6 +4427,14 @@ pub const View = struct {
             // A closed section has no count: one line of one says that nothing is cut.
             view.cached.items[at].start = 1;
             view.cached.items[at].len = 1;
+            return;
+        }
+        if (layout.pixel_scale > 0 and !view.script_raw.isSet(row.index) and
+            kit.Fx2Output.parse(row.body).has_structure())
+        {
+            view.cached.items[at].start = 1;
+            view.cached.items[at].len = 1;
+            _ = try view.add(gpa, .{ .row = row.index, .kind = .output, .start = 0, .len = 0 });
             return;
         }
         _ = try view.add_output_lines(gpa, row, layout);
@@ -6151,6 +6241,8 @@ pub const DrawOptions = struct {
     width: f32,
     /// Settings > Chat width: the widest column, logical pixels (src/gui/app_state.odin:326).
     column_width: f32 = 736,
+    /// Optional Workbench v2 responsive reading column mode (Comfortable/Wide/Full).
+    chat_width_mode: ?timeline_layout.ChatWidthMode = null,
     /// The prompts that wait to be sent: the Scroll to end pill counts them.
     queued: u32 = 0,
     /// Stop sent the abort and the run has not ended: the working line says so.
@@ -6429,7 +6521,13 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
                 b.before = 6 * scale;
             }
         },
-        .output, .no_output => {
+        .output, .no_output => blk_out: {
+            if (line.kind == .output) if (view.fx2_heights.get(line.row)) |fx2_h| {
+                b.before = 0;
+                b.body = fx2_h;
+                b.after = 0;
+                break :blk_out;
+            };
             const first_out = prev == null or prev.?.row != line.row or
                 (prev.?.kind != .output and prev.?.kind != .no_output);
             const last_out = next == null or next.?.row != line.row or
@@ -6709,7 +6807,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     view.selection.begin(ctx);
     const cells = ctx.metrics.unit == .cell;
     const inset = @min(options.width / 8, if (cells) @as(f32, 1) else ctx.metrics.line * 1.2);
-    const column = options.column_width - 32.0;
+    const active_width_mode = options.chat_width_mode orelse view.chat_width_mode;
+    const column = if (active_width_mode) |mode|
+        mode.max_column_px()
+    else
+        options.column_width - 32.0;
     const max_column: f32 = if (cells) std.math.inf(f32) else column * rich_scale(ctx);
     const vbar_gutter: f32 = if (view.has_vbar) titan.scroll.VerticalBar.gutter_width(ctx) else 0;
     const edge_inset = @max(inset, vbar_gutter);
@@ -6739,8 +6841,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             const is_jump = view.find.go;
             view.find.unfold(view, timeline);
             if (is_jump) if (view.find.target_row.get()) |row| {
-                // The match can be in the code or the output.
-                if (view.disclosure(row) == .summary) view.toggle_script(row, .script_raw);
+                // The match can be in code or output (switch structured fx2 to raw on jump).
+                if (view.disclosure(row) == .summary or view.fx2_heights.contains(row)) {
+                    if (!view.script_raw.isSet(row)) view.toggle_script(row, .script_raw);
+                }
             };
             const bar_rows = Find.bar_rows(ctx);
             if (row_budget <= bar_rows) return;
@@ -6812,6 +6916,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     else if (timed) .incremental_lazy else .incremental_width;
     view.vbar_redo_pending = false;
     try view.build_with(gpa, timeline, layout, build_mode, is_width_redo, pre_resize != null);
+    try view.sync_fx2_heights(gpa, timeline, ctx, width, rich_scale(ctx));
+    view.inline_diff_sel.handle_events(ctx);
+    view.inline_diff_sel.begin_frame_capture();
     if (view.prepended > 0) {
         // The rows put before the first row push the line at the top down by their lines:
         // the list offset moves by as many, so the same row stays at the top.
@@ -8456,6 +8563,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             else => {},
         };
     }
+    if (!cells) try view.inline_diff_sel.draw_overlay(ctx);
 }
 
 /// Floating icon toolbar shown by an assistant-message selection end inside `list`:
@@ -9041,9 +9149,26 @@ fn draw_fence(
     const key: BlockKey = .{ .row = row.index, .start = initial.block_start };
     const scale = rich_scale(ctx);
     const pad_x = rich.FENCE_PAD_X * scale;
-    const view_w = @max(width - 2 * pad_x, 0);
-    const cell_w = ctx.text_advance(.mono, " ");
     const of_script = initial.input and is_script(row);
+    const has_lang = !of_script and initial.kind == .language and
+        view_part_of(view, initial, row).len > 0;
+    var code_line_count: u32 = 0;
+    if (has_lang) {
+        var cscan = first;
+        while (cscan < end) : (cscan += 1) {
+            const sl = view.line_at(cscan);
+            if (cscan != first and (sl.kind != .code or sl.row != row.index or
+                sl.block_start != key.start)) break;
+            if (sl.kind == .code and sl.piece_start == 0) code_line_count += 1;
+        }
+    }
+    const gutter_w: f32 = if (has_lang and code_line_count > 0)
+        kit.Markdown.code_gutter_width(ctx, code_line_count)
+    else
+        0;
+    const left_pad: f32 = if (gutter_w > 0) gutter_w + ctx.metrics.gap(.sm) else pad_x;
+    const view_w = @max(width - left_pad - pad_x, 0);
+    const cell_w = ctx.text_advance(.mono, " ");
     const wrapped = if (of_script)
         view.out_wraps(row.index, true)
     else
@@ -9188,13 +9313,30 @@ fn draw_fence(
         try vertical_gap(ctx, @src(), i, inset);
         var lane_open = elements.open(ctx);
         var lane_box = div().with_id(lane).w(.grow).h(.{ .fixed = height - inset });
+        if (gutter_w > 0) lane_box = lane_box.items_center();
         // The failed statement: a fill over the width of the box, and a bar at its left edge, so
         // that color is not the only sign.
         if (failed != null and failed.?.has_line(line.start, line.start + line.len)) {
             const bar = div().w(.{ .fixed = mark_w }).h(.grow).bg(.danger);
             lane_box = lane_box.bg(.diff_remove).child(bar).child(kit.Gap.w(pad_x - mark_w));
-        } else lane_box = lane_box.child(kit.Gap.w(pad_x));
+        } else if (gutter_w == 0) {
+            lane_box = lane_box.child(kit.Gap.w(pad_x));
+        }
         const lane_tree = try lane_open.begin_and_close(ctx, lane_box);
+        if (gutter_w > 0) {
+            if (line.piece_start == 0) {
+                var ln_no: u32 = 0;
+                var lscan = first;
+                while (lscan <= i) : (lscan += 1) {
+                    const sl = view.line_at(lscan);
+                    if (sl.kind == .code and sl.piece_start == 0) ln_no += 1;
+                }
+                try kit.Markdown.draw_code_gutter(ctx, @max(1, ln_no), gutter_w);
+            } else {
+                try kit.Gap.put_w(ctx, @src(), gutter_w);
+            }
+            try kit.Gap.put_w(ctx, @src(), ctx.metrics.gap(.sm));
+        }
         {
             const piece = clip(piece_of(view_part_of(view, line, row), line));
             const source = line_source(line);
@@ -9218,7 +9360,7 @@ fn draw_fence(
                         .end = line.start + line.piece_start + @as(u32, @intCast(piece.len)),
                         .role = .mono,
                         .clipped_code = true,
-                        .left_inset = pad_x,
+                        .left_inset = left_pad,
                         .scroll_x = eff_scroll,
                         .view_width = view_w,
                         .content_width = line_w,
@@ -9252,7 +9394,7 @@ fn draw_fence(
                         },
                         .end = line.start + line.piece_start + @as(u32, @intCast(piece.len)),
                         .role = .mono,
-                        .left_inset = pad_x + hang,
+                        .left_inset = left_pad + hang,
                     });
                 }
                 try draw_fence_code(
@@ -9632,10 +9774,12 @@ fn draw_inline_diff_box(
     defer diff_scope.end(ctx);
 
     // Header bar: [lang] @@ hunk / path     Open in Diff ↗
-    {
+    // Zero-drift invariant: only draw the header when lines `first..hdr_end` actually belong to the
+    // header (`hdr_end > first`); never borrow `band(first).body` and then draw `first` again!
+    if (hdr_end > first) {
         var hdr_h: f32 = 0;
         var h_idx = first;
-        while (h_idx < @max(hdr_end, first + 1)) : (h_idx += 1) {
+        while (h_idx < hdr_end) : (h_idx += 1) {
             hdr_h += band(view, ctx, h_idx).body;
         }
         const hdr_open = elements.open(ctx);
@@ -9681,10 +9825,21 @@ fn draw_inline_diff_box(
     var new_ln = init_nums.new;
     const gutter_w = ctx.text_advance(.mono, "00000") + @as(f32, @floatFromInt(ctx.metrics.space(.sm)));
     var i = hdr_end;
+    var active_path = file_path;
     while (i < run_end) : (i += 1) {
         const ln = view.line_at(i);
         const text = clip(view_part_of(view, ln, row));
         const row_h = band(view, ctx, i).body;
+        if (ln.kind == .patch_path) {
+            active_path = text;
+            var ptree = elements.open(ctx);
+            defer ptree.close();
+            try ptree.lower(ctx, div().at(@src()).key(i).flex_row().w(.grow).h(.{ .fixed = row_h })
+                .px(.sm).items_center().bg(.bubble).fill_override(tokens.surface_2)
+                .child(elements.text(text).text_role(.mono).text_color(.strong)
+                .whitespace_nowrap()));
+            continue;
+        }
         if (ln.kind == .diff_meta) {
             if (std.mem.startsWith(u8, text, "@@")) {
                 const parsed = parse_hunk_lines(text);
@@ -9693,19 +9848,9 @@ fn draw_inline_diff_box(
             }
             var mtree = elements.open(ctx);
             defer mtree.close();
-            try mtree.lower(ctx, div().at(@src()).key(i).w(.grow).h(.{ .fixed = row_h }).px(.sm).items_center()
-                .bg(.bubble).fill_override(tokens.surface_2)
+            try mtree.lower(ctx, div().at(@src()).key(i).flex_row().w(.grow).h(.{ .fixed = row_h })
+                .px(.sm).items_center().bg(.bubble).fill_override(tokens.surface_2)
                 .child(elements.text(text).text_role(.mono).text_color(.faint_text)
-                .whitespace_nowrap()));
-            continue;
-        }
-        if (ln.kind == .patch_path) {
-            file_path = text;
-            var ptree = elements.open(ctx);
-            defer ptree.close();
-            try ptree.lower(ctx, div().at(@src()).key(i).w(.grow).h(.{ .fixed = row_h }).px(.sm).items_center()
-                .bg(.bubble).fill_override(tokens.surface_2)
-                .child(elements.text(text).text_role(.mono).text_color(.strong)
                 .whitespace_nowrap()));
             continue;
         }
@@ -9737,10 +9882,33 @@ fn draw_inline_diff_box(
             .diff_remove => .danger,
             else => .faint_text,
         };
+        const line_id = try ctx.make_id(@src(), .{ .number = i });
+        const gutter_id = try ctx.make_id(@src(), .{ .number = i });
+        const gutter_hit = try titan.element.interact(ctx, @src(), gutter_id, .{ .tab = null });
+        if (gutter_hit.pressed) {
+            view.inline_diff_sel.begin_drag(first, active_path, i, ln_num);
+            ctx.refresh(@src());
+        } else if (gutter_hit.hovered and view.inline_diff_sel.dragging) {
+            view.inline_diff_sel.extend_drag(first, i, ln_num);
+            ctx.refresh(@src());
+        }
+        const is_sel = view.inline_diff_sel.contains(first, i);
+        const from: u32 = if (text.len > 0 and (text[0] == '+' or text[0] == '-' or text[0] == ' '))
+            1
+        else
+            0;
+        if (is_sel) {
+            view.inline_diff_sel.capture_line(text[from..], ctx.box_of(line_id));
+        }
+
         const row_open = elements.open(ctx);
-        var line_div = div().at(@src()).key(i).flex_row().w(.grow).h(.{ .fixed = row_h })
+        var line_div = div().with_id(line_id).flex_row().w(.grow).h(.{ .fixed = row_h })
             .items_center().overflow_x_hidden().gap(.sm);
-        if (row_bg != .none) line_div = line_div.bg(row_bg);
+        if (is_sel) {
+            line_div = line_div.bg(.text_selection).fill_override(tokens.diff_sel_bg);
+        } else if (row_bg != .none) {
+            line_div = line_div.bg(row_bg);
+        }
         const line_scope = try row_open.begin_and_close(ctx, line_div);
         defer line_scope.end(ctx);
 
@@ -9748,18 +9916,20 @@ fn draw_inline_diff_box(
         const num_txt = std.mem.print(&num_buf, "{d}", .{ln_num}) catch "";
         var gtree = elements.open(ctx);
         defer gtree.close();
-        try gtree.lower(ctx, div().at(@src()).w(.{ .fixed = gutter_w }).h(.grow).px(.xs)
+        if (is_sel) {
+            try gtree.lower(ctx, kit.ScriptCard.selection_bar(tokens.diff_sel_bar));
+        }
+        try gtree.lower(ctx, div().with_id(gutter_id).hit(gutter_hit)
+            .semantic(.button).accessible_label("Select diff line")
+            .w(.{ .fixed = if (is_sel) @max(1, gutter_w - 3) else gutter_w }).h(.grow).px(.xs)
             .justify_end().items_center()
             .border(.thin).border_color(.border).border_override(tokens.border_soft)
             .border_sides(.{ .top = false, .left = false, .right = true, .bottom = false })
             .overlay_border()
-            .child(elements.text(num_txt).text_role(.mono).text_color(ln_color)
+            .child(elements.text(num_txt).text_role(.mono)
+            .text_color(if (is_sel) .accent_text else ln_color)
             .whitespace_nowrap()));
 
-        const from: u32 = if (text.len > 0 and (text[0] == '+' or text[0] == '-' or text[0] == ' '))
-            1
-        else
-            0;
         const spans = code_of(view, ln, row);
         if (spans.len == 0) {
             if (from < text.len) {
@@ -12505,7 +12675,24 @@ fn draw_line(
                 .subagent_end => .circle_check,
                 .subagent_failed => .circle_x,
             };
-            const notice_icon = icon_text(icon).icon_size(.small).text_color(.faint_text);
+            const pixels = ctx.metrics.unit == .pixel;
+            const tokens = titan.themes.tokens_of(&ctx.options.theme);
+            const is_card_notice = pixels and (parsed.kind == .subagent_end or
+                parsed.kind == .subagent_failed or parsed.kind == .message);
+            const accent_tok: ColorToken = switch (parsed.kind) {
+                .subagent_end => .success,
+                .subagent_failed => .danger,
+                .message => .accent_text,
+                else => .faint_text,
+            };
+            const accent_rgba = switch (parsed.kind) {
+                .subagent_end => tokens.success,
+                .subagent_failed => tokens.danger,
+                .message => tokens.accent,
+                else => tokens.border,
+            };
+            const notice_icon = icon_text(icon).icon_size(.small)
+                .text_color(if (is_card_notice) accent_tok else .faint_text);
             // reference: src/gui/app_notices.odin:51-53 and 61 (the time at the end; the header
             // ellipsized in the body's width)
             var stamped: [256 + NOTICE_TIME_BYTES]u8 = undefined;
@@ -12515,9 +12702,24 @@ fn draw_line(
             var fit_buffer: [256 + NOTICE_TIME_BYTES]u8 = undefined;
             const shown = sidebar.fit_text(ctx, .small, header, header_width, &fit_buffer);
             const key = (@as(u64, row.index) << 32) | line.start;
-            try tree.lower(ctx, div().key(key).tag("auto_notice").w(.grow).items_center()
-                .child(div().w(.{ .fixed = notice_indent(rich_scale(ctx)) }).child(notice_icon))
-                .child(small_text(elements.text(clip(shown)), .faint)));
+            var nrow = div().key(key).tag("auto_notice").w(.grow).h(.grow).items_center();
+            if (is_card_notice) {
+                nrow = nrow.rounded(.inner).bg(.bubble).fill_override(tokens.surface_2)
+                    .border(.thin).border_color(.border).border_override(tokens.border)
+                    .overlay_border();
+            }
+            var lead = div().w(.{ .fixed = notice_indent(rich_scale(ctx)) })
+                .h(.grow).items_center();
+            if (is_card_notice) {
+                lead = lead
+                    .child(kit.SubagentEventCard.accent_strip(accent_rgba))
+                    .child(kit.Gap.w(ctx.metrics.gap(.xs)));
+            }
+            lead = lead.child(notice_icon);
+            nrow = nrow
+                .child(lead)
+                .child(small_text(elements.text(clip(shown)), .faint));
+            try tree.lower(ctx, nrow);
         },
         .auto_notice_body => {
             var hbuf: [256]u8 = undefined;
@@ -13233,14 +13435,46 @@ fn draw_line(
             var plain_buf: [LINE_BYTES_MAX]u8 = undefined;
             const piece = piece_of(part, line);
             const shown = ask.plain_slice(piece, &plain_buf);
-            try tree.lower(ctx, muted_text(clip(shown)).tag("ask_pair_question"));
+            if (ctx.metrics.unit == .pixel) {
+                const tokens = titan.themes.tokens_of(&ctx.options.theme);
+                try tree.lower(ctx, div().w(.grow).h(.grow).px(.sm).items_center()
+                    .bg(.bubble).fill_override(tokens.surface_2)
+                    .border(.thin).border_color(.border).border_override(tokens.border_soft)
+                    .border_sides(.{ .top = true, .left = true, .right = true, .bottom = false })
+                    .overlay_border()
+                    .child(muted_text(clip(shown)).tag("ask_pair_question")));
+            } else {
+                try tree.lower(ctx, muted_text(clip(shown)).tag("ask_pair_question"));
+            }
         },
         .ask_answer => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
-            try app_file.blank(ctx, @src(), "  ");
             const piece = piece_of(part, line);
-            const answer = elements.text(clip(piece)).tag("ask_pair_answer").text_color(.text);
-            try tree.lower(ctx, answer.whitespace_nowrap());
+            if (ctx.metrics.unit == .pixel) {
+                const tokens = titan.themes.tokens_of(&ctx.options.theme);
+                const delegated = std.mem.indexOf(u8, piece, "You decide") != null;
+                const pill_bg = if (delegated) tokens.badge_warn_bg else tokens.badge_success_bg;
+                const pill_border = if (delegated)
+                    tokens.badge_warn_border
+                else
+                    tokens.badge_success_border;
+                const pill_fg: ColorToken = if (delegated) .tool else .success;
+                try tree.lower(ctx, div().w(.grow).h(.grow).px(.sm).items_center()
+                    .bg(.surface).fill_override(tokens.surface)
+                    .border(.thin).border_color(.border).border_override(tokens.border_soft)
+                    .border_sides(.{ .top = false, .left = true, .right = true, .bottom = true })
+                    .overlay_border()
+                    .child(div().px(.sm).rounded(.inner).items_center()
+                    .bg(.hover).fill_override(pill_bg)
+                    .border(.thin).border_color(pill_fg).border_override(pill_border)
+                    .overlay_border()
+                    .child(elements.text(clip(piece)).tag("ask_pair_answer")
+                    .text_role(.mono).text_color(pill_fg).whitespace_nowrap())));
+            } else {
+                try app_file.blank(ctx, @src(), "  ");
+                const answer = elements.text(clip(piece)).tag("ask_pair_answer").text_color(.text);
+                try tree.lower(ctx, answer.whitespace_nowrap());
+            }
         },
         // reference: src/gui/app_tools.odin:732-741, src/i18n/i18n.odin:817
         .no_output => {
@@ -13622,20 +13856,25 @@ fn draw_card(
                     .text_color(.muted).whitespace_nowrap()
             else
                 file_icon_of(node.name);
-            try tree.lower(ctx, div().with_id(node_id).hit(hit).tag("turn_card_row")
+            var row_el = div().with_id(node_id).hit(hit).tag("turn_card_row")
                 .semantic(.button).w(.grow).h(.{ .fixed = height }).items_center()
                 .bg(if (hit.hovered) .hover else .none).rounded(.inner)
                 .child(kit.Gap.w(if (pixels) (12 + 16 * depth) * scale else 1 + 2 * depth))
                 .child(mark)
                 .child(kit.Gap.w(if (pixels) 6 * scale else 1))
                 .child(elements.text(node.name).text_role(.small)
-                    .text_color(if (node.is_dir) .text else .muted).whitespace_nowrap())
+                    .text_color(if (node.is_dir) .text else .strong).whitespace_nowrap())
                 .child(div().w(.grow).h(.grow))
-                .child(kit.DiffStat.new(node.add, node.del, if (pixels) 6 * scale else 1))
-                .child(kit.Gap.w(if (pixels)
+                .child(kit.DiffStat.new(node.add, node.del, if (pixels) 6 * scale else 1));
+            if (pixels and !node.is_dir and (node.add > 0 or node.del > 0)) {
+                row_el = row_el.child(kit.Gap.w(ctx.metrics.gap(.sm)))
+                    .child(kit.FileSummaryCard.minibar(ctx, node.add, node.del));
+            }
+            row_el = row_el.child(kit.Gap.w(if (pixels)
                 ctx.metrics.gap(.sm) + kit.Chevron.icon_of(false).side(&ctx.metrics)
             else
-                1)));
+                1));
+            try tree.lower(ctx, row_el);
         }
         if (hit.fired()) {
             if (node.is_dir) {

@@ -1,0 +1,63 @@
+# Workbench v2 Lane 1C visual audit + #15352 scroll-bottom regression check:
+# User bubble + Thought + 2x Codemode (bulk multi-file diff & structured fx2 output) +
+# Subagent completion notice + FileSummaryCard + Enhanced Code Block +
+# Final user bubble bottom-visibility check + Canonical AskCard (choice + number).
+include lib/start_turn.txt
+density 1
+size 1400 1000
+call start_turn "Port Workbench v2 timeline cards and AskCard"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Inspecting Titan L3 cards, Fx2Output height alignment, inline diffs, and AskCard variations."},{"type":"toolCall","id":"cm1","name":"codemode","arguments":{"code":"-- Batch edit two files and run check_clients\nlocal e1 = edit{path=\"ui/ymui/titan/components.zig\", find=\"Fx2Output\", with=\"Fx2Output + cards\", expect=1}\nlocal e2 = edit{path=\"ui/app/pages/chat/ask/ask_card.zig\", find=\"accent\", with=\"success\", expect=1}\nlocal c = check{paths={\"ui/ymui/titan\", \"ui/app/pages/chat/ask\"}}\nreturn {ok=c.ok, edits=2, check_ms=115}"}},{"type":"toolCall","id":"cm2","name":"codemode","arguments":{"code":"-- Second structured codemode turn to stress scroll-bottom zero-drift math\nlocal t = run{cmd={\"zig\",\"build\",\"test_ymui\"}}\nreturn {ok=t.ok, passed=839, failed=0, elapsed_ms=420}"}}],"timestamp":1761700003000}}
+agent {"type":"tool_execution_start","toolCallId":"cm1","toolName":"codemode","args":{"code":"-- Batch edit two files and run check_clients\nlocal e1 = edit{path=\"ui/ymui/titan/components.zig\", find=\"Fx2Output\", with=\"Fx2Output + cards\", expect=1}\nlocal e2 = edit{path=\"ui/app/pages/chat/ask/ask_card.zig\", find=\"accent\", with=\"success\", expect=1}\nlocal c = check{paths={\"ui/ymui/titan\", \"ui/app/pages/chat/ask\"}}\nreturn {ok=c.ok, edits=2, check_ms=115}"}}
+agent {"type":"tool_execution_start","toolCallId":"cm1/1","parentToolCallId":"cm1","toolName":"edit","args":{"path":"ui/ymui/titan/components.zig"}}
+agent {"type":"tool_execution_end","toolCallId":"cm1/1","parentToolCallId":"cm1","toolName":"edit","result":{"content":[{"type":"text","text":"ok"}],"details":{"patch":"@@ -45,2 +45,5 @@ pub const ScriptCard\n pub const ScriptCard = @import(\"content/script_card.zig\");\n pub const Fx2Output = @import(\"content/fx2_output.zig\");\n+pub const SubagentEventCard = @import(\"content/subagent_event_card.zig\");\n+pub const AgentInboxCard = @import(\"content/agent_inbox_card.zig\");\n+pub const FileSummaryCard = @import(\"content/file_summary_card.zig\");"}},"isError":false}
+agent {"type":"tool_execution_start","toolCallId":"cm1/2","parentToolCallId":"cm1","toolName":"edit","args":{"path":"ui/app/pages/chat/ask/ask_card.zig"}}
+agent {"type":"tool_execution_end","toolCallId":"cm1/2","parentToolCallId":"cm1","toolName":"edit","result":{"content":[{"type":"text","text":"ok"}],"details":{"patch":"@@ -1780,3 +1780,3 @@ fn draw_option\n             try titan.Badge.draw(ctx, @src(), TEXT_RECOMMENDED, .{\n                 .key = row_key,\n-                .tone = .accent,\n+                .tone = .success,\n             });"}},"isError":false}
+agent {"type":"tool_execution_end","toolCallId":"cm1","toolName":"codemode","result":{"content":[{"type":"text","text":"ok: true\nedits: 2\ncheck_ms: 115\ntrace[2]{line,call,outcome,effect:raw}:\n  1,edit ui/ymui/titan/components.zig,ok,+3 -0\n  2,edit ui/app/pages/chat/ask/ask_card.zig,ok,+1 -1\nnet: 2 files +4 -1: ui/ymui/titan/components.zig +3 -0, ui/app/pages/chat/ask/ask_card.zig +1 -1\nverified: zig build check_clients -Dui=both (0 errors)"}]},"isError":false}
+agent {"type":"tool_execution_start","toolCallId":"cm2","toolName":"codemode","args":{"code":"-- Second structured codemode turn to stress scroll-bottom zero-drift math\nlocal t = run{cmd={\"zig\",\"build\",\"test_ymui\"}}\nreturn {ok=t.ok, passed=839, failed=0, elapsed_ms=420}"}}
+agent {"type":"tool_execution_end","toolCallId":"cm2","toolName":"codemode","result":{"content":[{"type":"text","text":"ok: true\npassed: 839\nfailed: 0\nelapsed_ms: 420\ntrace[1]{line,call,outcome,effect:raw}:\n  1,run zig build test_ymui,ok,839/839 passed\nverified: test_ymui clean"}]},"isError":false}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700005000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Implemented the Workbench v2 timeline cards and zero-drift `Fx2Output` measurement:\n\n```zig\npub fn measure_height(ctx: *const Context, width: f32, parsed: *const Parsed, row_height: f32) f32 {\n    return @max(total, row_height);\n}\n```\n\nAll cards share calm Targino tokens."}],"timestamp":1761700006000}}
+call end_turn
+# Expand turn work and codemode card, verify Enhanced Code Block + FileSummaryCard + bulk diff + structured fx2
+expect "zig"
+expect "2 changed files"
+expect "Open diff"
+click "Show Work"
+wait "Edit 2 files"
+click "Edit 2 files"
+wheel "All cards share calm Targino tokens." 12 0
+wait "Executed calls (2)"
+expect "Output"
+expect "Structured"
+expect "Raw fx2"
+expect "Open in Diff ↗"
+shot build/headless-shots/wbv2_1c_timeline.png 240 40 940 920
+# Send a subagent completion notice + final user bubble and verify bottom scroll leaves it completely unclipped (#15352)
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"[ymir_subagent completed] **reviewer** (runId `yw_rev1`)\nPassed 839 ymui tests and diff lint with zero findings."}],"timestamp":1761700008000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"[ymir_subagent completed] **reviewer** (runId `yw_rev1`)\nPassed 839 ymui tests and diff lint with zero findings."}],"timestamp":1761700008000}}
+call end_turn
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"FINAL_BOTTOM_BUBBLE_CHECK"}],"timestamp":1761700009000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"FINAL_BOTTOM_BUBBLE_CHECK"}],"timestamp":1761700009000}}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700010000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"a1","name":"ask_user","arguments":{"questions":[{"question":"Pick diff strategy"}]}}],"timestamp":1761700010000}}
+agent {"type":"tool_execution_start","toolCallId":"a1","toolName":"ask_user","args":{"questions":[{"question":"How should altered lines (~) be computed?"},{"question":"Debounce delay (ms)?"}]}}
+wait "FINAL_BOTTOM_BUBBLE_CHECK"
+dump
+shot build/headless-shots/wbv2_1c_bottom.png 240 40 940 920
+# Trigger AskCard with Choice+Preview+Recommended (Q1) and Number+Stepper+Presets (Q2)
+agent {"type":"extension_ui_request","id":"ask_v2","method":"select","options":[],"title":"ymir.ask_user {\"questions\":[{\"question\":\"How should altered lines (~) be computed?\",\"header\":\"Diff Strategy\",\"why\":\"Pairing modified lines avoids double-counting -1 +1 churn.\",\"options\":[{\"label\":\"Unified Titan L3 DiffStat\",\"description\":\"Shares one tri-stat component across Diff, Git, and FileSummary.\",\"recommended\":true,\"preview\":\"- try DiffStat.draw(ctx, add, del);\\n+ try DiffStat.draw_tri(ctx, add, mod, del);\"},{\"label\":\"Lazy client pairing\",\"description\":\"Pairs adjacent del+add lines inside the client only.\"}],\"multi\":false,\"allow_other\":true},{\"question\":\"Hover debounce delay before popover opens?\",\"header\":\"Popover Delay\",\"kind\":\"number\",\"input\":\"both\",\"min\":0,\"max\":600,\"step\":50,\"default\":200,\"unit\":\"ms\",\"presets\":[100,200,350,500]}]}"}
+wait "Diff Strategy"
+expect "Recommended"
+expect "Unified Titan L3 DiffStat"
+shot build/headless-shots/wbv2_1c_ask_choice.png 240 420 920 560
+type "1"
+wait "Popover Delay"
+expect "200"
+shot build/headless-shots/wbv2_1c_ask_number.png 240 420 920 560
+key enter
+agent-expect extension_ui_response 3000
+agent {"type":"tool_execution_end","toolCallId":"a1","toolName":"ask_user","result":{"content":[{"type":"text","text":"Diff Strategy: Unified Titan L3 DiffStat\nPopover Delay: 200 ms"}]},"isError":false}
+call end_turn

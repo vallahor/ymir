@@ -1016,12 +1016,26 @@ pub fn draw_fence_header(
     }
 
     const lane_open = elements.open(ctx);
-    const lane_box = div().with_id(lane).w(.grow).h(.{ .fixed = height })
+    const has_meta = icon != .default or label_text.len > 0;
+    const pixels = ctx.metrics.unit == .pixel;
+    var lane_box = div().with_id(lane).w(.grow).h(.{ .fixed = height })
         .items_center().child(Gap.w(pad_x));
+    if (pixels and has_meta) {
+        const tokens = themes.tokens_of(&ctx.options.theme);
+        lane_box = lane_box.bg(.bubble).fill_override(tokens.surface_2)
+            .border(.thin).border_color(.border).border_override(tokens.border_soft)
+            .border_sides(.{ .top = false, .left = false, .right = false, .bottom = true })
+            .overlay_border();
+    }
     if (icon != .default) {
         _ = lane_box.child(file_icon(icon));
+        if (label_text.len > 0) {
+            _ = lane_box.child(Gap.w(ctx.metrics.gap(.xs)));
+            _ = lane_box.child(elements.text(label_text).text_role(.mono).text_color(.muted)
+                .whitespace_nowrap());
+        }
     } else if (label_text.len > 0) {
-        _ = lane_box.child(elements.text(label_text).text_role(.small).text_color(.muted)
+        _ = lane_box.child(elements.text(label_text).text_role(.mono).text_color(.muted)
             .whitespace_nowrap());
     }
     if (btns.show_wrap or btns.show_run or btns.show_copy) {
@@ -1063,6 +1077,34 @@ pub fn draw_fence_header(
     }
     try Gap.put_w(ctx, @src(), pad_x);
     return action;
+}
+
+/// Width of the right-aligned line-number gutter for an enhanced code block (`HTML 3590-3880`).
+pub fn code_gutter_width(ctx: *const Context, total_lines: u32) f32 {
+    if (ctx.metrics.unit != .pixel) return 0;
+    var digits: u32 = 1;
+    var n: u32 = @max(1, total_lines);
+    while (n >= 10) : (n /= 10) digits += 1;
+    const chars: f32 = @floatFromInt(@max(@as(u32, 2), digits));
+    return chars * ctx.text_advance(.mono, "0") + @as(f32, @floatFromInt(ctx.metrics.space(.md)));
+}
+
+/// Draws a single line-number gutter cell in `diff_ln_color` (`.line_number`) with a quiet right
+/// divider (`border_soft`).
+pub fn draw_code_gutter(ctx: *Context, line_number: u32, width: f32) Error!void {
+    if (width <= 0) return;
+    const tokens = themes.tokens_of(&ctx.options.theme);
+    var num_buf: [16]u8 = undefined;
+    const num_txt = std.mem.print(&num_buf, "{d}", .{line_number}) catch "";
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().at(@src()).w(.{ .fixed = width }).h(.grow).px(.xs)
+        .justify_end().items_center()
+        .border(.thin).border_color(.border).border_override(tokens.border_soft)
+        .border_sides(.{ .top = false, .left = false, .right = true, .bottom = false })
+        .overlay_border()
+        .child(elements.text(num_txt).text_role(.mono).text_color(.line_number)
+        .whitespace_nowrap()));
 }
 
 /// Draws a floating 1px grid rule inside a table card.
@@ -1539,13 +1581,20 @@ fn draw_standalone_fence(
     }
     const line_h = ctx.text_size(.mono, "x").height + ctx.metrics.gap(.xs);
     const is_diff = std.ascii.eqlIgnoreCase(lang, "diff");
+    const gutter_w: f32 = if (lang.len > 0) code_gutter_width(ctx, code_count) else 0;
     for (code_lines[0..code_count], 0..) |ln, i| {
         const lane_key = (@as(u64, block_idx) << 16) | (i + 1);
         const lane_id = try ctx.make_id(@src(), .{ .number = lane_key });
         const lane_tree = try elements.open(ctx).begin_and_close(
             ctx,
-            div().with_id(lane_id).w(.grow).h(.{ .fixed = line_h }).child(Gap.w(pad_x)),
+            div().with_id(lane_id).w(.grow).h(.{ .fixed = line_h }).items_center(),
         );
+        if (gutter_w > 0) {
+            try draw_code_gutter(ctx, @intCast(i + 1), gutter_w);
+            try Gap.put_w(ctx, @src(), ctx.metrics.gap(.sm));
+        } else {
+            try Gap.put_w(ctx, @src(), pad_x);
+        }
         const raw = lines.bytes(ln);
         const line_color: ColorToken = if (is_diff and raw.len > 0) switch (raw[0]) {
             '+' => .success,
@@ -3084,7 +3133,22 @@ pub const Document = struct {
         const key = initial.block_start;
         const scale = rich_scale(ctx);
         const pad_x = rich.FENCE_PAD_X * scale;
-        const view_w = @max(width - 2 * pad_x, 0);
+        const has_lang = initial.kind == .language and doc.line_bytes(initial).len > 0;
+        var code_line_count: u32 = 0;
+        if (has_lang) {
+            var cscan = first;
+            while (cscan < end) : (cscan += 1) {
+                const sl = doc.lines.items[cscan];
+                if (cscan != first and (sl.kind != .code or sl.block_start != key)) break;
+                if (sl.kind == .code and sl.piece_start == 0) code_line_count += 1;
+            }
+        }
+        const gutter_w: f32 = if (has_lang and code_line_count > 0)
+            code_gutter_width(ctx, code_line_count)
+        else
+            0;
+        const left_pad: f32 = if (gutter_w > 0) gutter_w + ctx.metrics.gap(.sm) else pad_x;
+        const view_w = @max(width - left_pad - pad_x, 0);
         const cell_w = ctx.text_advance(.mono, " ");
         const wrapped = doc.fence_wraps(key, wrap_lines);
         const card = try ctx.make_id(@src(), .{ .number = first });
@@ -3127,6 +3191,7 @@ pub const Document = struct {
         }
 
         var i = first;
+        var src_line_no: u32 = 0;
         while (i < end) : (i += 1) {
             const line = doc.lines.items[i];
             if (i != first and (line.kind != .code or line.block_start != key)) break;
@@ -3163,10 +3228,21 @@ pub const Document = struct {
                 }
                 continue;
             }
+            if (line.piece_start == 0) src_line_no += 1;
             const lane_tree = try elements.open(ctx).begin_and_close(
                 ctx,
-                div().with_id(lane).w(.grow).h(.{ .fixed = height }).child(Gap.w(pad_x)),
+                div().with_id(lane).w(.grow).h(.{ .fixed = height }).items_center(),
             );
+            if (gutter_w > 0) {
+                if (line.piece_start == 0) {
+                    try draw_code_gutter(ctx, src_line_no, gutter_w);
+                } else {
+                    try Gap.put_w(ctx, @src(), gutter_w);
+                }
+                try Gap.put_w(ctx, @src(), ctx.metrics.gap(.sm));
+            } else {
+                try Gap.put_w(ctx, @src(), pad_x);
+            }
             const raw_part = doc.line_bytes(line)[line.piece_start..line.piece_end];
             const piece = markdown.clip_utf8(raw_part, LINE_BYTES_MAX);
             if (!wrapped) {
@@ -3178,7 +3254,7 @@ pub const Document = struct {
                         .start = line.start + line.piece_start,
                         .end = line.start + line.piece_start + @as(u32, @intCast(piece.len)),
                         .role = .mono,
-                        .left_inset = pad_x,
+                        .left_inset = left_pad,
                         .scroll_x = scroll.offset,
                         .clipped_code = true,
                     });
@@ -3199,7 +3275,7 @@ pub const Document = struct {
                         .start = line.start + line.piece_start,
                         .end = line.start + line.piece_start + @as(u32, @intCast(piece.len)),
                         .role = .mono,
-                        .left_inset = pad_x,
+                        .left_inset = left_pad,
                     });
                 }
                 try draw_code_line(

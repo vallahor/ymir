@@ -67,7 +67,13 @@ fn lower(ctx: *Context, window: *Window, id: id_file.Id, node: Element) Error!vo
     if (picked) {
         look.look.fill = .text;
         look.look.text = .surface;
-        look.border = .none;
+        look.border = if (pixel) .thin else .none;
+        if (pixel) {
+            const sem = themes.tokens_of(&ctx.options.theme);
+            look.fill_override = sem.btn_primary_kbd_bg;
+            border_override = sem.btn_primary_kbd_border;
+            ink_override = sem.btn_primary_kbd_fg;
+        }
     } else if (on_primary) {
         look.look.fill = .accent_active;
         look.look.text = .accent_ink;
@@ -86,7 +92,7 @@ fn lower(ctx: *Context, window: *Window, id: id_file.Id, node: Element) Error!vo
         .height = badge.chip_height(ctx),
         .padding_x = if (pixel) .sm else .xs,
         .align_y = .center,
-        .overlay_border = !picked,
+        .overlay_border = pixel or !picked,
         .border_override = border_override,
     });
     _ = try element.label(ctx, @src(), meta.label, .{

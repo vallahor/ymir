@@ -872,7 +872,9 @@ test "markdown: a known fence has its file icon and an unknown fence keeps its l
     }
     try testing.expectEqual(1, icons);
     const output = f.renderer.recorded();
-    try testing.expect(std.mem.find(u8, output, "\"TS\"") == null);
+    // Enhanced Code Blocks display both file icon and language label plus line numbers.
+    try testing.expect(std.mem.find(u8, output, "\"TS\"") != null);
+    try testing.expect(std.mem.find(u8, output, "\"1\"") != null);
     for ([_][]const u8{ "first", "novel", "second", "third" }) |shown| {
         try testing.expect(std.mem.find(u8, output, shown) != null);
     }
@@ -6871,9 +6873,16 @@ const LONG_REPLY_BASELINE_S1 =
     \\border 24,347.25 592x1 color=border kind=thin radius=none width=0,0,1,0
     \\scissor_start 24,368.5 592x85
     \\rectangle 24,368.5 592x85 color=title_bar radius=card tag=markdown_fence
+    \\rectangle 24,368.5 592x34 color=bubble radius=none
     \\text 38,377.5 16x16 role=ui color=muted "▯" icon=file
-    \\text 38,402.5 144x16 role=mono color=text "const answer = 42;"
-    \\text 38,422 112x16 role=mono color=text "return answer;"
+    \\text 56,377.5 24x16 role=mono color=muted "zig"
+    \\border 24,368.5 592x34 color=border kind=thin radius=none width=0,0,0,1
+    \\text 38,404.25 8x16 role=mono color=line_number "1"
+    \\border 24,402.5 24x19.5 color=border kind=thin radius=none width=0,1,0,0
+    \\text 52,404.25 144x16 role=mono color=text "const answer = 42;"
+    \\text 38,423.75 8x16 role=mono color=line_number "2"
+    \\border 24,422 24x19.5 color=border kind=thin radius=none width=0,1,0,0
+    \\text 52,423.75 112x16 role=mono color=text "return answer;"
     \\border 24,368.5 592x85 color=border kind=thin radius=card width=1,1,1,1 tag=markdown_fence
     \\scissor_end 0,0 0x0
     \\rectangle 238,463.5 164x100.5 color=surface radius=round
@@ -6947,9 +6956,16 @@ const LONG_REPLY_BASELINE_S2 =
     \\border 48,694.5 1184x2 color=border kind=thin radius=none width=0,0,2,0
     \\scissor_start 48,737 1184x170
     \\rectangle 48,737 1184x170 color=title_bar radius=card tag=markdown_fence
+    \\rectangle 48,737 1184x68 color=bubble radius=none
     \\text 76,755 32x32 role=ui color=muted "▯" icon=file
-    \\text 76,805 144x16 role=mono color=text "const answer = 42;"
-    \\text 76,844 112x16 role=mono color=text "return answer;"
+    \\text 112,763 24x16 role=mono color=muted "zig"
+    \\border 48,737 1184x68 color=border kind=thin radius=none width=0,0,0,2
+    \\text 68,816.5 8x16 role=mono color=line_number "1"
+    \\border 48,805 32x39 color=border kind=thin radius=none width=0,2,0,0
+    \\text 88,816.5 144x16 role=mono color=text "const answer = 42;"
+    \\text 68,855.5 8x16 role=mono color=line_number "2"
+    \\border 48,844 32x39 color=border kind=thin radius=none width=0,2,0,0
+    \\text 88,855.5 112x16 role=mono color=text "return answer;"
     \\border 48,737 1184x170 color=border kind=thin radius=card width=2,2,2,2 tag=markdown_fence
     \\scissor_end 0,0 0x0
     \\rectangle 532,927 216x201 color=surface radius=round
@@ -10712,4 +10728,133 @@ test "user_fold: single fold link when only one step remains hidden" {
         try testing.expect(f.ctx.find_tag("user_show_more") != null);
         try testing.expect(f.ctx.find_tag("user_show_full") != null);
     }
+}
+
+test "timeline scroll: structured Fx2Output and inline diff keep bottom bubble unclipped" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 24 };
+    defer f.deinit();
+    f.renderer.frame_metrics = .pixels(.{ .width = 900, .height = 480 }, 1);
+    const out1 =
+        "\"ok: true\\nedits: 1\\ncheck_ms: 115\\nfiles[3]{path,add,del}:\\n" ++
+        "  ui/a.zig,+12,-3\\n  ui/b.zig,+4,-1\\n  ui/c.zig,+8,-2\\n" ++
+        "trace[3]{line,call,outcome,effect:raw}:\\n  1,read ui/a.zig,ok,1-40\\n" ++
+        "  2,edit ui/a.zig,ok,+12 -3\\n  3,check,ok,0 err\\n" ++
+        "net: 3 files +24 -6\\nverified: zig build check_clients (0 errors)\"\n";
+    const out2 =
+        "\"ok: true\\nedits: 2\\nms: 88\\ntrace[2]{line,call,outcome,effect:raw}:\\n" ++
+        "  1,edit ui/b.zig,ok,+5 -1\\n  2,check,ok,clean\\nnet: 1 file +5 -1\\n" ++
+        "verified: zig build check_clients\"\n";
+    const json =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":9},"items":[
+        \\ {"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+        \\  "data":{"text":"refactor timeline cards"}},
+        \\ {"id":"cm1","turn":"t1","kind":"tool_call","status":"completed","data":{
+        \\   "tool":"codemode","args":{"code":
+        \\    "local e = edit{path=\"ui/a.zig\",find=\"x\",with=\"y\"}\nreturn {ok=true}"},
+        \\   "output":
+    ++ out1 ++
+        \\ }},
+        \\ {"id":"cm1/1","turn":"t1","kind":"tool_call","status":"completed","data":{
+        \\   "parent_tool_call_id":"cm1","tool":"edit","args":{"path":"ui/a.zig"},
+        \\   "output":"ok","patch":
+        \\    "@@ -10,2 +10,3 @@ fn draw\n const a = 1;\n-const b = 2;\n+const b = 3;\n+c;"
+        \\ }},
+        \\ {"id":"cm2","turn":"t1","kind":"tool_call","status":"completed","data":{
+        \\   "tool":"codemode","args":{"code":
+        \\    "local e2 = edit{path=\"ui/b.zig\"}\nreturn {ok=true,edits=2,ms=88}"},
+        \\   "output":
+    ++ out2 ++
+        \\ }},
+        \\ {"id":"cm2/1","turn":"t1","kind":"tool_call","status":"completed","data":{
+        \\   "parent_tool_call_id":"cm2","tool":"edit","args":{"path":"ui/b.zig"},
+        \\   "output":"ok","patch":"-old_no_header_line\n+new_no_header_line\n+second_added_line"
+        \\ }},
+        \\ {"id":"a1","turn":"t1","kind":"agent_message","status":"completed",
+        \\  "data":{"text":"Updated both files and verified zero drift."}},
+        \\ {"id":"u2","turn":"t2","kind":"user_message","status":"completed",
+        \\  "data":{"text":"FINAL_USER_BUBBLE_AT_BOTTOM"}}
+        \\]}
+    ;
+    try f.load(json);
+    // Open both codemode cards and their calls so Fx2Output + inline diffs are fully rendered.
+    f.view.set_open(1, true);
+    f.view.calls_open.set(1);
+    f.view.set_open(2, true);
+    f.view.set_open(3, true);
+    f.view.calls_open.set(3);
+    f.view.set_open(4, true);
+    _ = try f.frame();
+    _ = try f.frame();
+    _ = try f.frame();
+
+    const list_box = try tag_box(&f, "timeline");
+    const bubble_box = try tag_box(&f, "user_bubble");
+    try testing.expect(bubble_box.y >= list_box.y - 0.5);
+    try testing.expect(bubble_box.y + bubble_box.height <= list_box.y + list_box.height + 0.5);
+    const rec = f.renderer.recorded();
+    try testing.expect(std.mem.find(u8, rec, "FINAL_USER_BUBBLE_AT_BOTTOM") != null);
+}
+
+test "timeline workbench v2: responsive chat width modes and inline diff line selection comment" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 24 };
+    defer f.deinit();
+    f.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 600 }, 1);
+    const json =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":4},"items":[
+        \\ {"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+        \\  "data":{"text":"inspect diff"}},
+        \\ {"id":"cm1","turn":"t1","kind":"tool_call","status":"completed","data":{
+        \\   "tool":"codemode","args":{"code":"edit{path=\"ui/a.zig\"}"},
+        \\   "output":"ok: true","x-ymir/call_id":"c1",
+        \\   "result":{"nestedCalls":{"calls":[
+        \\     {"id":"c1/1","name":"edit","status":"ok","arguments":{"path":"ui/a.zig"},
+        \\      "details":{"patch":
+        \\        "@@ -42,2 +42,3 @@ fn test_fn\n const keep = 1;\n-old;\n+fresh;\n+extra;\n"}}
+        \\   ],"complete":true}}
+        \\ }}
+        \\]}
+    ;
+    try f.load(json);
+    f.view.groups_open.set(1);
+    f.view.set_open(1, true);
+    // Responsive Chat Width modes: Comfortable (820) -> Wide (1040) -> Full (>1200).
+    f.view.set_chat_width_mode(.comfortable);
+    _ = try f.frame();
+    const w_comf = f.view.wrap_width;
+    try testing.expectEqual(.wide, f.view.cycle_chat_width());
+    _ = try f.frame();
+    const w_wide = f.view.wrap_width;
+    try testing.expectEqual(.full, f.view.cycle_chat_width());
+    _ = try f.frame();
+    const w_full = f.view.wrap_width;
+    try testing.expect(w_wide > w_comf);
+    try testing.expect(w_full > w_wide);
+
+    // Click inline diff gutter -> selection pill -> comment modal -> add comment.
+    const gutter_pos = try label_center(&try f.frame(), "42");
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = gutter_pos,
+    } });
+    _ = try f.frame();
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = gutter_pos,
+    } });
+    _ = try f.frame();
+    _ = try f.frame();
+    try testing.expect(f.ctx.find_tag("inline_diff_sel_pill") != null);
+
+    try f.renderer.click_tag(f.ctx, "inline_sel_comment");
+    _ = try f.frame();
+    _ = try f.frame();
+    try testing.expect(f.ctx.find_tag("inline_diff_comment_modal") != null);
+
+    try f.renderer.click_tag(f.ctx, "inline_comment_add");
+    _ = try f.frame();
+    const ev = f.view.take_inline_diff_comment() orelse return error.MissingCommentEvent;
+    try testing.expectEqualStrings("ui/a.zig", ev.path());
+    try testing.expect(ev.start_line >= 42);
 }

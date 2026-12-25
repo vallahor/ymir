@@ -1046,6 +1046,8 @@ pub const AskCard = struct {
             });
             _ = try titan.label(ctx, @src(), q.question, .{
                 .tag = "ask_question",
+                .role = .bold,
+                .color = .strong,
                 .wrap = .words,
             });
             titan.ScrollArea.end(ctx);
@@ -1054,15 +1056,23 @@ pub const AskCard = struct {
         } else {
             _ = try titan.label(ctx, @src(), q.question, .{
                 .tag = "ask_question",
+                .role = .bold,
+                .color = .strong,
                 .wrap = .words,
             });
         }
         const note = card.notes[card.cur];
         if (note.len > 0) {
+            const tokens = titan.themes.tokens_of(&ctx.options.theme);
             var why_tree = elements.open(ctx);
-            try why_tree.lower(ctx, div().at(@src()).tag("ask_why").flex_col().w(.grow).p(.sm)
-                .bg(.raised).rounded(.inner)
-                .child(elements.text(note).text_color(.muted).wrap(.words)));
+            try why_tree.lower(ctx, div().at(@src()).tag("ask_why").flex_row().w(.grow)
+                .bg(.bubble).fill_override(tokens.surface_2).rounded(.inner).overflow_x_hidden()
+                .child(if (!cells)
+                    titan.components.SubagentEventCard.accent_strip(tokens.border_focus)
+                else
+                    .none)
+                .child(div().flex_col().w(.grow).p(.sm)
+                .child(elements.text(note).text_color(.muted).wrap(.words))));
             why_tree.close();
         }
         try card.draw_refs(ctx, q, width, sources);
@@ -1087,12 +1097,24 @@ pub const AskCard = struct {
             vis_bot,
         );
         if (card.notice_len > 0) {
-            _ = try titan.label(ctx, @src(), card.notice(), .{
-                .tag = "ask_notice",
-                .role = .small,
-                .color = .danger,
-                .wrap = .words,
-            });
+            if (!cells) {
+                const tokens = titan.themes.tokens_of(&ctx.options.theme);
+                var ntree = elements.open(ctx);
+                defer ntree.close();
+                try ntree.lower(ctx, div().at(@src()).tag("ask_notice").w(.grow).px(.md).py(.xs)
+                    .rounded(.inner).bg(.hover).fill_override(tokens.badge_danger_bg)
+                    .border(.thin).border_color(.danger).border_override(tokens.badge_danger_border)
+                    .overlay_border()
+                    .child(elements.text(card.notice()).text_role(.small).text_color(.danger)
+                    .wrap(.words)));
+            } else {
+                _ = try titan.label(ctx, @src(), card.notice(), .{
+                    .tag = "ask_notice",
+                    .role = .small,
+                    .color = .danger,
+                    .wrap = .words,
+                });
+            }
         }
         if (pv_md.len > 0) try draw_preview(ctx, pv_md);
         body.end(ctx);
@@ -1226,8 +1248,11 @@ pub const AskCard = struct {
             });
             for (0..card.questions.len) |index| {
                 const shown = ask.visible(card.questions, card.drafts, index);
+                const answered = index < card.cur and shown;
                 const color: titan.command.ColorToken = if (index == card.cur)
-                    .strong
+                    .accent_text
+                else if (answered)
+                    .success
                 else if (shown) .faint_text else .faint;
                 const dot = try titan.label(ctx, @src(), "●", .{
                     .key = .{ .number = index },
@@ -1766,6 +1791,7 @@ pub const AskCard = struct {
             .picked = on,
             .keyed = keyed,
             .hot = hot,
+            .framed = !cells,
         }).with_id(row_id).tag("ask_option"));
         // What the option is based on, before the badge.
         const chip_max = chip_width_max(ctx, OPTION_CHIP_POINTS_MAX);
@@ -1780,7 +1806,7 @@ pub const AskCard = struct {
             try titan.Badge.draw(ctx, @src(), TEXT_RECOMMENDED, .{
                 .key = row_key,
                 .tag = "ask_recommended",
-                .tone = .accent,
+                .tone = .success,
             });
             if (q.recommend_why.len > 0) {
                 if (ctx.find_tag("ask_recommended")) |badge_id| {
@@ -2368,9 +2394,11 @@ fn draw_fade_edge(
 
 /// Draws the formatted Markdown preview of the active option through `kit.Markdown`.
 fn draw_preview(ctx: *Context, preview_md: []const u8) Error!void {
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     var preview_tree = elements.open(ctx);
     const preview = try preview_tree.begin_free(ctx, div().at(@src()).tag("ask_preview")
-        .flex_col().w(.grow).p(.sm).gap(.xs).bg(.code).border(.thin).rounded(.inner));
+        .flex_col().w(.grow).p(.sm).gap(.xs).bg(.code).rounded(.card)
+        .border(.thin).border_color(.border).border_override(tokens.border).overlay_border());
     defer preview.end(ctx);
     _ = try titan.Markdown.draw(ctx, @src(), preview_md, .{
         .tag = "ask_preview_markdown",

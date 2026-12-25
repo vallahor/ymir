@@ -226,7 +226,7 @@ test "ymui buttons: disabled and loading take no click and no tab stop" {
     }
 }
 
-test "ymui buttons: danger tints take the strong ink under the pointer and pressed" {
+test "ymui buttons: danger tints use calm Targino tokens under normal, hover, pressed and loading" {
     var probe: Probe(Pair) = try .init(pixels, .{});
     defer probe.deinit();
     var fired: u32 = 0;
@@ -236,16 +236,25 @@ test "ymui buttons: danger tints take the strong ink under the pointer and press
         .fired = &fired,
         .second_fired = &second,
     };
+    const sem = @import("ymui").themes.tokens_of(&command.Theme.default);
     _ = try probe.frame_at(0, screen);
-    try expect_danger(try probe.frame_at(0, screen), 51, .danger, 255);
+    try expect_danger_rgba(try probe.frame_at(0, screen), sem.btn_danger_bg, sem.btn_danger_fg);
 
     const position = try Testing.center_of(probe.ctx, "first");
     try probe.t.move_to(probe.ctx, "first");
-    try expect_danger(try probe.frame_at(0, screen), 70, .strong, 255);
+    try expect_danger_rgba(
+        try probe.frame_at(0, screen),
+        sem.btn_danger_hover_bg,
+        sem.btn_danger_hover_fg,
+    );
     try probe.t.push(.{ .mouse = .{ .action = .press, .button = .left, .position = position } });
     try expect_danger(try probe.frame_at(0, screen), 90, .strong, 255);
     try probe.t.push(.{ .mouse = .{ .action = .release, .button = .left, .position = position } });
-    try expect_danger(try probe.frame_at(0, screen), 70, .strong, 255);
+    try expect_danger_rgba(
+        try probe.frame_at(0, screen),
+        sem.btn_danger_hover_bg,
+        sem.btn_danger_hover_fg,
+    );
     try std.testing.expectEqual(1, fired);
 
     screen.options.disabled = true;
@@ -256,24 +265,18 @@ test "ymui buttons: danger tints take the strong ink under the pointer and press
 
     screen.options.disabled = false;
     screen.options.loading = true;
-    try expect_danger(try probe.frame_at(0, screen), 51, .danger, 255);
+    try expect_danger_rgba(try probe.frame_at(0, screen), sem.btn_danger_bg, sem.btn_danger_fg);
     try probe.t.click_tag(probe.ctx, "first");
-    try expect_danger(try probe.frame_at(0, screen), 51, .danger, 255);
+    try expect_danger_rgba(try probe.frame_at(0, screen), sem.btn_danger_bg, sem.btn_danger_fg);
     try std.testing.expect(probe.recorded_has("icon=loader_circle"));
     try std.testing.expectEqual(1, fired);
 }
 
-fn expect_danger(
+fn expect_danger_rgba(
     frame: command.Frame,
-    fill_alpha: u8,
-    ink_token: command.ColorToken,
-    ink_alpha: u8,
+    fill: command.Rgba,
+    ink: command.Rgba,
 ) !void {
-    const theme = &command.Theme.default;
-    var fill = theme.rgba(.danger);
-    fill.a = fill_alpha;
-    var ink = theme.rgba(ink_token);
-    ink.a = ink_alpha;
     var saw_fill = false;
     var saw_ink = false;
     for (frame.commands) |*item| switch (item.kind) {
@@ -292,6 +295,20 @@ fn expect_danger(
     };
     try std.testing.expect(saw_fill);
     try std.testing.expect(saw_ink);
+}
+
+fn expect_danger(
+    frame: command.Frame,
+    fill_alpha: u8,
+    ink_token: command.ColorToken,
+    ink_alpha: u8,
+) !void {
+    const theme = &command.Theme.default;
+    var fill = theme.rgba(.danger);
+    fill.a = fill_alpha;
+    var ink = theme.rgba(ink_token);
+    ink.a = ink_alpha;
+    try expect_danger_rgba(frame, fill, ink);
 }
 
 test "ymui buttons: a terminal has no tint, so a danger button keeps the danger ink" {

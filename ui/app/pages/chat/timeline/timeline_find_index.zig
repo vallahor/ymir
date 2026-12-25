@@ -19,10 +19,10 @@ pub const Index = struct {
     capped: bool = false,
     current: HitIndex = .first,
     revision: ?u32 = null,
+    case_sensitive: bool = false,
     /// The path cache generation of the hits: a new one finds again, because a path span
     /// draws as a file chip only when its file exists.
     paths_generation: u32 = 0,
-
     pub fn selected(index: *const Index) ?Hit {
         return if (index.count > 0) index.hits[@backingInt(index.current)] else null;
     }
@@ -65,7 +65,7 @@ pub const Index = struct {
         }
         index.capped = false;
         if (query.len != 0) {
-            var scan: Scan = .init(query, paths);
+            var scan: Scan = .init(query, paths, index.case_sensitive);
             for (first..timeline.row_count()) |i| {
                 scan.row(index, timeline.row(@intCast(i)));
                 if (index.capped) break;
@@ -92,15 +92,20 @@ const Scan = struct {
     positions: [QUERY_BYTES_MAX]u32 = undefined,
     len: u32,
     paths: ?*const PathCache,
+    case_sensitive: bool = false,
     matched: u32 = 0,
     write: u32 = 0,
 
-    fn init(query: []const u8, paths: ?*const PathCache) Scan {
+    fn init(query: []const u8, paths: ?*const PathCache, case_sensitive: bool) Scan {
         std.debug.assert(query.len > 0 and query.len <= QUERY_BYTES_MAX);
-        var scan: Scan = .{ .len = @intCast(query.len), .paths = paths };
+        var scan: Scan = .{
+            .len = @intCast(query.len),
+            .paths = paths,
+            .case_sensitive = case_sensitive,
+        };
         var prefix: u32 = 0;
         for (0..query.len) |i| {
-            const b = fold(query, i);
+            const b = if (case_sensitive) query[i] else fold(query, i);
             scan.query[i] = b;
             if (i > 0) {
                 while (prefix > 0 and b != scan.query[prefix]) prefix = scan.prefix[prefix - 1];
@@ -110,7 +115,6 @@ const Scan = struct {
         }
         return scan;
     }
-
     fn row(scan: *Scan, index: *Index, item: model.RowView) void {
         const is_md = switch (item.kind) {
             .agent_message => true,
@@ -164,7 +168,7 @@ const Scan = struct {
         const base: u32 = @intCast(bytes.ptr - item.body.ptr);
         for (0..bytes.len) |i| {
             const pos = base + @as(u32, @intCast(i));
-            const b = fold(bytes, i);
+            const b = if (scan.case_sensitive) bytes[i] else fold(bytes, i);
             scan.positions[scan.write] = pos;
             scan.write = (scan.write + 1) % scan.len;
             while (scan.matched > 0 and b != scan.query[scan.matched]) {

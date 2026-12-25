@@ -8,7 +8,7 @@ Each line is `qualified.name | kind | file:line | signature | first doc line`. M
 public container, and of the struct that a public type function returns, follow their
 parent. Search a name with `grep -n` and open the file at the line.
 
-3752 entries.
+3793 entries.
 
 ## levi (506)
 
@@ -521,7 +521,7 @@ levi.style.DecodedStyle | struct | ui/ymui/levi/style.zig:1613 | const DecodedSt
 levi.style.unpack | fn | ui/ymui/levi/style.zig:1696 | inline fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) DecodedStyle
 ```
 
-## titan (3246)
+## titan (3287)
 
 ```text
 titan.base.dismiss.DismissReason | enum | ui/ymui/titan/base/dismiss.zig:5 | const DismissReason = enum(u8) { none, escape, outside_press, focus_loss }
@@ -734,79 +734,82 @@ titan.components.ListRow | module | ui/ymui/titan/components.zig:43 | const List
 titan.components.Markdown | module | ui/ymui/titan/components.zig:44 | const Markdown = @import("content/markdown.zig")
 titan.components.ScriptCard | module | ui/ymui/titan/components.zig:45 | const ScriptCard = @import("content/script_card.zig")
 titan.components.Fx2Output | module | ui/ymui/titan/components.zig:46 | const Fx2Output = @import("content/fx2_output.zig")
-titan.components.Menu | module | ui/ymui/titan/components.zig:47 | const Menu = @import("overlays/menu.zig")
-titan.components.ContextMenu | module | ui/ymui/titan/components.zig:48 | const ContextMenu = @import("overlays/context_menu.zig")
-titan.components.NumberInput | module | ui/ymui/titan/components.zig:49 | const NumberInput = @import("controls/number_input.zig")
-titan.components.OverlayBar | module | ui/ymui/titan/components.zig:50 | const OverlayBar = @import("overlays/overlay_bar.zig")
-titan.components.Picker | module | ui/ymui/titan/components.zig:51 | const Picker = @import("controls/picker.zig")
-titan.components.Popover | module | ui/ymui/titan/components.zig:52 | const Popover = @import("overlays/popover.zig")
-titan.components.PopoverList | module | ui/ymui/titan/components.zig:53 | const PopoverList = @import("overlays/popover_list.zig")
-titan.components.Select | module | ui/ymui/titan/components.zig:54 | const Select = @import("controls/select.zig")
-titan.components.ToastCard | module | ui/ymui/titan/components.zig:55 | const ToastCard = @import("overlays/toast_card.zig")
-titan.components.SLOTS_MAX | alias | ui/ymui/titan/components.zig:61 | const SLOTS_MAX: u32 = elements.SLOTS_MAX | The most stateful widget slots that one `mount` can hold.
-titan.components.Checkbox | module | ui/ymui/titan/components.zig:63 | const Checkbox = @import("controls/checkbox.zig")
-titan.components.RadioGroup | module | ui/ymui/titan/components.zig:64 | const RadioGroup = @import("controls/radio.zig")
-titan.components.Slider | module | ui/ymui/titan/components.zig:65 | const Slider = @import("controls/slider.zig")
-titan.components.Field | module | ui/ymui/titan/components.zig:66 | const Field = @import("controls/field.zig")
-titan.components.Form | module | ui/ymui/titan/components.zig:67 | const Form = @import("controls/form.zig")
-titan.components.InputGroup | module | ui/ymui/titan/components.zig:68 | const InputGroup = @import("controls/input_group.zig")
-titan.components.queue_hit_events | fn | ui/ymui/titan/components.zig:81 | fn queue_hit_events(ctx: *Context, window: *Window, meta: elements.NodeMeta, id: Id, hit: element.Interaction, fired: bool) Error!void | Queues the click, hover and key listeners of a widget that read its own input `hit`.
-titan.components.Label | struct | ui/ymui/titan/components.zig:113 | const Label = struct { } | Text roles and styled labels wrapping `element.label` and `styled_label.label`.
-titan.components.Label.new | fn | ui/ymui/titan/components.zig:114 | fn new(bytes: []const u8) Element
-titan.components.Label.ui | fn | ui/ymui/titan/components.zig:118 | fn ui(bytes: []const u8) Element
-titan.components.Label.small | fn | ui/ymui/titan/components.zig:122 | fn small(bytes: []const u8) Element
-titan.components.Label.mono | fn | ui/ymui/titan/components.zig:126 | fn mono(bytes: []const u8) Element
-titan.components.Label.bold | fn | ui/ymui/titan/components.zig:130 | fn bold(bytes: []const u8) Element
-titan.components.Label.h1 | fn | ui/ymui/titan/components.zig:134 | fn h1(bytes: []const u8) Element
-titan.components.Label.h2 | fn | ui/ymui/titan/components.zig:138 | fn h2(bytes: []const u8) Element
-titan.components.Label.h3 | fn | ui/ymui/titan/components.zig:142 | fn h3(bytes: []const u8) Element
-titan.components.Label.medium | fn | ui/ymui/titan/components.zig:146 | fn medium(bytes: []const u8) Element
-titan.components.Label.muted | fn | ui/ymui/titan/components.zig:150 | fn muted(bytes: []const u8) Element
-titan.components.Label.caption | fn | ui/ymui/titan/components.zig:154 | fn caption(bytes: []const u8) Element
-titan.components.Label.styled | fn | ui/ymui/titan/components.zig:158 | fn styled(primary_text: []const u8, options: styled_label.Options) Element
-titan.components.Icon | struct | ui/ymui/titan/components.zig:184 | const Icon = struct { } | Standalone icon glyph wrapping `element.label` with `.icon`.
-titan.components.Icon.new | fn | ui/ymui/titan/components.zig:185 | fn new(icon: command.Icon) Element
-titan.components.Icon.file | fn | ui/ymui/titan/components.zig:190 | fn file(file_icon: ?command.FileIcon) Element | The icon of a file type; the plain file icon for none.
-titan.components.Gap | module | ui/ymui/titan/components.zig:227 | const Gap = @import("controls/gap.zig")
-titan.components.IconTile | module | ui/ymui/titan/components.zig:228 | const IconTile = @import("controls/icon_tile.zig")
-titan.components.TextLink | module | ui/ymui/titan/components.zig:229 | const TextLink = @import("controls/text_link.zig")
-titan.components.FoldSummary | module | ui/ymui/titan/components.zig:230 | const FoldSummary = @import("containers/fold_summary.zig")
-titan.components.SettingsRow | module | ui/ymui/titan/components.zig:231 | const SettingsRow = @import("shell/settings_row.zig")
-titan.components.SectionHeader | module | ui/ymui/titan/components.zig:232 | const SectionHeader = @import("controls/section_header.zig")
-titan.components.PageColumn | module | ui/ymui/titan/components.zig:233 | const PageColumn = @import("controls/page_column.zig")
-titan.components.SettingsPage | module | ui/ymui/titan/components.zig:234 | const SettingsPage = @import("shell/settings_page.zig")
-titan.components.EmptyState | module | ui/ymui/titan/components.zig:235 | const EmptyState = @import("content/empty_state.zig")
-titan.components.Card | module | ui/ymui/titan/components.zig:236 | const Card = @import("containers/card.zig")
-titan.components.Collapsible | module | ui/ymui/titan/components.zig:237 | const Collapsible = @import("containers/collapsible.zig")
-titan.components.Tabs | module | ui/ymui/titan/components.zig:238 | const Tabs = @import("containers/tabs.zig")
-titan.components.Segmented | module | ui/ymui/titan/components.zig:239 | const Segmented = @import("controls/segmented.zig")
-titan.components.RaisedCard | module | ui/ymui/titan/components.zig:240 | const RaisedCard = @import("containers/raised_card.zig")
-titan.components.CenterRow | module | ui/ymui/titan/components.zig:241 | const CenterRow = @import("controls/center_row.zig")
-titan.components.ButtonBar | module | ui/ymui/titan/components.zig:242 | const ButtonBar = @import("controls/button_bar.zig")
-titan.components.Chevron | module | ui/ymui/titan/components.zig:243 | const Chevron = @import("controls/chevron.zig")
-titan.components.Rule | module | ui/ymui/titan/components.zig:244 | const Rule = @import("controls/rule.zig")
-titan.components.KeyHint | module | ui/ymui/titan/components.zig:245 | const KeyHint = @import("controls/key_hint.zig")
-titan.components.OptionRow | module | ui/ymui/titan/components.zig:246 | const OptionRow = @import("controls/option_row.zig")
-titan.components.ChoiceRow | module | ui/ymui/titan/components.zig:247 | const ChoiceRow = @import("controls/choice_row.zig")
-titan.components.SideRow | module | ui/ymui/titan/components.zig:248 | const SideRow = @import("shell/side_row.zig")
-titan.components.TextLine | module | ui/ymui/titan/components.zig:249 | const TextLine = @import("controls/text_line.zig")
-titan.components.TabBody | module | ui/ymui/titan/components.zig:250 | const TabBody = @import("containers/tab_body.zig")
-titan.components.Tab | module | ui/ymui/titan/components.zig:251 | const Tab = @import("containers/Tab.zig")
-titan.components.List | module | ui/ymui/titan/components.zig:252 | const List = @import("layout/List.zig")
-titan.components.MeasuredList | module | ui/ymui/titan/components.zig:253 | const MeasuredList = @import("layout/MeasuredList.zig")
-titan.components.ScrollArea | module | ui/ymui/titan/components.zig:254 | const ScrollArea = @import("layout/ScrollArea.zig")
-titan.components.FoldEntry | module | ui/ymui/titan/components.zig:255 | const FoldEntry = @import("containers/fold_entry.zig")
-titan.components.ShimmerLabel | module | ui/ymui/titan/components.zig:256 | const ShimmerLabel = @import("content/shimmer_label.zig")
-titan.components.Dialog | alias | ui/ymui/titan/components.zig:257 | const Dialog = @import("overlays/dialog.zig").Dialog
-titan.components.AlertDialog | alias | ui/ymui/titan/components.zig:258 | const AlertDialog = @import("overlays/dialog.zig").AlertDialog
-titan.components.DialogHeader | module | ui/ymui/titan/components.zig:259 | const DialogHeader = @import("overlays/dialog_header.zig")
-titan.components.EditMenu | module | ui/ymui/titan/components.zig:260 | const EditMenu = @import("overlays/edit_menu.zig")
-titan.components.Tooltip | alias | ui/ymui/titan/components.zig:261 | const Tooltip = tooltip_file.Tooltip
-titan.components.ToastHost | alias | ui/ymui/titan/components.zig:262 | const ToastHost = @import("overlays/toast_host.zig").ToastHost
-titan.components.Toasts | alias | ui/ymui/titan/components.zig:263 | const Toasts = @import("overlays/toast_host.zig").Toasts
-titan.components.ListItem | struct | ui/ymui/titan/components.zig:266 | const ListItem = struct { } | A selectable list row wrapping `component.list_item` and `component.menu_item`.
-titan.components.ListItem.new | fn | ui/ymui/titan/components.zig:267 | fn new(name: []const u8) Element
-titan.components.ListItem.menu | fn | ui/ymui/titan/components.zig:274 | fn menu(name: []const u8, title: []const u8, hint_text: []const u8) Element
+titan.components.SubagentEventCard | module | ui/ymui/titan/components.zig:47 | const SubagentEventCard = @import("content/subagent_event_card.zig")
+titan.components.AgentInboxCard | module | ui/ymui/titan/components.zig:48 | const AgentInboxCard = @import("content/agent_inbox_card.zig")
+titan.components.FileSummaryCard | module | ui/ymui/titan/components.zig:49 | const FileSummaryCard = @import("content/file_summary_card.zig")
+titan.components.Menu | module | ui/ymui/titan/components.zig:50 | const Menu = @import("overlays/menu.zig")
+titan.components.ContextMenu | module | ui/ymui/titan/components.zig:51 | const ContextMenu = @import("overlays/context_menu.zig")
+titan.components.NumberInput | module | ui/ymui/titan/components.zig:52 | const NumberInput = @import("controls/number_input.zig")
+titan.components.OverlayBar | module | ui/ymui/titan/components.zig:53 | const OverlayBar = @import("overlays/overlay_bar.zig")
+titan.components.Picker | module | ui/ymui/titan/components.zig:54 | const Picker = @import("controls/picker.zig")
+titan.components.Popover | module | ui/ymui/titan/components.zig:55 | const Popover = @import("overlays/popover.zig")
+titan.components.PopoverList | module | ui/ymui/titan/components.zig:56 | const PopoverList = @import("overlays/popover_list.zig")
+titan.components.Select | module | ui/ymui/titan/components.zig:57 | const Select = @import("controls/select.zig")
+titan.components.ToastCard | module | ui/ymui/titan/components.zig:58 | const ToastCard = @import("overlays/toast_card.zig")
+titan.components.SLOTS_MAX | alias | ui/ymui/titan/components.zig:64 | const SLOTS_MAX: u32 = elements.SLOTS_MAX | The most stateful widget slots that one `mount` can hold.
+titan.components.Checkbox | module | ui/ymui/titan/components.zig:66 | const Checkbox = @import("controls/checkbox.zig")
+titan.components.RadioGroup | module | ui/ymui/titan/components.zig:67 | const RadioGroup = @import("controls/radio.zig")
+titan.components.Slider | module | ui/ymui/titan/components.zig:68 | const Slider = @import("controls/slider.zig")
+titan.components.Field | module | ui/ymui/titan/components.zig:69 | const Field = @import("controls/field.zig")
+titan.components.Form | module | ui/ymui/titan/components.zig:70 | const Form = @import("controls/form.zig")
+titan.components.InputGroup | module | ui/ymui/titan/components.zig:71 | const InputGroup = @import("controls/input_group.zig")
+titan.components.queue_hit_events | fn | ui/ymui/titan/components.zig:84 | fn queue_hit_events(ctx: *Context, window: *Window, meta: elements.NodeMeta, id: Id, hit: element.Interaction, fired: bool) Error!void | Queues the click, hover and key listeners of a widget that read its own input `hit`.
+titan.components.Label | struct | ui/ymui/titan/components.zig:116 | const Label = struct { } | Text roles and styled labels wrapping `element.label` and `styled_label.label`.
+titan.components.Label.new | fn | ui/ymui/titan/components.zig:117 | fn new(bytes: []const u8) Element
+titan.components.Label.ui | fn | ui/ymui/titan/components.zig:121 | fn ui(bytes: []const u8) Element
+titan.components.Label.small | fn | ui/ymui/titan/components.zig:125 | fn small(bytes: []const u8) Element
+titan.components.Label.mono | fn | ui/ymui/titan/components.zig:129 | fn mono(bytes: []const u8) Element
+titan.components.Label.bold | fn | ui/ymui/titan/components.zig:133 | fn bold(bytes: []const u8) Element
+titan.components.Label.h1 | fn | ui/ymui/titan/components.zig:137 | fn h1(bytes: []const u8) Element
+titan.components.Label.h2 | fn | ui/ymui/titan/components.zig:141 | fn h2(bytes: []const u8) Element
+titan.components.Label.h3 | fn | ui/ymui/titan/components.zig:145 | fn h3(bytes: []const u8) Element
+titan.components.Label.medium | fn | ui/ymui/titan/components.zig:149 | fn medium(bytes: []const u8) Element
+titan.components.Label.muted | fn | ui/ymui/titan/components.zig:153 | fn muted(bytes: []const u8) Element
+titan.components.Label.caption | fn | ui/ymui/titan/components.zig:157 | fn caption(bytes: []const u8) Element
+titan.components.Label.styled | fn | ui/ymui/titan/components.zig:161 | fn styled(primary_text: []const u8, options: styled_label.Options) Element
+titan.components.Icon | struct | ui/ymui/titan/components.zig:187 | const Icon = struct { } | Standalone icon glyph wrapping `element.label` with `.icon`.
+titan.components.Icon.new | fn | ui/ymui/titan/components.zig:188 | fn new(icon: command.Icon) Element
+titan.components.Icon.file | fn | ui/ymui/titan/components.zig:193 | fn file(file_icon: ?command.FileIcon) Element | The icon of a file type; the plain file icon for none.
+titan.components.Gap | module | ui/ymui/titan/components.zig:230 | const Gap = @import("controls/gap.zig")
+titan.components.IconTile | module | ui/ymui/titan/components.zig:231 | const IconTile = @import("controls/icon_tile.zig")
+titan.components.TextLink | module | ui/ymui/titan/components.zig:232 | const TextLink = @import("controls/text_link.zig")
+titan.components.FoldSummary | module | ui/ymui/titan/components.zig:233 | const FoldSummary = @import("containers/fold_summary.zig")
+titan.components.SettingsRow | module | ui/ymui/titan/components.zig:234 | const SettingsRow = @import("shell/settings_row.zig")
+titan.components.SectionHeader | module | ui/ymui/titan/components.zig:235 | const SectionHeader = @import("controls/section_header.zig")
+titan.components.PageColumn | module | ui/ymui/titan/components.zig:236 | const PageColumn = @import("controls/page_column.zig")
+titan.components.SettingsPage | module | ui/ymui/titan/components.zig:237 | const SettingsPage = @import("shell/settings_page.zig")
+titan.components.EmptyState | module | ui/ymui/titan/components.zig:238 | const EmptyState = @import("content/empty_state.zig")
+titan.components.Card | module | ui/ymui/titan/components.zig:239 | const Card = @import("containers/card.zig")
+titan.components.Collapsible | module | ui/ymui/titan/components.zig:240 | const Collapsible = @import("containers/collapsible.zig")
+titan.components.Tabs | module | ui/ymui/titan/components.zig:241 | const Tabs = @import("containers/tabs.zig")
+titan.components.Segmented | module | ui/ymui/titan/components.zig:242 | const Segmented = @import("controls/segmented.zig")
+titan.components.RaisedCard | module | ui/ymui/titan/components.zig:243 | const RaisedCard = @import("containers/raised_card.zig")
+titan.components.CenterRow | module | ui/ymui/titan/components.zig:244 | const CenterRow = @import("controls/center_row.zig")
+titan.components.ButtonBar | module | ui/ymui/titan/components.zig:245 | const ButtonBar = @import("controls/button_bar.zig")
+titan.components.Chevron | module | ui/ymui/titan/components.zig:246 | const Chevron = @import("controls/chevron.zig")
+titan.components.Rule | module | ui/ymui/titan/components.zig:247 | const Rule = @import("controls/rule.zig")
+titan.components.KeyHint | module | ui/ymui/titan/components.zig:248 | const KeyHint = @import("controls/key_hint.zig")
+titan.components.OptionRow | module | ui/ymui/titan/components.zig:249 | const OptionRow = @import("controls/option_row.zig")
+titan.components.ChoiceRow | module | ui/ymui/titan/components.zig:250 | const ChoiceRow = @import("controls/choice_row.zig")
+titan.components.SideRow | module | ui/ymui/titan/components.zig:251 | const SideRow = @import("shell/side_row.zig")
+titan.components.TextLine | module | ui/ymui/titan/components.zig:252 | const TextLine = @import("controls/text_line.zig")
+titan.components.TabBody | module | ui/ymui/titan/components.zig:253 | const TabBody = @import("containers/tab_body.zig")
+titan.components.Tab | module | ui/ymui/titan/components.zig:254 | const Tab = @import("containers/Tab.zig")
+titan.components.List | module | ui/ymui/titan/components.zig:255 | const List = @import("layout/List.zig")
+titan.components.MeasuredList | module | ui/ymui/titan/components.zig:256 | const MeasuredList = @import("layout/MeasuredList.zig")
+titan.components.ScrollArea | module | ui/ymui/titan/components.zig:257 | const ScrollArea = @import("layout/ScrollArea.zig")
+titan.components.FoldEntry | module | ui/ymui/titan/components.zig:258 | const FoldEntry = @import("containers/fold_entry.zig")
+titan.components.ShimmerLabel | module | ui/ymui/titan/components.zig:259 | const ShimmerLabel = @import("content/shimmer_label.zig")
+titan.components.Dialog | alias | ui/ymui/titan/components.zig:260 | const Dialog = @import("overlays/dialog.zig").Dialog
+titan.components.AlertDialog | alias | ui/ymui/titan/components.zig:261 | const AlertDialog = @import("overlays/dialog.zig").AlertDialog
+titan.components.DialogHeader | module | ui/ymui/titan/components.zig:262 | const DialogHeader = @import("overlays/dialog_header.zig")
+titan.components.EditMenu | module | ui/ymui/titan/components.zig:263 | const EditMenu = @import("overlays/edit_menu.zig")
+titan.components.Tooltip | alias | ui/ymui/titan/components.zig:264 | const Tooltip = tooltip_file.Tooltip
+titan.components.ToastHost | alias | ui/ymui/titan/components.zig:265 | const ToastHost = @import("overlays/toast_host.zig").ToastHost
+titan.components.Toasts | alias | ui/ymui/titan/components.zig:266 | const Toasts = @import("overlays/toast_host.zig").Toasts
+titan.components.ListItem | struct | ui/ymui/titan/components.zig:269 | const ListItem = struct { } | A selectable list row wrapping `component.list_item` and `component.menu_item`.
+titan.components.ListItem.new | fn | ui/ymui/titan/components.zig:270 | fn new(name: []const u8) Element
+titan.components.ListItem.menu | fn | ui/ymui/titan/components.zig:277 | fn menu(name: []const u8, title: []const u8, hint_text: []const u8) Element
 titan.containers.Tab.Sizes | struct | ui/ymui/titan/containers/Tab.zig:37 | const Sizes = struct { height, pad, gap, close, hover_top, hover_height } | The sizes of a tab, in the unit of the frame's metrics.
 titan.containers.Tab.Sizes.PIXELS | const | ui/ymui/titan/containers/Tab.zig:50 | const PIXELS: Sizes = .{ .height = 30, .pad = 10, .gap = 7, .close = 14, .hover_top = 2, .hover_height = 25 }
 titan.containers.Tab.Sizes.CELLS | const | ui/ymui/titan/containers/Tab.zig:59 | const CELLS: Sizes = .{ .height = 1, .pad = 1, .gap = 1, .close = 1, .hover_top = 0, .hover_height = 1 }
@@ -1065,6 +1068,11 @@ titan.content.Tags.empty | const | ui/ymui/titan/content/Tags.zig:14 | const emp
 titan.content.Tags.at | fn | ui/ymui/titan/content/Tags.zig:16 | fn at(tags: *const Tags, index: u8) []const u8
 titan.content.Tags.add | fn | ui/ymui/titan/content/Tags.zig:22 | fn add(tags: *Tags, text: []const u8) AddError!void
 titan.content.Tags.remove | fn | ui/ymui/titan/content/Tags.zig:36 | fn remove(tags: *Tags, index: u8) void
+titan.content.agent_inbox_card.Kind | enum | ui/ymui/titan/content/agent_inbox_card.zig:20 | const Kind = enum(u8) { rework, dispatch, peer }
+titan.content.agent_inbox_card.Options | struct | ui/ymui/titan/content/agent_inbox_card.zig:26 | const Options = struct { key, tag, from, kind, badge, commit, branch, time, body, expanded, folded_preview_lines, show_actions, width }
+titan.content.agent_inbox_card.Action | enum | ui/ymui/titan/content/agent_inbox_card.zig:42 | const Action = enum(u8) { none, toggle, copy, reply, ack }
+titan.content.agent_inbox_card.count_lines | fn | ui/ymui/titan/content/agent_inbox_card.zig:103 | fn count_lines(text: []const u8) u32 | Counts non-empty lines in `text` (bounded to avoid unbounded work).
+titan.content.agent_inbox_card.show | fn | ui/ymui/titan/content/agent_inbox_card.zig:115 | fn show(ctx: *Context, src: std.lang.SourceLocation, options: Options) Error!Action | Renders one Workbench v2 AgentInboxCard (`HTML 349-397, 8399-8450`) and returns any action.
 titan.content.attachment.Kind | enum | ui/ymui/titan/content/attachment.zig:16 | const Kind = enum { file, image, video, audio, archive }
 titan.content.attachment.Kind.chip_kind | fn | ui/ymui/titan/content/attachment.zig:24 | fn chip_kind(kind: Kind) badge.ChipKind | Maps an attachment kind to its unified inline `ChipKind` (spec 1.2).
 titan.content.attachment.State | union | ui/ymui/titan/content/attachment.zig:42 | const State = union(enum) { pending, uploading, done, failed }
@@ -1237,6 +1245,14 @@ titan.content.empty_state.disabled | fn | ui/ymui/titan/content/empty_state.zig:
 titan.content.empty_state.tab_index | fn | ui/ymui/titan/content/empty_state.zig:133 | fn tab_index(state: EmptyState, value: u16) EmptyState
 titan.content.empty_state.show | fn | ui/ymui/titan/content/empty_state.zig:140 | fn show(state: EmptyState, ctx: *Context, src: Source) Error!bool | Returns true when the action fires.
 titan.content.empty_state.pick | fn | ui/ymui/titan/content/empty_state.zig:146 | fn pick(state: EmptyState, ctx: *Context, src: Source) Error!Pick | Returns the action that fires.
+titan.content.file_summary_card.Status | enum | ui/ymui/titan/content/file_summary_card.zig:20 | const Status = enum(u8) { modified, added, deleted }
+titan.content.file_summary_card.Status.code | fn | ui/ymui/titan/content/file_summary_card.zig:25 | fn code(status: Status) []const u8
+titan.content.file_summary_card.Status.color | fn | ui/ymui/titan/content/file_summary_card.zig:33 | fn color(status: Status) ColorToken
+titan.content.file_summary_card.FileEntry | struct | ui/ymui/titan/content/file_summary_card.zig:42 | const FileEntry = struct { path, status, add, del }
+titan.content.file_summary_card.Options | struct | ui/ymui/titan/content/file_summary_card.zig:49 | const Options = struct { key, tag, files, total_add, total_del, expanded, width }
+titan.content.file_summary_card.Action | union | ui/ymui/titan/content/file_summary_card.zig:59 | const Action = union(enum) { none, toggle, open_diff, open_file }
+titan.content.file_summary_card.show | fn | ui/ymui/titan/content/file_summary_card.zig:74 | fn show(ctx: *Context, src: std.lang.SourceLocation, options: Options) Error!Action | Renders one Workbench v2 FileSummaryCard (`HTML 428-468, 8284-8339`) and returns any click.
+titan.content.file_summary_card.minibar | fn | ui/ymui/titan/content/file_summary_card.zig:326 | fn minibar(ctx: *const Context, add: u32, del: u32) elements.Element | Reusable proportional add/del minibar element (`.change-minibar`) for L5 turn summary rows.
 titan.content.fx2_output.KV_MAX | const | ui/ymui/titan/content/fx2_output.zig:17 | const KV_MAX = 24
 titan.content.fx2_output.TRACE_MAX | const | ui/ymui/titan/content/fx2_output.zig:18 | const TRACE_MAX = 24
 titan.content.fx2_output.TABLES_MAX | const | ui/ymui/titan/content/fx2_output.zig:19 | const TABLES_MAX = 4
@@ -1250,7 +1266,8 @@ titan.content.fx2_output.Parsed | struct | ui/ymui/titan/content/fx2_output.zig:
 titan.content.fx2_output.Parsed.has_structure | fn | ui/ymui/titan/content/fx2_output.zig:61 | fn has_structure(self: *const Parsed) bool
 titan.content.fx2_output.Parsed.is_ok | fn | ui/ymui/titan/content/fx2_output.zig:66 | fn is_ok(self: *const Parsed) ?bool
 titan.content.fx2_output.parse | fn | ui/ymui/titan/content/fx2_output.zig:155 | fn parse(raw: []const u8) Parsed | Parses Ymir fx2 / TOON output into zero-allocation structured KV pills, tables, and
-titan.content.fx2_output.draw | fn | ui/ymui/titan/content/fx2_output.zig:291 | fn draw(ctx: *Context, width: f32, parsed: *const Parsed, row_height: f32) Error!void | Renders structured fx2 output inside a Codemode card output body.
+titan.content.fx2_output.measure_height | fn | ui/ymui/titan/content/fx2_output.zig:292 | fn measure_height(ctx: *const Context, width: f32, parsed: *const Parsed, row_height: f32) f32 | Computes the exact pixel height drawn by `draw()` for `parsed` at `width` and `row_height`,
+titan.content.fx2_output.draw | fn | ui/ymui/titan/content/fx2_output.zig:369 | fn draw(ctx: *Context, width: f32, parsed: *const Parsed, row_height: f32) Error!void | Renders structured fx2 output inside a Codemode card output body.
 titan.content.kit_badge.Options | struct | ui/ymui/titan/content/kit_badge.zig:23 | const Options = struct { key, tag, tone, disabled }
 titan.content.kit_badge.new | fn | ui/ymui/titan/content/kit_badge.zig:31 | fn new(text: []const u8, tone: Tone) Element
 titan.content.kit_badge.draw | fn | ui/ymui/titan/content/kit_badge.zig:50 | fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!void | The badge in begin/end code.
@@ -1310,25 +1327,27 @@ titan.content.markdown.draw_code_line | fn | ui/ymui/titan/content/markdown.zig:
 titan.content.markdown.draw_code_label | fn | ui/ymui/titan/content/markdown.zig:930 | fn draw_code_label(ctx: *Context, marks: TextMarks, text: []const u8, options: element.LabelOptions) Error!void
 titan.content.markdown.begin_fence_card | fn | ui/ymui/titan/content/markdown.zig:967 | fn begin_fence_card(ctx: *Context, id: Id, width: f32) Error!Scope | Opens a borderless code fence card (`tag="markdown_fence"`).
 titan.content.markdown.draw_fence_header | fn | ui/ymui/titan/content/markdown.zig:984 | fn draw_fence_header(ctx: *Context, lane: Id, height: f32, pad_x: f32, icon: FileIcon, label_text: []const u8, language: []const u8, body: []const u8, hovere... | Draws a code fence header lane with file icon or language label, plus hover/focus-within
-titan.content.markdown.draw_grid_rule | fn | ui/ymui/titan/content/markdown.zig:1069 | fn draw_grid_rule(ctx: *Context, key: usize, x: f32, y: f32, width: f32, height: f32) Error!void | Draws a floating 1px grid rule inside a table card.
-titan.content.markdown.begin_table_card | fn | ui/ymui/titan/content/markdown.zig:1095 | fn begin_table_card(ctx: *Context, card_id: Id, total_width: f32, height: f32, col_widths: []const f32) Error!bool | Opens a rounded bordered Markdown table card (`tag="markdown_table"`). Returns whether the
-titan.content.markdown.end_table_card | fn | ui/ymui/titan/content/markdown.zig:1130 | fn end_table_card(ctx: *Context) void
-titan.content.markdown.table_copy_bar_id | fn | ui/ymui/titan/content/markdown.zig:1138 | fn table_copy_bar_id(card: Id) Id
-titan.content.markdown.draw_table_copy_bar | fn | ui/ymui/titan/content/markdown.zig:1144 | fn draw_table_copy_bar(ctx: *Context, card: Id, card_hovered: bool, bar_height: f32) Error!TableCopyFormat | Floating Copy-as-CSV and Copy-as-Markdown action bar at the top right of a table header.
-titan.content.markdown.draw | fn | ui/ymui/titan/content/markdown.zig:1211 | fn draw(ctx: *Context, src: SourceLocation, source: []const u8, options: Options) Error!DrawResult | Standalone Markdown renderer: parses `source` with `ymui.markdown` and draws all blocks
-titan.content.markdown.DocumentError | error_set | ui/ymui/titan/content/markdown.zig:1694 | const DocumentError = Error || std.mem.Allocator.Error
-titan.content.markdown.FencePlugin | struct | ui/ymui/titan/content/markdown.zig:1712 | const FencePlugin = struct { measure, draw } | Optional plugin for custom closed code fences (for example, diagram renderers).
-titan.content.markdown.PathCheck | struct | ui/ymui/titan/content/markdown.zig:1724 | const PathCheck = struct { ptr, exists } | Optional predicate checking whether a path span refers to an existing workspace file.
-titan.content.markdown.PathCheck.knows | fn | ui/ymui/titan/content/markdown.zig:1728 | fn knows(check: PathCheck, text: []const u8) bool
-titan.content.markdown.DocumentOptions | struct | ui/ymui/titan/content/markdown.zig:1733 | const DocumentOptions = struct { mode, tag, scroll_tag, document_key, wheel_area, focused, wrap_lines, has_dialog, paths, fence_plugin }
-titan.content.markdown.Document | struct | ui/ymui/titan/content/markdown.zig:2327 | const Document = struct { source, spans, lines, pieces, grids, fence_wrap, code_scrolls, table_scrolls, custom_entries, custom_count, custom_source, layout_v... | Virtualized, scrollable laid-out Markdown document renderer (`kit.Markdown.Document`).
-titan.content.markdown.Document.deinit | fn | ui/ymui/titan/content/markdown.zig:2354 | fn deinit(doc: *Document, gpa: std.mem.Allocator) void
-titan.content.markdown.Document.reset | fn | ui/ymui/titan/content/markdown.zig:2366 | fn reset(doc: *Document) void
-titan.content.markdown.Document.has_source | fn | ui/ymui/titan/content/markdown.zig:2388 | fn has_source(doc: *const Document) bool
-titan.content.markdown.Document.set_source | fn | ui/ymui/titan/content/markdown.zig:2392 | fn set_source(doc: *Document, gpa: std.mem.Allocator, text: []const u8, spans: []const CodeSpan) std.mem.Allocator.Error!void
-titan.content.markdown.Document.take_web_url | fn | ui/ymui/titan/content/markdown.zig:2418 | fn take_web_url(doc: *Document) ?[:0]const u8
-titan.content.markdown.Document.take_source | fn | ui/ymui/titan/content/markdown.zig:2425 | fn take_source(doc: *Document) ?markdown.SourceTarget
-titan.content.markdown.Document.draw | fn | ui/ymui/titan/content/markdown.zig:2831 | fn draw(doc: *Document, gpa: std.mem.Allocator, ctx: *Context, width: f32, height: f32, options: DocumentOptions) DocumentError!void
+titan.content.markdown.code_gutter_width | fn | ui/ymui/titan/content/markdown.zig:1083 | fn code_gutter_width(ctx: *const Context, total_lines: u32) f32 | Width of the right-aligned line-number gutter for an enhanced code block (`HTML 3590-3880`).
+titan.content.markdown.draw_code_gutter | fn | ui/ymui/titan/content/markdown.zig:1094 | fn draw_code_gutter(ctx: *Context, line_number: u32, width: f32) Error!void | Draws a single line-number gutter cell in `diff_ln_color` (`.line_number`) with a quiet right
+titan.content.markdown.draw_grid_rule | fn | ui/ymui/titan/content/markdown.zig:1111 | fn draw_grid_rule(ctx: *Context, key: usize, x: f32, y: f32, width: f32, height: f32) Error!void | Draws a floating 1px grid rule inside a table card.
+titan.content.markdown.begin_table_card | fn | ui/ymui/titan/content/markdown.zig:1137 | fn begin_table_card(ctx: *Context, card_id: Id, total_width: f32, height: f32, col_widths: []const f32) Error!bool | Opens a rounded bordered Markdown table card (`tag="markdown_table"`). Returns whether the
+titan.content.markdown.end_table_card | fn | ui/ymui/titan/content/markdown.zig:1172 | fn end_table_card(ctx: *Context) void
+titan.content.markdown.table_copy_bar_id | fn | ui/ymui/titan/content/markdown.zig:1180 | fn table_copy_bar_id(card: Id) Id
+titan.content.markdown.draw_table_copy_bar | fn | ui/ymui/titan/content/markdown.zig:1186 | fn draw_table_copy_bar(ctx: *Context, card: Id, card_hovered: bool, bar_height: f32) Error!TableCopyFormat | Floating Copy-as-CSV and Copy-as-Markdown action bar at the top right of a table header.
+titan.content.markdown.draw | fn | ui/ymui/titan/content/markdown.zig:1253 | fn draw(ctx: *Context, src: SourceLocation, source: []const u8, options: Options) Error!DrawResult | Standalone Markdown renderer: parses `source` with `ymui.markdown` and draws all blocks
+titan.content.markdown.DocumentError | error_set | ui/ymui/titan/content/markdown.zig:1743 | const DocumentError = Error || std.mem.Allocator.Error
+titan.content.markdown.FencePlugin | struct | ui/ymui/titan/content/markdown.zig:1761 | const FencePlugin = struct { measure, draw } | Optional plugin for custom closed code fences (for example, diagram renderers).
+titan.content.markdown.PathCheck | struct | ui/ymui/titan/content/markdown.zig:1773 | const PathCheck = struct { ptr, exists } | Optional predicate checking whether a path span refers to an existing workspace file.
+titan.content.markdown.PathCheck.knows | fn | ui/ymui/titan/content/markdown.zig:1777 | fn knows(check: PathCheck, text: []const u8) bool
+titan.content.markdown.DocumentOptions | struct | ui/ymui/titan/content/markdown.zig:1782 | const DocumentOptions = struct { mode, tag, scroll_tag, document_key, wheel_area, focused, wrap_lines, has_dialog, paths, fence_plugin }
+titan.content.markdown.Document | struct | ui/ymui/titan/content/markdown.zig:2376 | const Document = struct { source, spans, lines, pieces, grids, fence_wrap, code_scrolls, table_scrolls, custom_entries, custom_count, custom_source, layout_v... | Virtualized, scrollable laid-out Markdown document renderer (`kit.Markdown.Document`).
+titan.content.markdown.Document.deinit | fn | ui/ymui/titan/content/markdown.zig:2403 | fn deinit(doc: *Document, gpa: std.mem.Allocator) void
+titan.content.markdown.Document.reset | fn | ui/ymui/titan/content/markdown.zig:2415 | fn reset(doc: *Document) void
+titan.content.markdown.Document.has_source | fn | ui/ymui/titan/content/markdown.zig:2437 | fn has_source(doc: *const Document) bool
+titan.content.markdown.Document.set_source | fn | ui/ymui/titan/content/markdown.zig:2441 | fn set_source(doc: *Document, gpa: std.mem.Allocator, text: []const u8, spans: []const CodeSpan) std.mem.Allocator.Error!void
+titan.content.markdown.Document.take_web_url | fn | ui/ymui/titan/content/markdown.zig:2467 | fn take_web_url(doc: *Document) ?[:0]const u8
+titan.content.markdown.Document.take_source | fn | ui/ymui/titan/content/markdown.zig:2474 | fn take_source(doc: *Document) ?markdown.SourceTarget
+titan.content.markdown.Document.draw | fn | ui/ymui/titan/content/markdown.zig:2880 | fn draw(doc: *Document, gpa: std.mem.Allocator, ctx: *Context, width: f32, height: f32, options: DocumentOptions) DocumentError!void
 titan.content.marker.Tone | alias | ui/ymui/titan/content/marker.zig:10 | const Tone = badge.Tone
 titan.content.marker.Variant | enum | ui/ymui/titan/content/marker.zig:11 | const Variant = enum { plain, separator, border }
 titan.content.marker.MarkerOptions | struct | ui/ymui/titan/content/marker.zig:13 | const MarkerOptions = struct { key, tag, tone, variant, alignment, dot, icon, loading, disabled, tab_index }
@@ -1411,30 +1430,33 @@ titan.content.EditorState | alias | ui/ymui/titan/content/root.zig:9 | const Edi
 titan.content.markdown | module | ui/ymui/titan/content/root.zig:11 | const markdown = @import("markdown.zig")
 titan.content.script_card | module | ui/ymui/titan/content/root.zig:12 | const script_card = @import("script_card.zig")
 titan.content.fx2_output | module | ui/ymui/titan/content/root.zig:13 | const fx2_output = @import("fx2_output.zig")
-titan.content.diff | module | ui/ymui/titan/content/root.zig:14 | const diff = @import("diff.zig")
-titan.content.diff_stat | module | ui/ymui/titan/content/root.zig:15 | const diff_stat = @import("diff_stat.zig")
-titan.content.chart | module | ui/ymui/titan/content/root.zig:16 | const chart = @import("chart.zig")
-titan.content.plot | module | ui/ymui/titan/content/root.zig:17 | const plot = @import("plot.zig")
-titan.content.attachment | module | ui/ymui/titan/content/root.zig:18 | const attachment = @import("attachment.zig")
-titan.content.avatar | module | ui/ymui/titan/content/root.zig:19 | const avatar = @import("avatar.zig")
-titan.content.kit_badge | module | ui/ymui/titan/content/root.zig:20 | const kit_badge = @import("kit_badge.zig")
-titan.content.badges | module | ui/ymui/titan/content/root.zig:21 | const badges = @import("badges.zig")
-titan.content.tag | module | ui/ymui/titan/content/root.zig:22 | const tag = @import("tag.zig")
-titan.content.Tags | module | ui/ymui/titan/content/root.zig:23 | const Tags = @import("Tags.zig")
-titan.content.skeleton | module | ui/ymui/titan/content/root.zig:24 | const skeleton = @import("skeleton.zig")
-titan.content.shimmer | module | ui/ymui/titan/content/root.zig:25 | const shimmer = @import("shimmer.zig")
-titan.content.shimmer_label | module | ui/ymui/titan/content/root.zig:26 | const shimmer_label = @import("shimmer_label.zig")
-titan.content.spinner | module | ui/ymui/titan/content/root.zig:27 | const spinner = @import("spinner.zig")
-titan.content.progress | module | ui/ymui/titan/content/root.zig:28 | const progress = @import("progress.zig")
-titan.content.cut_label | module | ui/ymui/titan/content/root.zig:29 | const cut_label = @import("cut_label.zig")
-titan.content.empty_state | module | ui/ymui/titan/content/root.zig:30 | const empty_state = @import("empty_state.zig")
-titan.content.loading_row | module | ui/ymui/titan/content/root.zig:31 | const loading_row = @import("loading_row.zig")
-titan.content.stat_tile | module | ui/ymui/titan/content/root.zig:32 | const stat_tile = @import("stat_tile.zig")
-titan.content.status_dot | module | ui/ymui/titan/content/root.zig:33 | const status_dot = @import("status_dot.zig")
-titan.content.message | module | ui/ymui/titan/content/root.zig:34 | const message = @import("message.zig")
-titan.content.message_scroller | module | ui/ymui/titan/content/root.zig:35 | const message_scroller = @import("message_scroller.zig")
-titan.content.bubble | module | ui/ymui/titan/content/root.zig:36 | const bubble = @import("bubble.zig")
-titan.content.marker | module | ui/ymui/titan/content/root.zig:37 | const marker = @import("marker.zig")
+titan.content.subagent_event_card | module | ui/ymui/titan/content/root.zig:14 | const subagent_event_card = @import("subagent_event_card.zig")
+titan.content.agent_inbox_card | module | ui/ymui/titan/content/root.zig:15 | const agent_inbox_card = @import("agent_inbox_card.zig")
+titan.content.file_summary_card | module | ui/ymui/titan/content/root.zig:16 | const file_summary_card = @import("file_summary_card.zig")
+titan.content.diff | module | ui/ymui/titan/content/root.zig:17 | const diff = @import("diff.zig")
+titan.content.diff_stat | module | ui/ymui/titan/content/root.zig:18 | const diff_stat = @import("diff_stat.zig")
+titan.content.chart | module | ui/ymui/titan/content/root.zig:19 | const chart = @import("chart.zig")
+titan.content.plot | module | ui/ymui/titan/content/root.zig:20 | const plot = @import("plot.zig")
+titan.content.attachment | module | ui/ymui/titan/content/root.zig:21 | const attachment = @import("attachment.zig")
+titan.content.avatar | module | ui/ymui/titan/content/root.zig:22 | const avatar = @import("avatar.zig")
+titan.content.kit_badge | module | ui/ymui/titan/content/root.zig:23 | const kit_badge = @import("kit_badge.zig")
+titan.content.badges | module | ui/ymui/titan/content/root.zig:24 | const badges = @import("badges.zig")
+titan.content.tag | module | ui/ymui/titan/content/root.zig:25 | const tag = @import("tag.zig")
+titan.content.Tags | module | ui/ymui/titan/content/root.zig:26 | const Tags = @import("Tags.zig")
+titan.content.skeleton | module | ui/ymui/titan/content/root.zig:27 | const skeleton = @import("skeleton.zig")
+titan.content.shimmer | module | ui/ymui/titan/content/root.zig:28 | const shimmer = @import("shimmer.zig")
+titan.content.shimmer_label | module | ui/ymui/titan/content/root.zig:29 | const shimmer_label = @import("shimmer_label.zig")
+titan.content.spinner | module | ui/ymui/titan/content/root.zig:30 | const spinner = @import("spinner.zig")
+titan.content.progress | module | ui/ymui/titan/content/root.zig:31 | const progress = @import("progress.zig")
+titan.content.cut_label | module | ui/ymui/titan/content/root.zig:32 | const cut_label = @import("cut_label.zig")
+titan.content.empty_state | module | ui/ymui/titan/content/root.zig:33 | const empty_state = @import("empty_state.zig")
+titan.content.loading_row | module | ui/ymui/titan/content/root.zig:34 | const loading_row = @import("loading_row.zig")
+titan.content.stat_tile | module | ui/ymui/titan/content/root.zig:35 | const stat_tile = @import("stat_tile.zig")
+titan.content.status_dot | module | ui/ymui/titan/content/root.zig:36 | const status_dot = @import("status_dot.zig")
+titan.content.message | module | ui/ymui/titan/content/root.zig:37 | const message = @import("message.zig")
+titan.content.message_scroller | module | ui/ymui/titan/content/root.zig:38 | const message_scroller = @import("message_scroller.zig")
+titan.content.bubble | module | ui/ymui/titan/content/root.zig:39 | const bubble = @import("bubble.zig")
+titan.content.marker | module | ui/ymui/titan/content/root.zig:40 | const marker = @import("marker.zig")
 titan.content.rope.CHUNK_BYTES_MAX | const | ui/ymui/titan/content/rope.zig:16 | const CHUNK_BYTES_MAX: u32 = 256
 titan.content.rope.CHUNK_BYTES_MIN | const | ui/ymui/titan/content/rope.zig:18 | const CHUNK_BYTES_MIN: u32 = 64 | A leaf other than the root holds at least this many bytes.
 titan.content.rope.BRANCH_CHILDREN_MAX | const | ui/ymui/titan/content/rope.zig:21 | const BRANCH_CHILDREN_MAX: u32 = 16
@@ -1471,20 +1493,31 @@ titan.content.rope.delete | fn | ui/ymui/titan/content/rope.zig:342 | fn delete(
 titan.content.rope.take_dirty | fn | ui/ymui/titan/content/rope.zig:374 | fn take_dirty(rope: *Rope) ?LineRange | The lines changed since the last call, in the lines of the current text; null when none.
 titan.content.rope.dirty_lines | fn | ui/ymui/titan/content/rope.zig:381 | fn dirty_lines(rope: *const Rope) ?LineRange
 titan.content.rope.check | fn | ui/ymui/titan/content/rope.zig:388 | fn check(rope: *const Rope) CheckError!void | Checks every summary, fill and depth; for tests and debug builds.
-titan.content.script_card.Scope | struct | ui/ymui/titan/content/script_card.zig:19 | const Scope = struct { tree }
-titan.content.script_card.Scope.end | fn | ui/ymui/titan/content/script_card.zig:22 | fn end(self: Scope, ctx: *Context) void
-titan.content.script_card.ValueTone | enum | ui/ymui/titan/content/script_card.zig:27 | const ValueTone = enum { plain, ok, err, warn, number, link }
-titan.content.script_card.begin_header | fn | ui/ymui/titan/content/script_card.zig:38 | fn begin_header(ctx: *Context, comptime src: std.builtin.SourceLocation, failure: bool, has_body: bool) Error!Scope | Opens the Workbench v2 `.cm-hdr` bar (`surface_2` fill, `border` / `danger` frame,
-titan.content.script_card.begin_code_body | fn | ui/ymui/titan/content/script_card.zig:64 | fn begin_code_body(ctx: *Context, id: Id, width: f32, failure: bool, is_last: bool) Error!Scope | Opens the flush `.cm-code` body directly under `.cm-hdr` with continuous left/right borders
-titan.content.script_card.begin_section_bar | fn | ui/ymui/titan/content/script_card.zig:87 | fn begin_section_bar(ctx: *Context, comptime src: std.builtin.SourceLocation, failure: bool, is_last: bool) Error!Scope | Opens a full-width `.cm-sec-hdr` / `.cm-sec-hdr-bar` section divider bar inside `.cm-card`
-titan.content.script_card.begin_output_body | fn | ui/ymui/titan/content/script_card.zig:107 | fn begin_output_body(ctx: *Context, id: Id, width: f32, failure: bool, is_last: bool) Error!Scope | Opens the flush `.cm-output` / structured output area inside `.cm-card`.
-titan.content.script_card.begin_inline_diff | fn | ui/ymui/titan/content/script_card.zig:129 | fn begin_inline_diff(ctx: *Context, id: Id, width: f32) Error!Scope | Opens a nested rounded `.cm-inline-diff` preview card inside `Executed calls`.
-titan.content.script_card.begin_trace_box | fn | ui/ymui/titan/content/script_card.zig:142 | fn begin_trace_box(ctx: *Context, id: Id, width: f32) Error!Scope | Opens the inner `.cm-out-trace` dark card for `trace[] / net / verified` receipts.
-titan.content.script_card.draw_kv_pill | fn | ui/ymui/titan/content/script_card.zig:155 | fn draw_kv_pill(ctx: *Context, idx: usize, key_text: []const u8, val_text: []const u8, tone: ValueTone) Error!void | Draws a single scalar KV pill (`[ok ✓ true]`, `[edits 1]`, `[check_ms 115]`).
-titan.content.script_card.draw_trace_badge | fn | ui/ymui/titan/content/script_card.zig:185 | fn draw_trace_badge(ctx: *Context, ok: bool, label: []const u8) Error!void | Draws a semantic outcome pill (`[✓ ok]` green or `[✕ err]` red) inside the trace card.
-titan.content.script_card.ModeClick | struct | ui/ymui/titan/content/script_card.zig:201 | const ModeClick = struct { structured, raw }
-titan.content.script_card.draw_mode_switch | fn | ui/ymui/titan/content/script_card.zig:207 | fn draw_mode_switch(ctx: *Context, id_structured: Id, id_raw: Id, is_raw: bool) Error!ModeClick | Draws the `[Structured | Raw fx2]` segmented pill switch in the Codemode Output header bar.
-titan.content.script_card.draw_lang_badge | fn | ui/ymui/titan/content/script_card.zig:251 | fn draw_lang_badge(ctx: *Context, lang: []const u8) Error!void | Draws a compact language badge (`zig`, `lua`, `zon`) inside inline diff and code headers.
+titan.content.script_card.Scope | struct | ui/ymui/titan/content/script_card.zig:20 | const Scope = struct { tree }
+titan.content.script_card.Scope.end | fn | ui/ymui/titan/content/script_card.zig:23 | fn end(self: Scope, ctx: *Context) void
+titan.content.script_card.ValueTone | enum | ui/ymui/titan/content/script_card.zig:28 | const ValueTone = enum { plain, ok, err, warn, number, link }
+titan.content.script_card.begin_header | fn | ui/ymui/titan/content/script_card.zig:39 | fn begin_header(ctx: *Context, comptime src: std.builtin.SourceLocation, failure: bool, has_body: bool) Error!Scope | Opens the Workbench v2 `.cm-hdr` bar (`surface_2` fill, `border` / `danger` frame,
+titan.content.script_card.begin_code_body | fn | ui/ymui/titan/content/script_card.zig:65 | fn begin_code_body(ctx: *Context, id: Id, width: f32, failure: bool, is_last: bool) Error!Scope | Opens the flush `.cm-code` body directly under `.cm-hdr` with continuous left/right borders
+titan.content.script_card.begin_section_bar | fn | ui/ymui/titan/content/script_card.zig:88 | fn begin_section_bar(ctx: *Context, comptime src: std.builtin.SourceLocation, failure: bool, is_last: bool) Error!Scope | Opens a full-width `.cm-sec-hdr` / `.cm-sec-hdr-bar` section divider bar inside `.cm-card`
+titan.content.script_card.begin_output_body | fn | ui/ymui/titan/content/script_card.zig:108 | fn begin_output_body(ctx: *Context, id: Id, width: f32, failure: bool, is_last: bool) Error!Scope | Opens the flush `.cm-output` / structured output area inside `.cm-card`.
+titan.content.script_card.begin_inline_diff | fn | ui/ymui/titan/content/script_card.zig:130 | fn begin_inline_diff(ctx: *Context, id: Id, width: f32) Error!Scope | Opens a nested rounded `.cm-inline-diff` preview card inside `Executed calls`.
+titan.content.script_card.begin_trace_box | fn | ui/ymui/titan/content/script_card.zig:143 | fn begin_trace_box(ctx: *Context, id: Id, width: f32) Error!Scope | Opens the inner `.cm-out-trace` dark card for `trace[] / net / verified` receipts.
+titan.content.script_card.draw_kv_pill | fn | ui/ymui/titan/content/script_card.zig:156 | fn draw_kv_pill(ctx: *Context, idx: usize, key_text: []const u8, val_text: []const u8, tone: ValueTone) Error!void | Draws a single scalar KV pill (`[ok ✓ true]`, `[edits 1]`, `[check_ms 115]`).
+titan.content.script_card.draw_trace_badge | fn | ui/ymui/titan/content/script_card.zig:186 | fn draw_trace_badge(ctx: *Context, ok: bool, label: []const u8) Error!void | Draws a semantic outcome pill (`[✓ ok]` green or `[✕ err]` red) inside the trace card.
+titan.content.script_card.ModeClick | struct | ui/ymui/titan/content/script_card.zig:202 | const ModeClick = struct { structured, raw }
+titan.content.script_card.draw_mode_switch | fn | ui/ymui/titan/content/script_card.zig:208 | fn draw_mode_switch(ctx: *Context, id_structured: Id, id_raw: Id, is_raw: bool) Error!ModeClick | Draws the `[Structured | Raw fx2]` segmented pill switch in the Codemode Output header bar.
+titan.content.script_card.draw_lang_badge | fn | ui/ymui/titan/content/script_card.zig:252 | fn draw_lang_badge(ctx: *Context, lang: []const u8) Error!void | Draws a compact language badge (`zig`, `lua`, `zon`) inside inline diff and code headers.
+titan.content.script_card.BulkBarAction | enum | ui/ymui/titan/content/script_card.zig:265 | const BulkBarAction = enum(u8) { none, toggle_all, open_dock }
+titan.content.script_card.BulkFileAction | enum | ui/ymui/titan/content/script_card.zig:271 | const BulkFileAction = enum(u8) { none, toggle, open_file }
+titan.content.script_card.LuaToken | enum | ui/ymui/titan/content/script_card.zig:278 | const LuaToken = enum(u8) { plain, keyword, function, type_name, macro, string, number, property, comment } | Exact Targino Lua syntax token roles (HTML 1933-2030 / `ui/ymui/themes.zig:1150-1187`).
+titan.content.script_card.lua_token_rgba | fn | ui/ymui/titan/content/script_card.zig:291 | fn lua_token_rgba(theme: *const command.Theme, token: LuaToken) command.Rgba | Returns the exact Targino Dark / Light RGBA color for a Lua syntax token (HTML 1933-2030).
+titan.content.script_card.begin_bulk_diffs | fn | ui/ymui/titan/content/script_card.zig:307 | fn begin_bulk_diffs(ctx: *Context, id: Id, width: f32) Error!Scope | Opens the `.cm-bulk-diffs` container for multi-file edit/refactor calls (`HTML 14988-15036`).
+titan.content.script_card.draw_bulk_bar | fn | ui/ymui/titan/content/script_card.zig:320 | fn draw_bulk_bar(ctx: *Context, src: std.lang.SourceLocation, file_count: u32, total_add: u32, total_del: u32, all_open: bool) Error!BulkBarAction | Draws the `.cm-bulk-bar` header (`N files modified · +add -del`, expand, open diff).
+titan.content.script_card.draw_bulk_file_header | fn | ui/ymui/titan/content/script_card.zig:409 | fn draw_bulk_file_header(ctx: *Context, src: std.lang.SourceLocation, index: usize, path: []const u8, lang: []const u8, add: u32, del: u32, hunks: u32, is_op... | Draws one collapsible file header row inside `.cm-bulk-diffs` (`HTML 15007-15032`).
+titan.content.script_card.selection_bar | fn | ui/ymui/titan/content/script_card.zig:501 | fn selection_bar(rgba: command.Rgba) elements.Element | Reusable 3px left selection bar (`diff_sel_bar`) for inline diff selected rows.
+titan.content.script_card.FloatingCardOptions | struct | ui/ymui/titan/content/script_card.zig:505 | const FloatingCardOptions = struct { tag, x, y, width, row, modal }
+titan.content.script_card.begin_floating_card | fn | ui/ymui/titan/content/script_card.zig:516 | fn begin_floating_card(ctx: *Context, src: std.lang.SourceLocation, options: FloatingCardOptions) Error!void | Opens a floating anchored Workbench v2 overlay card (selection pill or comment modal)
+titan.content.script_card.end_floating_card | fn | ui/ymui/titan/content/script_card.zig:541 | fn end_floating_card(ctx: *Context) void
 titan.content.shimmer.Motion | struct | ui/ymui/titan/content/shimmer.zig:15 | const Motion = struct { enabled, period_ms, band_lines, direction }
 titan.content.shimmer.Direction | enum | ui/ymui/titan/content/shimmer.zig:23 | const Direction = enum(u8) { right, left }
 titan.content.shimmer.TextOptions | struct | ui/ymui/titan/content/shimmer.zig:25 | const TextOptions = struct { label, motion }
@@ -1509,6 +1542,14 @@ titan.content.stat_tile.Options | struct | ui/ymui/titan/content/stat_tile.zig:1
 titan.content.stat_tile.show | fn | ui/ymui/titan/content/stat_tile.zig:25 | fn show(ctx: *Context, src: std.lang.SourceLocation, label: []const u8, value: []const u8, options: Options) Error!void
 titan.content.status_dot.Options | struct | ui/ymui/titan/content/status_dot.zig:21 | const Options = struct { key, tag, text }
 titan.content.status_dot.show | fn | ui/ymui/titan/content/status_dot.zig:28 | fn show(ctx: *Context, src: std.lang.SourceLocation, tone: badges.Tone, name: []const u8, options: Options) Error!void
+titan.content.subagent_event_card.Status | enum | ui/ymui/titan/content/subagent_event_card.zig:21 | const Status = enum(u8) { passed, failed, blocked }
+titan.content.subagent_event_card.Kind | enum | ui/ymui/titan/content/subagent_event_card.zig:27 | const Kind = enum(u8) { subagent, review, workflow }
+titan.content.subagent_event_card.Finding | struct | ui/ymui/titan/content/subagent_event_card.zig:33 | const Finding = struct { cite, text }
+titan.content.subagent_event_card.Options | struct | ui/ymui/titan/content/subagent_event_card.zig:38 | const Options = struct { key, tag, title, status, status_label, kind, phases, duration, tokens_short, cost_short, diff_add, diff_del, time, summary, run_id, ...
+titan.content.subagent_event_card.Action | enum | ui/ymui/titan/content/subagent_event_card.zig:63 | const Action = enum(u8) { none, toggle, open_transcript, cite }
+titan.content.subagent_event_card.Response | struct | ui/ymui/titan/content/subagent_event_card.zig:70 | const Response = struct { action, cite_index }
+titan.content.subagent_event_card.show | fn | ui/ymui/titan/content/subagent_event_card.zig:144 | fn show(ctx: *Context, src: std.lang.SourceLocation, options: Options) Error!Response | Renders one Workbench v2 SubagentEventCard (`HTML 274-348, 8340-8398`) and returns any click.
+titan.content.subagent_event_card.accent_strip | fn | ui/ymui/titan/content/subagent_event_card.zig:451 | fn accent_strip(rgba: command.Rgba) elements.Element | Reusable 3px semantic left accent strip (`.sa-ev-card` / `.inbox-card`).
 titan.content.tag.ICON_SIZE | alias | ui/ymui/titan/content/tag.zig:32 | const ICON_SIZE = badge_file.CHIP_ICON_SIZE | The icon size shared by every chip (12 logical px at scale 1).
 titan.content.tag.ChipKind | alias | ui/ymui/titan/content/tag.zig:34 | const ChipKind = badge_file.ChipKind
 titan.content.tag.ChipState | alias | ui/ymui/titan/content/tag.zig:35 | const ChipState = badge_file.ChipState
@@ -1601,17 +1642,17 @@ titan.controls.catalog.CodeEditorVariant | enum | ui/ymui/titan/controls/catalog
 titan.controls.catalog.AppMenuBarVariant | enum | ui/ymui/titan/controls/catalog.zig:40 | const AppMenuBarVariant = enum(u8) { standard }
 titan.controls.catalog.NotificationsVariant | enum | ui/ymui/titan/controls/catalog.zig:41 | const NotificationsVariant = enum(u8) { standard }
 titan.controls.center_row.new | fn | ui/ymui/titan/controls/center_row.zig:9 | fn new() Element | The row; the caller adds the id, the tag and the children.
-titan.controls.checkbox.new | fn | ui/ymui/titan/controls/checkbox.zig:46 | fn new(key: Key) Checkbox
-titan.controls.checkbox.label | fn | ui/ymui/titan/controls/checkbox.zig:51 | fn label(checkbox: Checkbox, text: []const u8) Checkbox | The text on the right of the box; it also names the box.
-titan.controls.checkbox.checked | fn | ui/ymui/titan/controls/checkbox.zig:57 | fn checked(checkbox: Checkbox, value: *bool) Checkbox
-titan.controls.checkbox.tag | fn | ui/ymui/titan/controls/checkbox.zig:63 | fn tag(checkbox: Checkbox, name: []const u8) Checkbox
-titan.controls.checkbox.disabled | fn | ui/ymui/titan/controls/checkbox.zig:69 | fn disabled(checkbox: Checkbox, value: bool) Checkbox
-titan.controls.checkbox.tab_index | fn | ui/ymui/titan/controls/checkbox.zig:75 | fn tab_index(checkbox: Checkbox, value: u16) Checkbox
-titan.controls.checkbox.mixed | fn | ui/ymui/titan/controls/checkbox.zig:81 | fn mixed(checkbox: Checkbox, value: bool) Checkbox
-titan.controls.checkbox.invalid | fn | ui/ymui/titan/controls/checkbox.zig:87 | fn invalid(checkbox: Checkbox, value: bool) Checkbox
-titan.controls.checkbox.cell_text | fn | ui/ymui/titan/controls/checkbox.zig:94 | fn cell_text(on: bool, is_mixed: bool) []const u8 | The text of the box in a terminal.
-titan.controls.checkbox.show | fn | ui/ymui/titan/controls/checkbox.zig:100 | fn show(checkbox: Checkbox, ctx: *Context, src: SourceLocation) Error!bool | Draws the checkbox. True when the value toggled.
-titan.controls.checkbox.element | fn | ui/ymui/titan/controls/checkbox.zig:177 | fn element(checkbox: Checkbox) elements.Element | The checkbox as an element of a tree. The element's tag, tab index and disabled flag apply.
+titan.controls.checkbox.new | fn | ui/ymui/titan/controls/checkbox.zig:47 | fn new(key: Key) Checkbox
+titan.controls.checkbox.label | fn | ui/ymui/titan/controls/checkbox.zig:52 | fn label(checkbox: Checkbox, text: []const u8) Checkbox | The text on the right of the box; it also names the box.
+titan.controls.checkbox.checked | fn | ui/ymui/titan/controls/checkbox.zig:58 | fn checked(checkbox: Checkbox, value: *bool) Checkbox
+titan.controls.checkbox.tag | fn | ui/ymui/titan/controls/checkbox.zig:64 | fn tag(checkbox: Checkbox, name: []const u8) Checkbox
+titan.controls.checkbox.disabled | fn | ui/ymui/titan/controls/checkbox.zig:70 | fn disabled(checkbox: Checkbox, value: bool) Checkbox
+titan.controls.checkbox.tab_index | fn | ui/ymui/titan/controls/checkbox.zig:76 | fn tab_index(checkbox: Checkbox, value: u16) Checkbox
+titan.controls.checkbox.mixed | fn | ui/ymui/titan/controls/checkbox.zig:82 | fn mixed(checkbox: Checkbox, value: bool) Checkbox
+titan.controls.checkbox.invalid | fn | ui/ymui/titan/controls/checkbox.zig:88 | fn invalid(checkbox: Checkbox, value: bool) Checkbox
+titan.controls.checkbox.cell_text | fn | ui/ymui/titan/controls/checkbox.zig:95 | fn cell_text(on: bool, is_mixed: bool) []const u8 | The text of the box in a terminal.
+titan.controls.checkbox.show | fn | ui/ymui/titan/controls/checkbox.zig:101 | fn show(checkbox: Checkbox, ctx: *Context, src: SourceLocation) Error!bool | Draws the checkbox. True when the value toggled.
+titan.controls.checkbox.element | fn | ui/ymui/titan/controls/checkbox.zig:204 | fn element(checkbox: Checkbox) elements.Element | The checkbox as an element of a tree. The element's tag, tab index and disabled flag apply.
 titan.controls.chevron.Look | struct | ui/ymui/titan/controls/chevron.zig:17 | const Look = struct { color, tag } | The look of `put`. A tag makes the chevron a click target: `Context.find_tag` gives it.
 titan.controls.chevron.Set | enum | ui/ymui/titan/controls/chevron.zig:23 | const Set = enum { lucide, octicon } | The icon family of the glyph: the sidebar draws its folds with octicons.
 titan.controls.chevron.icon_of | fn | ui/ymui/titan/controls/chevron.zig:26 | fn icon_of(open: bool) command.Icon | The glyph of a fold that is `open`.
@@ -1753,10 +1794,10 @@ titan.controls.field.tag | fn | ui/ymui/titan/controls/field.zig:75 | fn tag(fie
 titan.controls.field.begin | fn | ui/ymui/titan/controls/field.zig:89 | fn begin(field: Field, ctx: *Context, src: SourceLocation) Error!Opened | Opens a field for one control. Pass `invalid` to its style states and call `end`.
 titan.controls.field.end | fn | ui/ymui/titan/controls/field.zig:115 | fn end(ctx: *Context) void
 titan.controls.find_bar.Matches | struct | ui/ymui/titan/controls/find_bar.zig:19 | const Matches = struct { at, total, capped }
-titan.controls.find_bar.Options | struct | ui/ymui/titan/controls/find_bar.zig:27 | const Options = struct { key, tag, input_tag, count_tag, previous_tag, next_tag, close_tag, label, matches, focus, width, tab_index }
-titan.controls.find_bar.Action | enum | ui/ymui/titan/controls/find_bar.zig:46 | const Action = enum(u8) { none, previous, next, close }
-titan.controls.find_bar.Response | struct | ui/ymui/titan/controls/find_bar.zig:48 | const Response = struct { changed, action, input }
-titan.controls.find_bar.show | fn | ui/ymui/titan/controls/find_bar.zig:59 | fn show(ctx: *Context, src: SourceLocation, query: *TextField.TextBuffer, options: Options) Error!Response
+titan.controls.find_bar.Options | struct | ui/ymui/titan/controls/find_bar.zig:27 | const Options = struct { key, tag, input_tag, count_tag, previous_tag, next_tag, close_tag, case_tag, label, matches, case_sensitive, compact_count, floating...
+titan.controls.find_bar.Action | enum | ui/ymui/titan/controls/find_bar.zig:53 | const Action = enum(u8) { none, previous, next, close }
+titan.controls.find_bar.Response | struct | ui/ymui/titan/controls/find_bar.zig:55 | const Response = struct { changed, action, input }
+titan.controls.find_bar.show | fn | ui/ymui/titan/controls/find_bar.zig:66 | fn show(ctx: *Context, src: SourceLocation, query: *TextField.TextBuffer, options: Options) Error!Response
 titan.controls.form.Row | struct | ui/ymui/titan/controls/form.zig:45 | const Row = struct { invalid, disabled }
 titan.controls.form.Control | struct | ui/ymui/titan/controls/form.zig:47 | const Control = struct { id, submitted }
 titan.controls.form.Submit | struct | ui/ymui/titan/controls/form.zig:53 | const Submit = struct { label, tag, disabled }
@@ -1827,8 +1868,8 @@ titan.controls.kit_button.danger | fn | ui/ymui/titan/controls/kit_button.zig:98
 titan.controls.kit_button.link | fn | ui/ymui/titan/controls/kit_button.zig:102 | fn link(name: []const u8) Element
 titan.controls.kit_button.wide | fn | ui/ymui/titan/controls/kit_button.zig:137 | fn wide(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!bool | `draw` with the wide inset.
 titan.controls.kit_button.draw | fn | ui/ymui/titan/controls/kit_button.zig:145 | fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!bool | A button with a text, in the height of its size. True on a click (a left press and its
-titan.controls.kit_button.draw_inline | fn | ui/ymui/titan/controls/kit_button.zig:300 | fn draw_inline(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!bool | A faint small text in the height of its row, with no frame: an action that sits in a line of
-titan.controls.kit_button.interaction_of | fn | ui/ymui/titan/controls/kit_button.zig:349 | fn interaction_of(ctx: *Context, src: SourceLocation, key: Key, supplied: ?element.Interaction, options: element.InteractOptions) Error!element.Interaction | The input of a button: the `supplied` hit, or the events of the id that `src` and `key`
+titan.controls.kit_button.draw_inline | fn | ui/ymui/titan/controls/kit_button.zig:340 | fn draw_inline(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!bool | A faint small text in the height of its row, with no frame: an action that sits in a line of
+titan.controls.kit_button.interaction_of | fn | ui/ymui/titan/controls/kit_button.zig:389 | fn interaction_of(ctx: *Context, src: SourceLocation, key: Key, supplied: ?element.Interaction, options: element.InteractOptions) Error!element.Interaction | The input of a button: the `supplied` hit, or the events of the id that `src` and `key`
 titan.controls.kit_toggle.LabelPlacement | enum | ui/ymui/titan/controls/kit_toggle.zig:23 | const LabelPlacement = enum(u8) { before, after }
 titan.controls.kit_toggle.Options | struct | ui/ymui/titan/controls/kit_toggle.zig:25 | const Options = struct { key, tag, disabled, tab_index, label_placement, size, hint }
 titan.controls.kit_toggle.new | fn | ui/ymui/titan/controls/kit_toggle.zig:36 | fn new(name: []const u8) Element
@@ -1862,8 +1903,8 @@ titan.controls.number_input.presets | fn | ui/ymui/titan/controls/number_input.z
 titan.controls.number_input.steppers | fn | ui/ymui/titan/controls/number_input.zig:220 | fn steppers(input: NumberInput, shown: bool) NumberInput | Shows or hides the `−` and `+` step buttons (default: true).
 titan.controls.number_input.slider_width | fn | ui/ymui/titan/controls/number_input.zig:227 | fn slider_width(input: NumberInput, sizing: element.Sizing) NumberInput | Sets the track width of the paired slider when `mode` is `.slider` or `.both`.
 titan.controls.number_input.show | fn | ui/ymui/titan/controls/number_input.zig:318 | fn show(input: NumberInput, ctx: *Context, src: SourceLocation) Error!bool | A number field between a − and a + button. True when `value` changed.
-titan.controls.option_row.Look | struct | ui/ymui/titan/controls/option_row.zig:16 | const Look = struct { hint, label, description, one_line, picked, keyed, hot }
-titan.controls.option_row.new | fn | ui/ymui/titan/controls/option_row.zig:30 | fn new(look: Look) Element
+titan.controls.option_row.Look | struct | ui/ymui/titan/controls/option_row.zig:16 | const Look = struct { hint, label, description, one_line, picked, keyed, hot, framed }
+titan.controls.option_row.new | fn | ui/ymui/titan/controls/option_row.zig:32 | fn new(look: Look) Element
 titan.controls.otp_input.DIGITS_MAX | const | ui/ymui/titan/controls/otp_input.zig:13 | const DIGITS_MAX = 12
 titan.controls.otp_input.Code | struct | ui/ymui/titan/controls/otp_input.zig:16 | const Code = struct { bytes, len }
 titan.controls.otp_input.Code.text | fn | ui/ymui/titan/controls/otp_input.zig:20 | fn text(code: *const Code) []const u8

@@ -32,6 +32,37 @@ pub const USER_MORE_H: f32 = 352;
 pub const USER_MORE_BITS: u6 = 6;
 pub const USER_MORE_MAX: u8 = (@as(u8, 1) << USER_MORE_BITS) - 1;
 
+/// Workbench v2 responsive reading-column width presets (`F-07.9`, HTML 3503-3589).
+pub const ChatWidthMode = enum(u8) {
+    comfortable,
+    wide,
+    full,
+
+    /// Maximum reading column width in logical pixels (`820px` / `1040px` / unbounded).
+    pub fn max_column_px(mode: ChatWidthMode) f32 {
+        return switch (mode) {
+            .comfortable => 820,
+            .wide => 1040,
+            .full => std.math.inf(f32),
+        };
+    }
+
+    pub fn next(mode: ChatWidthMode) ChatWidthMode {
+        return switch (mode) {
+            .comfortable => .wide,
+            .wide => .full,
+            .full => .comfortable,
+        };
+    }
+
+    pub fn label(mode: ChatWidthMode) []const u8 {
+        return switch (mode) {
+            .comfortable => "Comfortable (820px)",
+            .wide => "Wide (1040px)",
+            .full => "Full",
+        };
+    }
+};
 /// Closed set of timeline entry kinds for layout/grouping decisions.
 pub const EntryKind = enum(u8) {
     user,

@@ -388,9 +388,16 @@ const DOC_PREVIEW_BASELINE_S1 =
     \\border 8,381.25 624x1 color=border kind=thin radius=none width=0,0,1,0
     \\scissor_start 8,402.5 624x85
     \\rectangle 8,402.5 624x85 color=title_bar radius=card tag=markdown_fence
+    \\rectangle 8,402.5 624x34 color=bubble radius=none
     \\text 22,411.5 16x16 role=ui color=muted "▯" icon=file
-    \\text 22,436.5 144x16 role=mono color=text "const answer = 42;"
-    \\text 22,456 112x16 role=mono color=text "return answer;"
+    \\text 40,411.5 24x16 role=mono color=muted "zig"
+    \\border 8,402.5 624x34 color=border kind=thin radius=none width=0,0,0,1
+    \\text 22,438.25 8x16 role=mono color=line_number "1"
+    \\border 8,436.5 24x19.5 color=border kind=thin radius=none width=0,1,0,0
+    \\text 36,438.25 144x16 role=mono color=text "const answer = 42;"
+    \\text 22,457.75 8x16 role=mono color=line_number "2"
+    \\border 8,456 24x19.5 color=border kind=thin radius=none width=0,1,0,0
+    \\text 36,457.75 112x16 role=mono color=text "return answer;"
     \\border 8,402.5 624x85 color=border kind=thin radius=card width=1,1,1,1 tag=markdown_fence
     \\scissor_end 0,0 0x0
     \\rectangle 8,497.5 164x100.5 color=surface radius=round
@@ -475,9 +482,16 @@ const DOC_PREVIEW_BASELINE_S2 =
     \\border 16,762.5 1248x2 color=border kind=thin radius=none width=0,0,2,0
     \\scissor_start 16,805 1248x170
     \\rectangle 16,805 1248x170 color=title_bar radius=card tag=markdown_fence
+    \\rectangle 16,805 1248x68 color=bubble radius=none
     \\text 44,823 32x32 role=ui color=muted "▯" icon=file
-    \\text 44,873 144x16 role=mono color=text "const answer = 42;"
-    \\text 44,912 112x16 role=mono color=text "return answer;"
+    \\text 80,831 24x16 role=mono color=muted "zig"
+    \\border 16,805 1248x68 color=border kind=thin radius=none width=0,0,0,2
+    \\text 36,884.5 8x16 role=mono color=line_number "1"
+    \\border 16,873 32x39 color=border kind=thin radius=none width=0,2,0,0
+    \\text 56,884.5 144x16 role=mono color=text "const answer = 42;"
+    \\text 36,923.5 8x16 role=mono color=line_number "2"
+    \\border 16,912 32x39 color=border kind=thin radius=none width=0,2,0,0
+    \\text 56,923.5 112x16 role=mono color=text "return answer;"
     \\border 16,805 1248x170 color=border kind=thin radius=card width=2,2,2,2 tag=markdown_fence
     \\scissor_end 0,0 0x0
     \\rectangle 16,995 216x201 color=surface radius=round
