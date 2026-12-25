@@ -63,38 +63,41 @@ s{}:parse_files({json=true}|{jsonl=true}|fn) (flattens JSON keys + path,dir) | f
 ucture -> symbols{} (not grep): use into=\"<dir|file>\" with path={src dirs} across module boundarie
 s (not repo-wide refs on \".\" or >4KB regexes; partial/more=true cannot prove absence) for callers/
 impact (kind=\"callers\"|\"calls\"|\"refs\", :where{receiver=\"\"}), dead exports (defs:where{name={
-not_in=...}}), or coupling (one_of=defs:pluck(\"name\") + :agg); add body=true or :read() in 1 call.
- Syntax: in tail is workspace-only (installed grammars work on external path= too; without a grammar
-, grep{extract=true} named captures + :agg(\"path\") + files{}:inner_join stands in for symbols{}). 
-Literals/errors -> grep{body=true}.\n- Compute the final filter/join/agg directly in 1 call (glob=\"
-!*test*,!*Test*\" drops test files & dirs; test_block=false drops inline tests) and keep outputs com
-pact (prefer symbols{body=true}/:agg()/:limit(15) or <=180L read{} slices over batching large reads)
-; bind `local q = ...` to reuse 1 scan.\n- Batch independent queries top-level (parallel); use 1 rep
-o-wide query or files{}:parse_files() instead of calling read{}/grep{} inside :map().\n\nEdit, FS & 
-Exec:\n- edit (positional on read files; edits={} uses original line numbers, atomic): edit{path, ed
-its={{lines={\"a#tag\",\"b#tag\"}, replace=[=e[...]=e]}, {line=\"c#tag\", before|after=[=e[...]=e]}}
-} (replace=\"\" deletes; \"\\n\" = 1 empty line; append at last #tag; seen=true only for check/lint/
-diff lines). Or anchor/bulk: edit{path?, glob?, qid?, find=..., with=..., steps?={{find,with,regex?}
-}, regex?=false, expect?} (expect = total replacements across all steps/files). edit{} throws on a t
-ag/find mismatch: no `if not e.ok` branch after it.\n- write{path, content} | write{path, append=\"t
-ext\"} | FS utils (help{load=\"fs\"}): mv|cp|mkdir|rm|chmod|ln|touch|stat|disk_free|du|sha256|which|
-diff|tar|unzip.\n- git{\"status\",\"-s\"} | git{args={...}, dir?, expect?} -> {ok,exit,text,stdout,s
-tderr} (.stdout; help{load=\"git\"}; lines->rows: .stdout:split(\"\\n\"):reduce(...)->:entries():ord
-er_by(\"-value\"):inner_join(files{...},{on=\"path\"})).\n- run{cmd=\"str\"|{...}, cwd?, timeout?, b
-ackground?, expect?=\"ok\"|\"any\"|\"fail\"} -> {ok,exit,state,text,tail,ms,job?} (no .stdout; ok if
-f exit==0; jobs: help{load=\"waits\"}).\n- Lua & Regex (RE2+lookaround; help{load=\"regex\"}): skill
-{load=\"name\"}->str, json.encode(v), try(json.decode(s)):or_else(fb), re.match/find/find_all/gsub (
-s:re_gsub->str; `.` matches \\n in re.*).\nHelp: help{db=\"session\"|\"project\"|\"planner\"|\"ymir\
-"} | help{load=\"http\"} | help{load=topic} (data|regex|expect|plan|waits|git|fs|lessons|workflow|ht
-tp) | help(\"word\") | signature(\"name\") | contract(\"name\").\nControl (help{load=\"workflow\"} |
- help{load=\"plan\"}): workflow.catalog{match?,tag?,tier?}->{workflows,count,text} | workflow.start{
-name|path|code,args?,model?,effort?,models?,context?}->{run,text} | workflow.wait{ids={...}} | workf
-low.{status,cancel,handoff,list,cleanup,resume,patch} (async mail, never poll) | plan{title,steps={\
-"...\"}} | plan{step=N,state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"} | plan{action=\"l
-ist\"|\"show\"|\"drop\",id=N} | ask_user{questions={{question,kind?=\"choice\"|\"confirm\"|\"number\
-"|\"rank\"|\"text\",options?,input?,min?,max?,default?,presets?}}}->str | msg{to,text} | wait{mail=t
-rue,seconds?=30} | wait_for{job=J}.","parameters":{"type":"object","properties":{"code":{"type":"str
-ing","description":"Lua 5.4 script (tagged raw strings [=tag[...]=tag], never [[...]] or [=[...]=]).
-"}},"required":["code"]},"strict":false}],"tool_choice":"auto","parallel_tool_calls":true,"include":
-["reasoning.encrypted_content"],"prompt_cache_key":"s_request","context_management":[{"type":"compac
-tion","compact_threshold":144500}],"reasoning":{"summary":"auto"}}
+not_in=...}}), or coupling (one_of=defs:pluck(\"name\") + :agg, joined with defs:agg(\"name\",{defs=
+\"count\",path=\"first(path)\",line=\"first(line)\"}) in 1 call); add body=true or :read() in 1 call
+. Syntax: in tail is workspace-only (installed grammars work on external path= too; without a gramma
+r, grep{extract=true} named captures + :agg(\"path\") + files{}:inner_join stands in for symbols{}).
+ Literals/errors -> grep{kinds={\"string\"}, body=true} (filter by keyword, not all quotes or stacke
+d read{} slices).\n- Compute the final filter/join/agg directly in 1 call (glob=\"!*test*,!*Test*\" 
+drops test files & dirs; test_block=false drops inline tests), use :left_join/:index_by across two c
+ollections (never nested :where(fn)+:any(fn)), and keep outputs compact (prefer symbols{body=true}/:
+agg()/:limit(15) or <=180L read{} slices over batching large reads); bind `local q = ...` to reuse 1
+ scan (check agg.more, not raw q.more/q:limit() which hits row caps).\n- Batch independent queries t
+op-level (parallel); use 1 repo-wide query or files{}:parse_files() instead of calling read{}/grep{}
+ inside :map().\n\nEdit, FS & Exec:\n- edit (positional on read files; edits={} uses original line n
+umbers, atomic): edit{path, edits={{lines={\"a#tag\",\"b#tag\"}, replace=[=e[...]=e]}, {line=\"c#tag
+\", before|after=[=e[...]=e]}}} (replace=\"\" deletes; \"\\n\" = 1 empty line; append at last #tag; 
+seen=true only for check/lint/diff lines). Or anchor/bulk: edit{path?, glob?, qid?, find=..., with=.
+.., steps?={{find,with,regex?}}, regex?=false, expect?} (expect = total replacements across all step
+s/files). edit{} throws on a tag/find mismatch: no `if not e.ok` branch after it.\n- write{path, con
+tent} | write{path, append=\"text\"} | FS utils (help{load=\"fs\"}): mv|cp|mkdir|rm|chmod|ln|touch|s
+tat|disk_free|du|sha256|which|diff|tar|unzip.\n- git{\"status\",\"-s\"} | git{args={...}, dir?, expe
+ct?} -> {ok,exit,text,stdout,stderr} (.stdout; help{load=\"git\"}; lines->rows: .stdout:split(\"\\n\
+"):reduce(...)->:entries():order_by(\"-value\"):inner_join(files{...},{on=\"path\"})).\n- run{cmd=\"
+str\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> {ok,exit,state,text,ta
+il,ms,job?} (no .stdout; ok iff exit==0; jobs: help{load=\"waits\"}).\n- Lua & Regex (RE2+lookaround
+; help{load=\"regex\"}): skill{load=\"name\"}->str, json.encode(v), try(json.decode(s)):or_else(fb),
+ re.match/find/find_all/gsub (s:re_gsub->str; `.` matches \\n in re.*).\nHelp: help{db=\"session\"|\
+"project\"|\"planner\"|\"ymir\"} | help{load=\"http\"} | help{load=topic} (data|regex|expect|plan|wa
+its|git|fs|lessons|workflow|http) | help(\"word\") | signature(\"name\") | contract(\"name\").\nCont
+rol (help{load=\"workflow\"} | help{load=\"plan\"}): workflow.catalog{match?,tag?,tier?}->{workflows
+,count,text} | workflow.start{name|path|code,args?,model?,effort?,models?,context?}->{run,text} | wo
+rkflow.wait{ids={...}} | workflow.{status,cancel,handoff,list,cleanup,resume,patch} (async mail, nev
+er poll) | plan{title,steps={\"...\"}} | plan{step=N,state=\"todo\"|\"active\"|\"done\"|\"skipped\"|
+\"blocked\"} | plan{action=\"list\"|\"show\"|\"drop\",id=N} | ask_user{questions={{question,kind?=\"
+choice\"|\"confirm\"|\"number\"|\"rank\"|\"text\",options?,input?,min?,max?,default?,presets?}}}->st
+r | msg{to,text} | wait{mail=true,seconds?=30} | wait_for{job=J}.","parameters":{"type":"object","pr
+operties":{"code":{"type":"string","description":"Lua 5.4 script (tagged raw strings [=tag[...]=tag]
+, never [[...]] or [=[...]=])."}},"required":["code"]},"strict":false}],"tool_choice":"auto","parall
+el_tool_calls":true,"include":["reasoning.encrypted_content"],"prompt_cache_key":"s_request","contex
+t_management":[{"type":"compaction","compact_threshold":144500}],"reasoning":{"summary":"auto"}}
