@@ -970,6 +970,11 @@ test "codemode description: structural integrity guards against prompt truncatio
     const wd_pos = std.mem.find(u8, main_desc[r_pos..e_pos], "- Whole defs").?;
     const nu_pos = std.mem.find(u8, main_desc[r_pos..e_pos], "- Never used, in the whole ").?;
     try testing.expect(wd_pos < nu_pos);
+    try testing.expect(std.mem.find(
+        u8,
+        main_desc,
+        "expect=N checks TOTAL changes across all steps",
+    ) != null);
 }
 
 test "codemode description: error forms, result states and the cuts of their recipes" {

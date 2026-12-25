@@ -8,7 +8,7 @@
     .guard_edit =
     \\- Turn 1 discovery (1 parallel call): batch named <=800L files + symbols{name={...}, body=true} for named handlers/types (never regex grep for defs) + *_test.* listing -- never spend turn 1 on files{} alone.
     \\- Turn 2 (at most): batch the existing test file + remaining helper/type defs via symbols{name={...}, body=true}, then start editing on turn 2 or 3 (never spend turns 3-5 re-reading).
-    \\- Edit via unique anchor (find/with + expect=1 or steps={}) when unique, else positional lines/#tag (or seen=true when lines are in context); keep diffs surgical and append tests to the existing test file. Batch source edits + check{}, then test edits + narrow tests{} (or 1 call when small); stop when tests pass.
+    \\- Edit via unique anchor (find/with + expect=1, or steps={} without expect=1) when unique, else positional lines/#tag (or seen=true when lines are in context); keep diffs surgical and append tests to the existing test file. Batch source edits + check{}, then test edits + narrow tests{} (or 1 call when small); stop when tests pass.
     \\
     ,
     .guard_read =

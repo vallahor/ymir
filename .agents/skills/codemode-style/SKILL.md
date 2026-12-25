@@ -296,7 +296,7 @@ edit{
 ```
 ### CM7b. Single-file anchor & bulk replace (`edit{}` with `find`/`with` or `steps`)
 
-- **Preferred for unique single-site edits (no `#tag` counting needed):** `edit{path=p, find=[=a[old]=a], with=[=b[new]=b], expect=1}` or atomic multi-hunk `steps={{find=..., with=...}, ...}`. Updates read-state automatically.
+- **Preferred for unique single-site edits (no `#tag` counting needed):** `edit{path=p, find=[=a[old]=a], with=[=b[new]=b], expect=1}` or atomic multi-hunk `steps={{find=..., with=...}, ...}` (`expect=N` checks **total** changes across all steps — use `expect=1` for single `find`/`with`, and omit `expect` or pass `expect=#steps` for `steps={}`). Updates read-state automatically.
 - **Single pattern replace-all (no `steps` needed):** replaces every occurrence of `find` with `with`
   in one file (`path=`) or many (`paths=`/`glob=`/`qid=`). Add `kinds={"code"}` to skip comments and
   strings via Tree-sitter.
