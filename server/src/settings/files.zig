@@ -1,7 +1,12 @@
 //! The settings files: read a layer from its file, stamp the files for reload, and write keys
-//! atomically. The files are user JSON objects with no version field; a write keeps every
-//! other key (unknown ones too) and their order. Every call takes the folder that relative paths
-//! start from, so tests pass a temporary folder.
+//! atomically. The files are user ZON structs or JSON objects with no version field; a write
+//! keeps every other key (unknown ones too) and their order. Every call takes the folder that
+//! relative paths start from, so tests pass a temporary folder.
+//!
+//! A layer is named by the path of its `settings.json`. When `settings.zon` is next to the global
+//! one, that file is the layer and `settings.json` is not read. A write keeps the format of the
+//! file that is there; a new global file is `settings.zon`. The other layers are JSON only: the
+//! policy guards protect their `settings.json` by name, so a run could write a ZON file there.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -10,6 +15,7 @@ const layers = @import("layers.zig");
 const paths = @import("../platform/paths.zig");
 const scan = @import("../wire/scan.zig");
 const json5 = @import("json5.zig");
+const zon = @import("zon.zig");
 const codec = @import("../wire/codec.zig");
 const Document = @import("../wire/document.zig");
 const Index = Document.Index;
@@ -21,6 +27,48 @@ const Member = layers.Member;
 pub const FILE_BYTES_MAX: u32 = 4 * 1024 * 1024;
 
 pub const Error = std.mem.Allocator.Error || std.Io.Cancelable;
+
+pub const Format = enum { json, zon };
+
+/// The ZON file of a layer, next to its `settings.json`.
+pub const ZON_FILE = "settings.zon";
+
+/// The path of the ZON file next to `path`, in `buffer`; null: `path` is not the `settings.json`
+/// of a `.ymir` folder (the local and session files, and a state folder of another name, are
+/// not), or it does not fit.
+fn zon_path(buffer: []u8, path: []const u8) ?[]const u8 {
+    if (!std.mem.eql(u8, std.fs.path.basename(path), paths.SETTINGS_FILE)) return null;
+    const state = std.fs.path.dirname(path) orelse return null;
+    if (!std.mem.eql(u8, std.fs.path.basename(state), paths.STATE_FOLDER)) return null;
+    const folder = path[0 .. path.len - paths.SETTINGS_FILE.len];
+    return std.mem.print(buffer, "{s}" ++ ZON_FILE, .{folder}) catch null;
+}
+
+/// The format of the layer at `path`: ZON when its ZON file is there. One that is there but
+/// cannot be read is still the layer: its read fails, and the JSON file does not replace it.
+fn format_of(io: std.Io, dir: std.Io.Dir, path: []const u8) std.Io.Cancelable!Format {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const native = zon_path(&buffer, path) orelse return .json;
+    _ = dir.statFile(io, native, .{}) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        error.FileNotFound, error.NotDir => .json,
+        else => .zon,
+    };
+    return .zon;
+}
+
+/// The path of the layer's file in `format`.
+fn path_in(
+    arena: std.mem.Allocator,
+    path: []const u8,
+    format: Format,
+) std.mem.Allocator.Error![]const u8 {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    return switch (format) {
+        .json => path,
+        .zon => try arena.dupe(u8, zon_path(&buffer, path) orelse path),
+    };
+}
 
 /// The file of each layer; null: that layer has no file here.
 pub const Files = struct {
@@ -90,32 +138,96 @@ pub fn parse_members(arena: std.mem.Allocator, text: []const u8) std.mem.Allocat
     // The members are checked after the parse, so their own lines are not known: line 1.
     if (value != .object) return .{ .failed = .{ .line = 1, .why = "not a JSON object" } };
     const object = value.object;
-    if (object.count() > layers.MEMBERS_MAX) {
-        return .{ .failed = .{ .line = 1, .why = try arena.print(
-            "more than {d} keys",
-            .{layers.MEMBERS_MAX},
-        ) } };
-    }
+    if (object.count() > layers.MEMBERS_MAX) return too_many_keys(arena);
     const members = try arena.alloc(Member, object.count());
     for (object.keys(), object.values(), members) |key, member_value, *member| {
-        const json = std.json.Stringify.valueAlloc(
-            arena,
-            member_value,
-            .{},
-        ) catch return error.OutOfMemory;
-        // `compact` gives the server's own form of the value; it refuses a number out of f64.
-        const compact_value = compact(arena, json) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return .{ .failed = .{
-                .line = 1,
-                .why = try arena.print("the key {s}: not a JSON value", .{try quoted(arena, key)}),
-            } },
-        };
-        member.* = .{ .key = key, .value = compact_value };
+        const text_value = try compact_text(arena, member_value) orelse
+            return bad_member(arena, key);
+        member.* = .{ .key = key, .value = text_value };
     }
     assert(members.len == object.count());
     assert(members.len <= layers.MEMBERS_MAX);
     return .{ .members = members };
+}
+
+/// `parse_members` for the ZON text of a layer: the same members as its JSON form gives.
+pub fn parse_zon_members(
+    arena: std.mem.Allocator,
+    text: []const u8,
+) std.mem.Allocator.Error!Parsed {
+    assert(text.len <= FILE_BYTES_MAX);
+    var diagnostics: zon.Diagnostics = .{};
+    const tree = zon.parse(arena, text, &diagnostics) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidZon => return .{ .failed = .{
+            .line = diagnostics.line,
+            .why = diagnostics.message,
+        } },
+    };
+    const root = tree.root() orelse
+        return .{ .failed = .{ .line = 1, .why = "not a ZON struct" } };
+    if (root.names.len > layers.MEMBERS_MAX) return too_many_keys(arena);
+    const members = try arena.alloc(Member, root.names.len);
+    for (members, 0..) |*member, position| {
+        const key = tree.name(root, @intCast(position));
+        const value = try zon_value(arena, &tree, root, @intCast(position), .object) orelse
+            return bad_member(arena, key);
+        member.* = .{ .key = key, .value = value };
+        // `.{}` is an object or an array: a known setting takes the one that is valid for it.
+        const setting = table.find(key) orelse continue;
+        if (try layers.valid(arena, setting, value)) continue;
+        const listed = try zon_value(arena, &tree, root, @intCast(position), .array) orelse
+            continue;
+        if (try layers.valid(arena, setting, listed)) member.value = listed;
+    }
+    return .{ .members = members };
+}
+
+fn zon_value(
+    arena: std.mem.Allocator,
+    tree: *const zon.Tree,
+    root: zon.Members,
+    position: u32,
+    empty: zon.Empty,
+) std.mem.Allocator.Error!?[]const u8 {
+    const value = tree.value(arena, root, position, empty) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidZon => return null,
+    };
+    return compact_text(arena, value);
+}
+
+fn parse_text(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    format: Format,
+) std.mem.Allocator.Error!Parsed {
+    return switch (format) {
+        .json => parse_members(arena, text),
+        .zon => parse_zon_members(arena, text),
+    };
+}
+
+/// The server's own form of `value`; null: not a value it takes (a number out of f64).
+fn compact_text(
+    arena: std.mem.Allocator,
+    value: std.json.Value,
+) std.mem.Allocator.Error!?[]const u8 {
+    const json = std.json.Stringify.valueAlloc(arena, value, .{}) catch return error.OutOfMemory;
+    return compact(arena, json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+}
+
+fn too_many_keys(arena: std.mem.Allocator) std.mem.Allocator.Error!Parsed {
+    const why = try arena.print("more than {d} keys", .{layers.MEMBERS_MAX});
+    return .{ .failed = .{ .line = 1, .why = why } };
+}
+
+fn bad_member(arena: std.mem.Allocator, key: []const u8) std.mem.Allocator.Error!Parsed {
+    const why = try arena.print("the key {s}: not a JSON value", .{try quoted(arena, key)});
+    return .{ .failed = .{ .line = 1, .why = why } };
 }
 
 fn quoted(arena: std.mem.Allocator, key: []const u8) std.mem.Allocator.Error![]const u8 {
@@ -147,15 +259,20 @@ pub const Read = struct {
     /// file could not be read or parsed (`path:line: why`): the layer is empty and its policy
     /// fails closed.
     failure: ?[]const u8 = null,
+    /// Which of the layer's two files was read.
+    format: Format = .json,
 };
 
-/// The layer in the file at `path`. Strings live in `arena`.
+/// The layer whose `settings.json` is `path`, from its ZON file when that is there. Strings live
+/// in `arena`.
 pub fn read_layer(
     arena: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
-    path: []const u8,
+    json_path: []const u8,
 ) Error!Read {
+    const format = try format_of(io, dir, json_path);
+    const path = try path_in(arena, json_path, format);
     const text = dir.readFileAlloc(
         io,
         path,
@@ -163,12 +280,16 @@ pub fn read_layer(
         .limited(FILE_BYTES_MAX),
     ) catch |err| switch (err) {
         error.FileNotFound => return .{},
-        else => return .{ .failure = try io_failure(arena, err, path, "not readable") },
+        else => return .{
+            .failure = try io_failure(arena, err, path, "not readable"),
+            .format = format,
+        },
     };
-    switch (try parse_members(arena, text)) {
-        .members => |members| return .{ .values = .{ .members = members } },
+    switch (try parse_text(arena, text, format)) {
+        .members => |members| return .{ .values = .{ .members = members }, .format = format },
         .failed => |failed| return .{
             .failure = try arena.print("{s}:{d}: {s}", .{ path, failed.line, failed.why }),
+            .format = format,
         },
     }
 }
@@ -231,20 +352,28 @@ pub const Stamp = struct {
     size: u64 = 0,
     inode: std.Io.File.INode = 0,
     content_hash: u64 = 0,
+    /// Which of the layer's two files this is.
+    format: Format = .json,
 
     pub fn eql(a: Stamp, b: Stamp) bool {
         return a.mtime_ns == b.mtime_ns and a.size == b.size and
-            a.inode == b.inode and a.content_hash == b.content_hash;
+            a.inode == b.inode and a.content_hash == b.content_hash and a.format == b.format;
     }
 };
 
 pub const Stamps = std.EnumArray(Layer, Stamp);
 
 pub fn stamp(io: std.Io, dir: std.Io.Dir, path: ?[]const u8) std.Io.Cancelable!Stamp {
-    const file_path = path orelse return .{};
+    const json_path = path orelse return .{};
+    const format = try format_of(io, dir, json_path);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const file_path = switch (format) {
+        .json => json_path,
+        .zon => zon_path(&buffer, json_path) orelse json_path,
+    };
     const stat = dir.statFile(io, file_path, .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
-        else => return .{},
+        else => return .{ .format = format },
     };
     const content_hash = hash_file(io, dir, file_path, stat.size) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
@@ -255,6 +384,7 @@ pub fn stamp(io: std.Io, dir: std.Io.Dir, path: ?[]const u8) std.Io.Cancelable!S
         .size = stat.size,
         .inode = stat.inode,
         .content_hash = content_hash,
+        .format = format,
     };
 }
 
@@ -348,10 +478,24 @@ pub fn read_all(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, files: Fi
     for ([_]Layer{ .global, .project_shared, .project, .session }) |layer| {
         const path = files.of(layer) orelse continue;
         const read = try read_layer(arena, io, dir, path);
+        if (read.format == .zon and !is_global(files, path)) {
+            // Refused, not skipped: rules that the user wrote there must not be lost in silence.
+            raw.failures.set(layer, try arena.print(
+                "{s}: only the global layer reads " ++ ZON_FILE ++ "; use " ++
+                    paths.SETTINGS_FILE ++ " here",
+                .{try path_in(arena, path, .zon)},
+            ));
+            continue;
+        }
         raw.failures.set(layer, read.failure);
         raw.values.set(layer, read.values);
     }
     return raw;
+}
+
+/// Whether `path` is the global file: in the home folder the project's shared file is that file.
+fn is_global(files: Files, path: []const u8) bool {
+    return if (files.global) |global| std.mem.eql(u8, global, path) else false;
 }
 
 /// Reads every layer's file in merge order: global, project_shared, project, session.
@@ -378,7 +522,8 @@ pub fn build(
     var rejected: std.ArrayList([]const u8) = .empty;
     var broken: table.Layers = .{};
     for ([_]Layer{ .global, .project_shared, .project, .session }) |layer| {
-        const path = files.of(layer) orelse continue;
+        const json_path = files.of(layer) orelse continue;
+        const path = try path_in(arena, json_path, raw.stamps.get(layer).format);
         if (raw.failures.get(layer)) |failure| {
             try errors.append(arena, failure);
             try rejected.append(arena, failure);
@@ -444,10 +589,11 @@ pub fn write(
     arena: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
-    path: []const u8,
+    json_path: []const u8,
     layer: Layer,
     pairs: []const Pair,
 ) Error!?[]const u8 {
+    const path = try path_in(arena, json_path, try format_of(io, dir, json_path));
     for (pairs) |pair| {
         const check: layers.WriteCheck = if (table.is_own_key(pair.key))
             .bad_value
@@ -463,7 +609,9 @@ pub fn write(
         } else null;
         try compact_pairs.append(arena, .{ .key = pair.key, .value = value });
     }
-    return switch (try write_checked(arena, io, dir, path, compact_pairs.items, null)) {
+    const new_file: Format = if (layer == .global) .zon else .json;
+    const items = compact_pairs.items;
+    return switch (try write_as(arena, io, dir, json_path, items, null, new_file)) {
         .refused => |text| text,
         .unchanged, .written => null,
     };
@@ -486,15 +634,31 @@ pub fn write_checked(
     arena: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
-    path: []const u8,
+    json_path: []const u8,
     pairs: []const Pair,
     current: ?[]const Member,
 ) Error!Written {
+    // No caller writes the project shared layer, so a path that can be ZON is the global one.
+    return write_as(arena, io, dir, json_path, pairs, current, .zon);
+}
+
+/// `new_file`: the format of the file when the layer has none.
+fn write_as(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    json_path: []const u8,
+    pairs: []const Pair,
+    current: ?[]const Member,
+    new_file: Format,
+) Error!Written {
+    const format = try format_of(io, dir, json_path);
+    const path = try path_in(arena, json_path, format);
     var members: std.ArrayList(Member) = .empty;
     if (current) |known| {
         try members.appendSlice(arena, known);
     } else if (dir.readFileAlloc(io, path, arena, .limited(FILE_BYTES_MAX))) |text| {
-        switch (try parse_members(arena, text)) {
+        switch (try parse_text(arena, text, format)) {
             .members => |got| try members.appendSlice(arena, got),
             .failed => |failed| return .{ .refused = try arena.print(
                 "{s}:{d}: {s} (not written: fix the file first)",
@@ -535,14 +699,74 @@ pub fn write_checked(
         }
     }
     if (!changed) return .unchanged;
-    const content = try pretty_file(arena, members.items);
+    const target: Target = if (format == .json and new_file == .zon and
+        try is_new(io, dir, json_path))
+    blk: {
+        const content = try pretty_file(arena, members.items, .zon);
+        // A value that ZON cannot hold keeps a new file in JSON.
+        if (try lost_in_zon(arena, members.items, content) != null) break :blk .{
+            .path = json_path,
+            .content = try pretty_file(arena, members.items, .json),
+        };
+        break :blk .{ .path = try path_in(arena, json_path, .zon), .content = content };
+    } else .{ .path = path, .content = try pretty_file(arena, members.items, format) };
+    if (format == .zon) if (try lost_in_zon(arena, members.items, target.content)) |key| {
+        return .{ .refused = try arena.print(
+            "{s}: the key {s} has a value that ZON cannot hold, such as an empty array where " ++
+                "an empty object can be (not written)",
+            .{ path, try quoted(arena, key) },
+        ) };
+    };
     write_atomic(
         io,
         dir,
-        path,
-        content,
-    ) catch |err| return .{ .refused = try io_failure(arena, err, path, "not written") };
+        target.path,
+        target.content,
+    ) catch |err| return .{ .refused = try io_failure(arena, err, target.path, "not written") };
     return .{ .written = members.items };
+}
+
+const Target = struct { path: []const u8, content: []const u8 };
+
+/// Whether the layer has no file yet and its new file can be ZON.
+fn is_new(io: std.Io, dir: std.Io.Dir, json_path: []const u8) std.Io.Cancelable!bool {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    if (zon_path(&buffer, json_path) == null) return false;
+    _ = dir.statFile(io, json_path, .{}) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        error.FileNotFound => true,
+        else => false,
+    };
+    return false;
+}
+
+/// The first key whose value does not read back from the ZON text `content`; null: each does.
+fn lost_in_zon(
+    arena: std.mem.Allocator,
+    members: []const Member,
+    content: []const u8,
+) std.mem.Allocator.Error!?[]const u8 {
+    if (members.len == 0) return null;
+    if (content.len > FILE_BYTES_MAX) return members[0].key;
+    const read = switch (try parse_zon_members(arena, content)) {
+        .members => |read| read,
+        .failed => |failed| {
+            // The text has at least one line per member, so the line leads to the member.
+            var line: u32 = 1;
+            for (members) |entry| {
+                const one = try pretty_file(arena, &.{entry}, .zon);
+                line += @intCast(std.mem.countScalar(u8, one, '\n') - 2);
+                if (failed.line <= line) return entry.key;
+            }
+            return members[0].key;
+        },
+    };
+    assert(read.len == members.len);
+    for (members, read) |entry, got| {
+        if (!std.mem.eql(u8, entry.key, got.key) or !std.mem.eql(u8, entry.value, got.value))
+            return entry.key;
+    }
+    return null;
 }
 
 fn write_atomic(
@@ -562,10 +786,11 @@ fn write_atomic(
 fn pretty_file(
     arena: std.mem.Allocator,
     members: []const Member,
+    format: Format,
 ) std.mem.Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    write_pretty_file(arena, w, members) catch |err| switch (err) {
+    write_pretty_file(arena, w, members, format) catch |err| switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
         // Each value is compact text that parsed before.
         else => unreachable,
@@ -573,31 +798,57 @@ fn pretty_file(
     return out.written();
 }
 
-fn write_pretty_file(arena: std.mem.Allocator, w: *std.Io.Writer, members: []const Member) !void {
-    if (members.len == 0) return w.writeAll("{}\n");
-    try w.writeByte('{');
+fn write_pretty_file(
+    arena: std.mem.Allocator,
+    w: *std.Io.Writer,
+    members: []const Member,
+    format: Format,
+) !void {
+    if (members.len == 0) return w.writeAll(if (format == .zon) ".{}\n" else "{}\n");
+    try w.writeAll(if (format == .zon) ".{" else "{");
     for (members, 0..) |entry, position| {
-        try w.writeAll(if (position > 0) ",\n  " else "\n  ");
-        try codec.write_string(w, entry.key);
-        try w.writeAll(": ");
-        // A compact scalar is already its pretty form.
-        if (entry.value.len > 0 and entry.value[0] != '{' and entry.value[0] != '[') {
+        if (position > 0) try w.writeByte(',');
+        try new_line(w, 1, format);
+        try write_key(w, entry.key, format);
+        // A compact JSON scalar is already its pretty form.
+        if (format == .json and entry.value.len > 0 and entry.value[0] != '{' and
+            entry.value[0] != '[')
+        {
             try w.writeAll(entry.value);
             continue;
         }
         var document = try Document.parse(arena, entry.value);
         defer document.deinit(arena);
-        try write_pretty(w, &document, 1);
+        try write_pretty(w, &document, 1, format);
     }
-    try w.writeAll("\n}\n");
+    try w.writeAll(if (format == .zon) ",\n}\n" else "\n}\n");
+}
+
+/// The name of an object's member and the sign before its value.
+fn write_key(w: *std.Io.Writer, name: []const u8, format: Format) std.Io.Writer.Error!void {
+    switch (format) {
+        .json => {
+            try codec.write_string(w, name);
+            try w.writeAll(": ");
+        },
+        .zon => {
+            try zon.write_name(w, name);
+            try w.writeAll(" = ");
+        },
+    }
 }
 
 /// Writes the document's value with one child per line, starting at indent `level`.
-fn write_pretty(w: *std.Io.Writer, document: *const Document, level: u32) codec.EncodeError!void {
+fn write_pretty(
+    w: *std.Io.Writer,
+    document: *const Document,
+    level: u32,
+    format: Format,
+) codec.EncodeError!void {
     const Frame = struct { node: Index, next: u32 };
     var stack: [scan.DEPTH_MAX]Frame = undefined;
     var depth: u32 = 0;
-    if (try write_open(w, document, .root)) {
+    if (try write_open(w, document, .root, format)) {
         stack[0] = .{ .node = .root, .next = 0 };
         depth = 1;
     }
@@ -609,22 +860,22 @@ fn write_pretty(w: *std.Io.Writer, document: *const Document, level: u32) codec.
         assert(frame.next <= document.len(frame.node));
         const object = document.tag(frame.node) == .object;
         if (frame.next == document.len(frame.node)) {
-            try new_line(w, level + depth - 1);
-            try w.writeByte(if (object) '}' else ']');
+            if (format == .zon) try w.writeByte(',');
+            try new_line(w, level + depth - 1, format);
+            try w.writeByte(if (object or format == .zon) '}' else ']');
             depth -= 1;
             continue;
         }
         if (frame.next > 0) try w.writeByte(',');
-        try new_line(w, level + depth);
+        try new_line(w, level + depth, format);
         var child: Index = undefined;
         if (object) {
             const entry = document.member(frame.node, frame.next);
-            try codec.write_string(w, entry.name);
-            try w.writeAll(": ");
+            try write_key(w, entry.name, format);
             child = entry.value;
         } else child = document.element(frame.node, frame.next);
         frame.next += 1;
-        if (try write_open(w, document, child)) {
+        if (try write_open(w, document, child, format)) {
             if (depth == scan.DEPTH_MAX) return error.TooDeep;
             stack[depth] = .{ .node = child, .next = 0 };
             depth += 1;
@@ -633,24 +884,40 @@ fn write_pretty(w: *std.Io.Writer, document: *const Document, level: u32) codec.
     assert(depth == 0);
 }
 
-fn new_line(w: *std.Io.Writer, level: u32) std.Io.Writer.Error!void {
+fn new_line(w: *std.Io.Writer, level: u32, format: Format) std.Io.Writer.Error!void {
+    const width: usize = if (format == .zon) 4 else 2;
     try w.writeByte('\n');
-    try w.splatByteAll(' ', @as(usize, level) * 2);
+    try w.splatByteAll(' ', level * width);
 }
 
 /// Writes a scalar or an empty container whole, or the opening of a container with children;
 /// true for the latter.
-fn write_open(w: *std.Io.Writer, document: *const Document, index: Index) codec.EncodeError!bool {
-    switch (document.tag(index)) {
-        .array, .object => |kind| {
-            if (document.len(index) == 0) {
-                try w.writeAll(if (kind == .object) "{}" else "[]");
-                return false;
-            }
-            try w.writeByte(if (kind == .object) '{' else '[');
-            return true;
+fn write_open(
+    w: *std.Io.Writer,
+    document: *const Document,
+    index: Index,
+    format: Format,
+) codec.EncodeError!bool {
+    const tag = document.tag(index);
+    switch (tag) {
+        .array, .object => {
+            const has_children = document.len(index) > 0;
+            const open: []const u8 = switch (format) {
+                .json => if (tag == .object) "{" else "[",
+                .zon => ".{",
+            };
+            const close: u8 = if (tag == .object or format == .zon) '}' else ']';
+            try w.writeAll(open);
+            if (!has_children) try w.writeByte(close);
+            return has_children;
         },
-        else => {
+        .string => {
+            if (format == .zon) {
+                try zon.write_string(w, document.string(index));
+            } else try document.encode(w, index);
+            return false;
+        },
+        .null, .false, .true, .integer, .float => {
             try document.encode(w, index);
             return false;
         },
@@ -1067,6 +1334,162 @@ test "settings files: JSON5 files are read and written back as JSON" {
         \\}
         \\
     , after);
+}
+
+test "settings files: a new global file is ZON, and it reads back" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = "home/.ymir/settings.json";
+    const pairs = [_]Pair{
+        .{ .key = "effort", .value = "\"high\"" },
+        .{ .key = "ui.name", .value = "\"ação \\\"x\\\"\\u0001\"" },
+        .{ .key = "ratio", .value = "[0.5,-3,{\"a\":null},9007199254740993]" },
+    };
+    try testing.expectEqual(null, try write(arena, testing.io, tmp.dir, path, .global, &pairs));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, path, .{}));
+    const read = try read_layer(arena, testing.io, tmp.dir, path);
+    try testing.expectEqual(null, read.failure);
+    for (pairs) |pair| {
+        const expected = try compact(arena, pair.value.?);
+        try testing.expectEqualStrings(expected, read.values.get(pair.key).?);
+    }
+    const text = try read_file(tmp.dir, "home/.ymir/settings.zon");
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\.{
+        \\    .effort = "high",
+        \\    .@"ui.name" = "ação \"x\"\x01",
+        \\    .ratio = .{
+        \\        0.5,
+        \\        -3,
+        \\        .{
+        \\            .a = null,
+        \\        },
+        \\        9007199254740993,
+        \\    },
+        \\}
+        \\
+    , text);
+}
+
+test "settings files: a ZON file of a project or session layer never gives a value" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const files: Files = .{
+        .global = "home/.ymir/settings.json",
+        .shared = "repo/.ymir/settings.json",
+        .local = "repo/.ymir/local/settings.json",
+        .session = "repo/.ymir/local/sessions/s/settings.json",
+    };
+    try tmp.dir.createDirPath(testing.io, "home/.ymir");
+    try tmp.dir.createDirPath(testing.io, "repo/.ymir/local/sessions/s");
+    const full = ".{ .mode = .full }";
+    const effort = [_]Pair{.{ .key = "effort", .value = "\"high\"" }};
+    // The policy guards do not know these files, so a run can write them.
+    for ([_]Layer{ .project, .session }) |layer| {
+        const path = files.of(layer).?;
+        const native = try arena.print("{s}/" ++ ZON_FILE, .{std.fs.path.dirname(path).?});
+        try put_file(tmp.dir, native, full);
+        const written = try write_checked(arena, testing.io, tmp.dir, path, &effort, null);
+        try testing.expectEqual(1, written.written.len);
+        _ = try tmp.dir.statFile(testing.io, path, .{});
+    }
+    var loaded = try load(arena, testing.io, tmp.dir, files);
+    try testing.expectEqual(0, loaded.errors.len);
+    for ([_]Layer{ .project, .session }) |layer| {
+        try testing.expectEqual(null, loaded.stack.get(layer).get("mode"));
+        try testing.expectEqualStrings("\"high\"", loaded.stack.get(layer).get("effort").?);
+    }
+
+    // The shared one fails closed, except when it is the global file too.
+    try put_file(tmp.dir, "repo/.ymir/settings.zon", full);
+    loaded = try load(arena, testing.io, tmp.dir, files);
+    try testing.expect(loaded.broken.contains(.project_shared));
+    try testing.expectEqual(null, loaded.stack.get(.project_shared).get("mode"));
+    try testing.expectEqualStrings("repo/.ymir/settings.zon: only the global layer reads " ++
+        "settings.zon; use settings.json here", loaded.errors[0]);
+    const home: Files = .{ .global = files.shared, .shared = files.shared };
+    loaded = try load(arena, testing.io, tmp.dir, home);
+    try testing.expectEqual(0, loaded.errors.len);
+    try testing.expectEqualStrings("\"full\"", loaded.stack.get(.global).get("mode").?);
+}
+
+test "settings files: settings.zon comes before settings.json, and a broken one does not yield" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    const files: Files = .{ .global = ".ymir/settings.json" };
+    try put_file(tmp.dir, ".ymir/settings.json", "{\"mode\":\"ask\",\"effort\":\"low\"}");
+    var before = try stamps_of(testing.io, tmp.dir, files);
+    var loaded = try load(arena, testing.io, tmp.dir, files);
+    try testing.expectEqualStrings("\"ask\"", loaded.stack.get(.global).get("mode").?);
+
+    try put_file(
+        tmp.dir,
+        ".ymir/settings.zon",
+        ".{ .mode = .@\"read-only\", .policy = .{ .rules = .{} } }",
+    );
+    const after = try stamps_of(testing.io, tmp.dir, files);
+    try testing.expect(!stamps_equal(&before, &after));
+    loaded = try load(arena, testing.io, tmp.dir, files);
+    try testing.expectEqual(0, loaded.errors.len);
+    try testing.expectEqualStrings("\"read-only\"", loaded.stack.get(.global).get("mode").?);
+    try testing.expectEqualStrings("{\"rules\":[]}", loaded.stack.get(.global).get("policy").?);
+    try testing.expectEqual(null, loaded.stack.get(.global).get("effort"));
+
+    // A write changes the ZON file only.
+    const pairs = [_]Pair{.{ .key = "effort", .value = "\"high\"" }};
+    try testing.expectEqual(
+        null,
+        try write(arena, testing.io, tmp.dir, ".ymir/settings.json", .global, &pairs),
+    );
+    loaded = try load(arena, testing.io, tmp.dir, files);
+    try testing.expectEqualStrings("\"high\"", loaded.stack.get(.global).get("effort").?);
+    const json = try read_file(tmp.dir, ".ymir/settings.json");
+    defer testing.allocator.free(json);
+    try testing.expectEqualStrings("{\"mode\":\"ask\",\"effort\":\"low\"}", json);
+
+    // A value that ZON cannot hold is refused, not changed.
+    const empty = [_]Pair{.{ .key = "x_list", .value = "[]" }};
+    const path = ".ymir/settings.json";
+    const refused = (try write(arena, testing.io, tmp.dir, path, .global, &empty)).?;
+    const reason = ".ymir/settings.zon: the key \"x_list\" has a value";
+    try testing.expectStringStartsWith(refused, reason);
+
+    try put_file(tmp.dir, ".ymir/settings.zon", ".{\n    .mode = ,\n}");
+    loaded = try load(arena, testing.io, tmp.dir, files);
+    try testing.expect(loaded.broken.contains(.global));
+    try testing.expectStringStartsWith(loaded.errors[0], ".ymir/settings.zon:2: ");
+}
+
+test "settings files: a new file with a value that ZON cannot hold is JSON" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    const pairs = [_]Pair{.{ .key = "x_list", .value = "[]" }};
+    try testing.expectEqual(
+        null,
+        try write(arena, testing.io, tmp.dir, ".ymir/settings.json", .global, &pairs),
+    );
+    const json = try read_file(tmp.dir, ".ymir/settings.json");
+    defer testing.allocator.free(json);
+    try testing.expectEqualStrings("{\n  \"x_list\": []\n}\n", json);
+}
+
+test {
+    _ = zon;
 }
 
 test "settings files: bad values name the file and the key" {
