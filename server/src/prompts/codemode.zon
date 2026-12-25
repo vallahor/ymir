@@ -162,14 +162,17 @@
     \\
     \\Help: help{db="session"|"project"|"planner"|"ymir"} | help{load="http"} | help{load=topic} (data|regex|expect|plan|waits|git|fs|lessons|workflow|http) | help{topics=true} | help("word") | signature("name") | contract("name").
     ,
+    .ask_user =
+    \\ask_user{questions={{question,kind?="choice"|"confirm"|"number"|"rank"|"text",options?={"A",{label,description?,recommended?,preview?={kind="text"|"code"|"diff",text,lang?}}},input?="both"|"slider"|"input",min?=0,max?=100,step?=1,default?,unit?,presets?={n,..}(<=6)}}}->str (kind="number": input="input" + optional presets for an exact value [port, budget, count; set min/max]; "both"/"slider" only for a short bounded tuning range)
+    ,
     .main =
     \\
     \\Delegation (async; child end=mail; NEVER poll): workflow.catalog{match?,tag?,tier?="project"|"user"|"bundled"}->{workflows,count,text} | workflow.start{name|path|code,args?,model?,effort?,models?,context?={k=read{...}|symbols{...}|grep{...}}}->{run,text} (e.g. name="zig_lane",args={task="..."},context={src=read{path="a.zig",lines={1,80}}}) | workflow.wait{ids={...}} | workflow.{status,cancel,handoff,list,cleanup,resume,patch} (help{load="workflow"}).
-    \\plan{title,steps={"..."}} | plan{step=N,state="todo"|"active"|"done"|"skipped"|"blocked"} | plan{action="list"|"show"|"drop",id=N} (help{load="plan"}) | ask_user{questions={{question,options}}}->str | msg{to,text}->{resumed?,text} | wait{mail=true,seconds?=30} | wait_for{job=J}.
+    \\plan{title,steps={"..."}} | plan{step=N,state="todo"|"active"|"done"|"skipped"|"blocked"} | plan{action="list"|"show"|"drop",id=N} (help{load="plan"}) | %{codemode.ask_user} | msg{to,text}->{resumed?,text} | wait{mail=true,seconds?=30} | wait_for{job=J}.
     ,
     .main_restricted =
     \\
-    \\Coordination: ask_user{questions={{question,options}}}->str (signature("ask_user")); local m = wait{mail=true,seconds?=30}->{woke,text,why?}.
+    \\Coordination: %{codemode.ask_user}; local m = wait{mail=true,seconds?=30}->{woke,text,why?}.
     ,
     .orchestrator =
     \\

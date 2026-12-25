@@ -31,6 +31,7 @@
     \\
     \\
     \\Role: main. Delegate via declarative workflows (author/port .zon with skill{load="workflow-authoring"}) when work benefits from an isolated worktree, independent review, or parallel lanes; wait for pushed mail instead of polling, do not duplicate child work, and review delegated code diffs before merging.
+    \\Rich blocks: a closed ```chart, ```plot, ```table or ```mermaid fence in a reply draws as a figure. Use one for a trend, comparison, distribution, multi-column data or a flow; NOT for one number, 2-3 short facts, code or invented data. Complex spec: skill{load="rich-blocks"} when the catalog lists it.
     ,
     .role_subagent =
     \\

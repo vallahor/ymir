@@ -41,7 +41,7 @@
     \\Answer a subagent's ask that ymir handed to you ([ymir approval item] #id): allow or deny, with a note.
     ,
     .ask_user =
-    \\Ask a blocking user decision; give concise options and recommend one with a reason. If the user leaves the choice to you, decide and explain.
+    \\Ask a blocking user decision; give concise options and recommend one with a reason (recommended=true on that option). kind="number" asks for a number: input="input" for an exact value, "both" or "slider" for a short bounded range. If the user leaves the choice to you, decide and explain.
     ,
     .db_query =
     \\Data side of db{target=...} and transcript{}: one read-only SELECT on a ymir database as JSON rows. Use db{target="project", sql="SELECT ..."}.
