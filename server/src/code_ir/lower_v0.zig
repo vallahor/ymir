@@ -802,7 +802,7 @@ pub fn schema_hash(
     hash_bytes(&hasher, grammar.highlights);
     hasher.update(&.{@intFromBool(grammar.invalid_custom_outline)});
     const tests_form: ?TestBlocks.Form = if (builtin_of(grammar)) |builtin|
-        TestBlocks.form_of(builtin)
+        TestBlocks.form_for(config, @tagName(builtin))
     else
         null;
     hash_value(&hasher, ?TestBlocks.Form, tests_form);

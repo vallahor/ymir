@@ -13,8 +13,6 @@ const ts = @import("../syntax/ts.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const import_config = @import("../syntax/import_config.zig");
 
-extern fn ts_node_symbol(self: ts.Node) u16;
-
 const CompareError = error{ TestExpectedEqual, TestUnexpectedResult };
 
 fn expect_rows_equal(comptime Row: type, want: []const Row, got: []const Row) CompareError!void {
@@ -75,31 +73,7 @@ fn check_equal(arena: std.mem.Allocator, case: Case) !lower_v0.Legacy {
     defer ts.ts_tree_delete(tree);
     var tree_finder: TreeFinder = .{ .io = testing.io };
     defer tree_finder.deinit();
-    const grammar = case.grammar orelse grammars.builtin_grammar(case.builtin);
-    const defs = if (case.grammar) |user_grammar|
-        (try tree_finder.grammar_defs(arena, user_grammar, case.source)) orelse &.{}
-    else
-        (try TreeFinder.defs_from_tree_with_metadata(
-            tree_finder.finder(),
-            arena,
-            case.path,
-            case.source,
-            tree,
-            grammar.language,
-        )) orelse &.{};
-    const input: lower_v0.Input = .{
-        .path = case.path,
-        .content = case.source,
-        .tree = tree,
-        .grammar = grammar,
-        .builtin = if (case.grammar == null) case.builtin else null,
-        .defs = defs,
-        .tests = try .find(arena, case.builtin, tree, case.source),
-        .import_config = case.config,
-        .grammar_hash = lower_v0.grammar_hash(grammar),
-        .schema_hash = lower_v0.schema_hash(grammar, case.config, .{}),
-        .type_nodes = &.{},
-    };
+    const input = try input_of(arena, &tree_finder, case, tree);
     const want = try lower_v0.extract_legacy(arena, input);
     const got = (try lower_ts.extract(arena, input)) orelse return error.TestFellBack;
     try expect_value_equal(lower_v0.Legacy, want, got);
@@ -129,6 +103,77 @@ fn check_equal(arena: std.mem.Allocator, case: Case) !lower_v0.Legacy {
         try testing.expectEqual(want_into.imports.len, into.imports.len);
     }
     return got;
+}
+
+/// The lowering input of `case` for `tree` (the caller owns the tree and the finder).
+fn input_of(
+    arena: std.mem.Allocator,
+    tree_finder: *TreeFinder,
+    case: Case,
+    tree: *ts.Tree,
+) !lower_v0.Input {
+    const grammar = case.grammar orelse grammars.builtin_grammar(case.builtin);
+    const defs = if (case.grammar) |user_grammar|
+        (try tree_finder.grammar_defs(arena, user_grammar, case.source)) orelse &.{}
+    else
+        (try TreeFinder.defs_from_tree_with_metadata(
+            tree_finder.finder(),
+            arena,
+            case.path,
+            case.source,
+            tree,
+            grammar.language,
+        )) orelse &.{};
+    const input: lower_v0.Input = .{
+        .path = case.path,
+        .content = case.source,
+        .tree = tree,
+        .grammar = grammar,
+        .builtin = if (case.grammar == null) case.builtin else null,
+        .defs = defs,
+        .tests = try .find(arena, case.builtin, tree, case.source),
+        .import_config = case.config,
+        .grammar_hash = lower_v0.grammar_hash(grammar),
+        .schema_hash = lower_v0.schema_hash(grammar, case.config, .{}),
+        .type_nodes = try type_nodes_of(arena, tree),
+    };
+    return input;
+}
+
+const NODES_COUNT_MAX: u32 = 2_000_000;
+
+/// The named nodes whose kind holds "type": they stand for the `@type` captures of a highlight
+/// query, so the typed `into=` facts are compared too.
+fn type_nodes_of(arena: std.mem.Allocator, tree: *const ts.Tree) ![]const ts.Node {
+    var nodes: std.ArrayList(ts.Node) = .empty;
+    var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
+    defer ts.ts_tree_cursor_delete(&cursor);
+    var visited: u32 = 0;
+    tree: while (visited < NODES_COUNT_MAX) : (visited += 1) {
+        const node = ts.ts_tree_cursor_current_node(&cursor);
+        const typed = std.mem.find(u8, ts.kind(node), "type") != null;
+        if (typed and ts.ts_node_is_named(node)) try nodes.append(arena, node);
+        if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
+        while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :tree;
+        }
+    } else return error.TreeTooLarge;
+    return nodes.items;
+}
+
+/// The nodes of `tree` in one preorder walk.
+fn count_nodes(tree: *const ts.Tree) !u32 {
+    var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
+    defer ts.ts_tree_cursor_delete(&cursor);
+    var visited: u32 = 0;
+    while (visited < NODES_COUNT_MAX) {
+        visited += 1;
+        if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
+        while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.ts_tree_cursor_goto_parent(&cursor)) return visited;
+        }
+    }
+    return error.TreeTooLarge;
 }
 
 fn check_cases(cases: []const Case) !void {
@@ -375,6 +420,109 @@ test "lower_ts: rows equal lower_v0 on small sources of each language" {
     });
 }
 
+test "lower_ts: rows equal lower_v0 when the path language is not the built-in grammar" {
+    // The `.rs` path reads the rust rule for calls and refs, the zig tree reads the zig rule for
+    // imports: two alias maps and two test forms.
+    try check_cases(&.{.{ .builtin = .zig, .path = "src/mixed.rs", .source = ZIG_SOURCE }});
+}
+
+test "lower_ts: the truncation flags follow the caps of lower_v0" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const case: Case = .{ .builtin = .zig, .path = "src/demo.zig", .source = ZIG_SOURCE };
+    const tree = universal.parse_tree(case.builtin, case.source) orelse return error.NoTree;
+    defer ts.ts_tree_delete(tree);
+    var tree_finder: TreeFinder = .{ .io = testing.io };
+    defer tree_finder.deinit();
+    const input = try input_of(arena, &tree_finder, case, tree);
+    const nodes = try count_nodes(tree);
+
+    // The `lower_v0` walk counts a node when its cursor moves on: a tree of exactly
+    // `nodes_max` nodes ends before the cap.
+    const at_cap = (try lower_ts.extract_limited(arena, input, .{ .nodes_max = nodes })) orelse
+        return error.TestFellBack;
+    try testing.expect(!at_cap.calls_truncated);
+    try testing.expect(!at_cap.refs_truncated);
+    const below = (try lower_ts.extract_limited(arena, input, .{ .nodes_max = nodes - 1 })) orelse
+        return error.TestFellBack;
+    try testing.expect(below.calls_truncated);
+    try testing.expect(below.calls.len <= at_cap.calls.len);
+
+    // A row cap: the refs of the oracle walk with the same cap.
+    const rows_max: u32 = 3;
+    const want = try universal.extract_refs_filtered_status_limit(
+        arena,
+        case.path,
+        case.source,
+        tree,
+        input.defs,
+        .{},
+        null,
+        rows_max,
+    );
+    const capped = (try lower_ts.extract_limited(arena, input, .{ .rows_max = rows_max })) orelse
+        return error.TestFellBack;
+    try expect_rows_equal(universal.RefRow, want.rows, capped.refs);
+    try testing.expectEqual(want.truncated, capped.refs_truncated);
+    try testing.expect(capped.refs_truncated);
+    try testing.expectEqual(rows_max, capped.calls.len);
+    try testing.expect(capped.calls_truncated);
+}
+
+test "lower_ts: a tree past the walk cap takes the buffer of lower_v0" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const case: Case = .{ .builtin = .zig, .path = "src/demo.zig", .source = ZIG_SOURCE };
+    const tree = universal.parse_tree(case.builtin, case.source) orelse return error.NoTree;
+    defer ts.ts_tree_delete(tree);
+    var tree_finder: TreeFinder = .{ .io = testing.io };
+    defer tree_finder.deinit();
+    const input = try input_of(arena, &tree_finder, case, tree);
+    const limits: lower_ts.Limits = .{ .walk_nodes_max = 3 };
+    try testing.expectEqual(null, try lower_ts.extract_limited(arena, input, limits));
+    const want = (try lower_v0.lower(gpa, arena, input)) orelse return error.NotLowered;
+    defer gpa.free(want);
+    const got = (try lower_ts.lower_limited(gpa, arena, input, limits)) orelse
+        return error.NotLowered;
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u8, want, got);
+}
+
+test "lower_ts: a runtime imports.zon test form sets the test flags with no rebuild" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var config = try import_config.ImportConfig.load_default(arena);
+    var faults: std.ArrayList(import_config.Fault) = .empty;
+    const override: [:0]const u8 =
+        \\.{ .languages = .{.{ .lang = "zig", .lower = .{
+        \\    .tests = .{ .word = "fn", .blocks = .{"function_declaration"} },
+        \\} }} }
+    ;
+    try config.merge_zon(arena, import_config.OVERRIDE_REL_PATH, override, &faults);
+    try testing.expectEqual(0, faults.items.len);
+    const embedded = try check_equal(arena, .{
+        .builtin = .zig,
+        .path = "src/demo.zig",
+        .source = ZIG_SOURCE,
+    });
+    const loaded = try check_equal(arena, .{
+        .builtin = .zig,
+        .path = "src/demo.zig",
+        .source = ZIG_SOURCE,
+        .config = &config,
+    });
+    try testing.expectEqual(embedded.calls.len, loaded.calls.len);
+    var changed: u32 = 0;
+    for (embedded.calls, loaded.calls) |embedded_row, loaded_row| {
+        if (embedded_row.test_block != loaded_row.test_block) changed += 1;
+    }
+    try testing.expect(changed > 0);
+}
+
 test "lower_ts: rows equal lower_v0 on repository sources" {
     try check_cases(&.{
         .{ .builtin = .zig, .path = "code_ir/builder.zig", .source = @embedFile("builder.zig") },
@@ -472,7 +620,7 @@ test "lower_ts: KindTable gives the role of each node kind in one array read" {
     tree: while (visited < visited_max) : (visited += 1) {
         const node = ts.ts_tree_cursor_current_node(&cursor);
         const kind = ts.kind(node);
-        const role = table.role(ts_node_symbol(node));
+        const role = table.role(ts.ts_node_symbol(node));
         try testing.expectEqual(universal.is_call_node(kind, &lower), role.call);
         try testing.expectEqual(universal.is_string_node(kind), role.string);
         try testing.expectEqual(std.mem.find(u8, kind, "comment") != null, role.comment);

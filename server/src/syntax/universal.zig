@@ -1126,8 +1126,23 @@ pub fn test_blocks_of(
     source: []const u8,
     tree: *const ts.Tree,
 ) Allocator.Error!TestBlocks {
-    const builtin = language_for_path(path).builtin orelse return .without_tree(null);
-    return .find(arena, builtin, tree, source);
+    return test_blocks_with_config(arena, null, path, source, tree);
+}
+
+/// The tests inside the file `path` with the test form of its language in `config` (null: the
+/// embedded `imports.zon`), so a runtime override of `lower.tests` changes the test flags.
+pub fn test_blocks_with_config(
+    arena: Allocator,
+    config: ?*const import_config.ImportConfig,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+) Allocator.Error!TestBlocks {
+    const info = language_for_path(path);
+    const lang_id = if (info.builtin) |builtin| @tagName(builtin) else info.id;
+    const form = if (lang_id.len > 0) TestBlocks.form_for(config, lang_id) else null;
+    if (info.builtin == null and form == null) return .without_tree(null);
+    return .find_form(arena, form, tree, source);
 }
 
 /// Sets `test_block` of rows that the line scan gave.
@@ -1228,7 +1243,7 @@ pub fn extract_calls_with_config(
     var aliases =
         try extract_file_aliases_from_tree(arena, path, source, tree, alias_rules, &lower);
     aliases.lower = lower;
-    return extract_calls_with_aliases(arena, path, source, tree, defs, filter, &aliases);
+    return calls_with_aliases(arena, path, source, tree, defs, filter, &aliases, config);
 }
 
 /// The call rows of a file with the aliases that `walk_into_facts` found: a caller that has the
@@ -1242,11 +1257,25 @@ pub fn extract_calls_with_aliases(
     filter: NameFilter,
     aliases: *const FileAliasMap,
 ) Allocator.Error!CallsExtract {
+    return calls_with_aliases(arena, path, source, tree, defs, filter, aliases, null);
+}
+
+/// `extract_calls_with_aliases` with the test form of `config` for the test flags.
+fn calls_with_aliases(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    defs: []const Finder.Def,
+    filter: NameFilter,
+    aliases: *const FileAliasMap,
+    config: ?*const import_config.ImportConfig,
+) Allocator.Error!CallsExtract {
     var rows: std.ArrayList(CallRow) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
     var enc: EnclosingCursor = .init(defs);
-    const blocks = try test_blocks_of(arena, path, source, tree);
+    const blocks = try test_blocks_with_config(arena, config, path, source, tree);
     const lower = aliases.lower orelse lower: {
         const rule = lang_rule_for_path(path, null);
         break :lower lower_rule_of(if (rule) |*r| r else null, null);
@@ -1409,7 +1438,8 @@ pub fn extract_imports_with_config(
     var rows: std.ArrayList(ImportRow) = .empty;
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
-    const blocks: TestBlocks = try .find(arena, builtin, tree, source);
+    const lang_id = @tagName(builtin);
+    const blocks: TestBlocks = try .find_with_config(arena, config, lang_id, tree, source);
     const alias_rule: ?import_config.LangRule = if (config) |cfg|
         cfg.get(@tagName(builtin))
     else
@@ -2072,7 +2102,7 @@ pub fn extract_refs_filtered_status_with_config(
     );
 }
 
-fn extract_refs_filtered_status_limit(
+pub fn extract_refs_filtered_status_limit(
     arena: Allocator,
     path: []const u8,
     source: []const u8,
@@ -2086,7 +2116,7 @@ fn extract_refs_filtered_status_limit(
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
     defer ts.ts_tree_cursor_delete(&cursor);
     var enc: EnclosingCursor = .init(defs);
-    const blocks = try test_blocks_of(arena, path, source, tree);
+    const blocks = try test_blocks_with_config(arena, config, path, source, tree);
     // The same rule as the call walk, so that the call and ref rows of a file agree.
     const lang_rule = lang_rule_for_path(path, config);
     const rule_ptr: ?*const import_config.LangRule = if (lang_rule) |*r| r else null;

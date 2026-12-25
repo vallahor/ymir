@@ -185,6 +185,8 @@ pub extern fn ts_language_abi_version(self: *const Language) u32;
 pub extern fn ts_language_symbol_count(self: *const Language) u32;
 pub extern fn ts_language_symbol_name(self: *const Language, symbol: u16) ?[*:0]const u8;
 pub extern fn ts_language_symbol_type(self: *const Language, symbol: u16) SymbolType;
+pub extern fn ts_node_symbol(self: Node) u16;
+pub extern fn ts_tree_language(self: *const Tree) *const Language;
 
 /// Number of node kinds (symbols) defined by `language`.
 pub fn ts_language_node_kind_count(self: *const Language) u32 {

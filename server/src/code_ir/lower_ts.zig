@@ -30,13 +30,19 @@ pub const grammar_hash = lower_v0.grammar_hash;
 /// The nodes that the shared walk visits before it gives the file to `lower_v0`. An entity that
 /// skips subtrees (strings, comments, refs) reaches its `NODES_MAX` only after more nodes.
 pub const WALK_NODES_MAX: u32 = 2 * universal.NODES_MAX;
+
+/// The caps of the walk. The defaults are the caps of `lower_v0`; a test sets lower caps.
+pub const Limits = struct {
+    /// The nodes that the walk of each entity visits (`universal.NODES_MAX`).
+    nodes_max: u32 = universal.NODES_MAX,
+    /// The rows of each entity (`universal.ROWS_PER_FILE_MAX`).
+    rows_max: u32 = universal.ROWS_PER_FILE_MAX,
+    walk_nodes_max: u32 = WALK_NODES_MAX,
+};
 /// A grammar symbol is a `u16`.
 const SYMBOLS_MAX: u32 = std.math.maxInt(u16) + 1;
 /// The symbol of an `ERROR` node; it is not in the symbol table of the language.
 const SYMBOL_ERROR: u16 = std.math.maxInt(u16);
-
-extern fn ts_node_symbol(self: ts.Node) u16;
-extern fn ts_tree_language(self: *const ts.Tree) *const ts.Language;
 
 /// What the walk does with a node of one kind. Each bit is the answer of the `universal`
 /// predicate for that kind, so the walk gives the rows of the predicate.
@@ -126,6 +132,9 @@ const Stream = struct {
     visited: u32 = 0,
     /// The depth of the node whose subtree this entity does not visit; null: none.
     skip_depth: ?u32 = null,
+    /// Whether the entity sees a node after the last node that it visited. The `lower_v0` walk
+    /// counts a visit when its cursor moves on, so it does not count the last node of the tree.
+    followed: bool = false,
 
     /// Whether the entity visits the node at `depth`: false inside its skipped subtree.
     fn sees(stream: *Stream, depth: u32) bool {
@@ -136,12 +145,41 @@ const Stream = struct {
         return true;
     }
 
-    fn open(stream: *const Stream, rows: usize, rows_max: usize) bool {
-        return stream.visited < universal.NODES_MAX and rows < rows_max;
+    fn open(stream: *const Stream, rows: usize, rows_max: usize, nodes_max: u32) bool {
+        return stream.visited < nodes_max and rows < rows_max;
+    }
+
+    /// True when the walk of the entity is open and visits the node at `depth`. A node that it
+    /// sees after its walk closed only records that its last visit was followed.
+    fn take(stream: *Stream, depth: u32, open_now: bool) bool {
+        if (!stream.sees(depth)) return false;
+        if (open_now) return true;
+        stream.followed = true;
+        return false;
+    }
+
+    fn count_visit(stream: *Stream) void {
+        stream.visited += 1;
+        stream.followed = false;
+    }
+
+    /// Whether the shared walk must go on for this entity: its walk is open, or it does not
+    /// know yet if a node follows its last visit.
+    fn pending(stream: *const Stream, open_now: bool) bool {
+        return open_now or (stream.visited > 0 and !stream.followed);
+    }
+
+    /// The visit count of the `lower_v0` walk after the shared walk ended.
+    fn visited_final(stream: *const Stream) u32 {
+        if (stream.visited > 0 and !stream.followed) return stream.visited - 1;
+        return stream.visited;
+    }
+
+    /// The truncation flag of the `lower_v0` walk after the shared walk ended.
+    fn truncated(stream: *const Stream, rows: usize, limits: Limits) bool {
+        return stream.visited_final() >= limits.nodes_max or rows >= limits.rows_max;
     }
 };
-
-const ROWS_MAX: usize = universal.ROWS_PER_FILE_MAX;
 
 /// The rows of all entities while the shared walk runs.
 const Walk = struct {
@@ -163,6 +201,7 @@ const Walk = struct {
     aliases_shared: bool,
     /// The parents of refs: only a rule with `ref_ident_parents` reads the parent of a leaf.
     ref_parents_on: bool,
+    limits: Limits,
 
     calls_walk: Stream = .{},
     refs_walk: Stream = .{},
@@ -186,42 +225,58 @@ const Walk = struct {
     aliases: universal.FileAliasMap = .{},
     into_aliases: universal.FileAliasMap = .{},
 
+    fn rows_open(walk: *const Walk, stream: *const Stream, rows: usize) bool {
+        return stream.open(rows, walk.limits.rows_max, walk.limits.nodes_max);
+    }
+
     fn calls_open(walk: *const Walk) bool {
-        return walk.calls_walk.open(walk.calls.items.len, ROWS_MAX);
+        return walk.rows_open(&walk.calls_walk, walk.calls.items.len);
     }
 
     fn refs_open(walk: *const Walk) bool {
-        return walk.refs_walk.open(walk.refs.items.len, ROWS_MAX);
+        return walk.rows_open(&walk.refs_walk, walk.refs.items.len);
     }
 
     fn strings_open(walk: *const Walk) bool {
-        return walk.strings_walk.open(walk.strings.items.len, ROWS_MAX);
+        return walk.rows_open(&walk.strings_walk, walk.strings.items.len);
     }
 
     fn comments_open(walk: *const Walk) bool {
-        return walk.comments_walk.open(walk.comments.items.len, ROWS_MAX);
+        return walk.rows_open(&walk.comments_walk, walk.comments.items.len);
     }
 
     fn imports_open(walk: *const Walk) bool {
-        if (!walk.imports_on) return false;
-        return walk.imports_walk.open(walk.imports.items.len, ROWS_MAX);
+        return walk.rows_open(&walk.imports_walk, walk.imports.items.len);
     }
 
     fn aliases_open(walk: *const Walk) bool {
         const count = walk.aliases.entries.count();
-        return walk.aliases_walk.open(count, universal.FILE_ALIASES_MAX);
+        return walk.aliases_walk.open(count, universal.FILE_ALIASES_MAX, walk.limits.nodes_max);
+    }
+
+    /// Off when the file has no `into=` facts or when the call alias map serves them.
+    fn into_aliases_on(walk: *const Walk) bool {
+        return walk.into_on and !walk.aliases_shared;
     }
 
     fn into_aliases_open(walk: *const Walk) bool {
-        if (!walk.into_on or walk.aliases_shared) return false;
         const count = walk.into_aliases.entries.count();
-        return walk.into_aliases_walk.open(count, universal.FILE_ALIASES_MAX);
+        const nodes_max = walk.limits.nodes_max;
+        return walk.into_aliases_walk.open(count, universal.FILE_ALIASES_MAX, nodes_max);
     }
 
-    fn any_open(walk: *const Walk) bool {
-        return walk.calls_open() or walk.refs_open() or walk.strings_open() or
-            walk.comments_open() or walk.imports_open() or walk.aliases_open() or
-            walk.into_aliases_open();
+    /// Whether an entity needs more nodes of the tree.
+    fn any_pending(walk: *const Walk) bool {
+        if (walk.calls_walk.pending(walk.calls_open())) return true;
+        if (walk.refs_walk.pending(walk.refs_open())) return true;
+        if (walk.strings_walk.pending(walk.strings_open())) return true;
+        if (walk.comments_walk.pending(walk.comments_open())) return true;
+        if (walk.imports_on and walk.imports_walk.pending(walk.imports_open())) return true;
+        if (walk.aliases_walk.pending(walk.aliases_open())) return true;
+        if (walk.into_aliases_on()) {
+            return walk.into_aliases_walk.pending(walk.into_aliases_open());
+        }
+        return false;
     }
 
     /// Gives the node at `depth` to each entity whose walk is open and visits it.
@@ -231,28 +286,28 @@ const Walk = struct {
         depth: u32,
         child_cursor: *ts.TreeCursor,
     ) Allocator.Error!void {
-        const role = walk.table.role(ts_node_symbol(node));
-        if (walk.calls_open() and walk.calls_walk.sees(depth)) {
+        const role = walk.table.role(ts.ts_node_symbol(node));
+        if (walk.calls_walk.take(depth, walk.calls_open())) {
             if (role.call) try walk.take_call(node);
-            walk.calls_walk.visited += 1;
+            walk.calls_walk.count_visit();
         }
-        if (walk.refs_open() and walk.refs_walk.sees(depth)) {
+        if (walk.refs_walk.take(depth, walk.refs_open())) {
             try walk.take_ref(node, role, depth);
-            walk.refs_walk.visited += 1;
+            walk.refs_walk.count_visit();
         }
-        if (walk.strings_open() and walk.strings_walk.sees(depth)) {
+        if (walk.strings_walk.take(depth, walk.strings_open())) {
             if (role.string) try walk.take_string(node, depth);
-            walk.strings_walk.visited += 1;
+            walk.strings_walk.count_visit();
         }
-        if (walk.comments_open() and walk.comments_walk.sees(depth)) {
+        if (walk.comments_walk.take(depth, walk.comments_open())) {
             if (role.comment) try walk.take_comment(node, depth);
-            walk.comments_walk.visited += 1;
+            walk.comments_walk.count_visit();
         }
-        if (walk.imports_open() and walk.imports_walk.sees(depth)) {
+        if (walk.imports_on and walk.imports_walk.take(depth, walk.imports_open())) {
             if (role.import) try walk.take_import(node);
-            walk.imports_walk.visited += 1;
+            walk.imports_walk.count_visit();
         }
-        if (walk.aliases_open() and walk.aliases_walk.sees(depth)) {
+        if (walk.aliases_walk.take(depth, walk.aliases_open())) {
             try universal.collect_file_alias(
                 walk.arena,
                 &walk.aliases,
@@ -263,9 +318,10 @@ const Walk = struct {
                 walk.path_lower,
                 child_cursor,
             );
-            walk.aliases_walk.visited += 1;
+            walk.aliases_walk.count_visit();
         }
-        if (walk.into_aliases_open() and walk.into_aliases_walk.sees(depth)) {
+        if (!walk.into_aliases_on()) return;
+        if (walk.into_aliases_walk.take(depth, walk.into_aliases_open())) {
             try universal.collect_file_alias(
                 walk.arena,
                 &walk.into_aliases,
@@ -276,7 +332,7 @@ const Walk = struct {
                 walk.into_lower,
                 child_cursor,
             );
-            walk.into_aliases_walk.visited += 1;
+            walk.into_aliases_walk.count_visit();
         }
     }
 
@@ -355,7 +411,7 @@ const Walk = struct {
         if (!walk.ref_parents_on) return false;
         const parent = ts.ts_node_parent(node);
         if (ts.ts_node_is_null(parent)) return false;
-        return walk.table.role(ts_node_symbol(parent)).ref_parent;
+        return walk.table.role(ts.ts_node_symbol(parent)).ref_parent;
     }
 
     fn take_string(walk: *Walk, node: ts.Node, depth: u32) Allocator.Error!void {
@@ -450,6 +506,11 @@ fn same_rule(path_rule: ?*const LangRule, import_rule: ?*const LangRule) bool {
 /// The rows of `lower_v0.extract_legacy` from one walk. Null: the tree passed `WALK_NODES_MAX`
 /// before each entity ended its walk, so the caller takes the rows of `lower_v0`.
 pub fn extract(arena: Allocator, input: Input) Allocator.Error!?Legacy {
+    return extract_limited(arena, input, .{});
+}
+
+/// `extract` with the caps of `limits`.
+pub fn extract_limited(arena: Allocator, input: Input, limits: Limits) Allocator.Error!?Legacy {
     const config = input.import_config;
     const source = input.content;
     const path_rule = universal.lang_rule_for_path(input.path, config);
@@ -465,12 +526,18 @@ pub fn extract(arena: Allocator, input: Input) Allocator.Error!?Legacy {
         &loaded.alias_rules
     else
         &import_config.DEFAULT_CONFIG.alias_rules;
-    const table: KindTable = try .init(arena, ts_tree_language(input.tree), .{
+    const table: KindTable = try .init(arena, ts.ts_tree_language(input.tree), .{
         .path_rule = path_rule_ptr,
         .path_lower = &path_lower,
         .import_rule = import_rule_ptr,
     });
-    const blocks = try universal.test_blocks_of(arena, input.path, source, input.tree);
+    const blocks = try universal.test_blocks_with_config(
+        arena,
+        config,
+        input.path,
+        source,
+        input.tree,
+    );
     const ref_parents_on = if (path_rule_ptr) |rule| rule.ref_ident_parents.len > 0 else false;
 
     var walk: Walk = .{
@@ -488,6 +555,7 @@ pub fn extract(arena: Allocator, input: Input) Allocator.Error!?Legacy {
         .into_on = input.builtin != null and input.type_nodes != null,
         .aliases_shared = same_rule(path_rule_ptr, import_rule_ptr),
         .ref_parents_on = ref_parents_on,
+        .limits = limits,
         .calls_enclosing = .init(input.defs),
         .refs_enclosing = .init(input.defs),
         .strings_enclosing = .init(input.defs),
@@ -499,8 +567,8 @@ pub fn extract(arena: Allocator, input: Input) Allocator.Error!?Legacy {
     defer ts.ts_tree_cursor_delete(&child_cursor);
     var depth: u32 = 0;
     var visited: u32 = 0;
-    tree: while (walk.any_open()) : (visited += 1) {
-        if (visited >= WALK_NODES_MAX) return null;
+    tree: while (walk.any_pending()) : (visited += 1) {
+        if (visited >= limits.walk_nodes_max) return null;
         try walk.visit(ts.ts_tree_cursor_current_node(&cursor), depth, &child_cursor);
         if (ts.ts_tree_cursor_goto_first_child(&cursor)) {
             depth += 1;
@@ -539,9 +607,9 @@ pub fn extract(arena: Allocator, input: Input) Allocator.Error!?Legacy {
             input.tests,
         ),
         .calls = walk.calls.items,
-        .calls_truncated = !walk.calls_open(),
+        .calls_truncated = walk.calls_walk.truncated(walk.calls.items.len, limits),
         .refs = walk.refs.items,
-        .refs_truncated = !walk.refs_open(),
+        .refs_truncated = walk.refs_walk.truncated(walk.refs.items.len, limits),
         .imports = imports,
         .strings = walk.strings.items,
         .comments = walk.comments.items,
@@ -561,10 +629,12 @@ fn imports_with_tests(
     // `test_blocks_of` reads the built-in grammar of the path: the same blocks when it is
     // `builtin`.
     const path_builtin = universal.language_for_path(input.path).builtin;
+    const lang_id = @tagName(builtin);
+    const config = input.import_config;
     const blocks: TestBlocks = if (path_builtin == builtin)
         path_blocks.*
     else
-        try .find(arena, builtin, input.tree, input.content);
+        try .find_with_config(arena, config, lang_id, input.tree, input.content);
     const rows = try arena.dupe(universal.ImportRow, raw);
     for (rows) |*row| row.test_block = blocks.at(row.line);
     return rows;
@@ -574,6 +644,17 @@ fn imports_with_tests(
 /// cannot be encoded exactly. The caller owns the buffer (`gpa.free`); `scratch` holds the
 /// scratch state.
 pub fn lower(gpa: Allocator, scratch: Allocator, input: Input) Error!?[]align(8) u8 {
-    const legacy = (try extract(scratch, input)) orelse return lower_v0.lower(gpa, scratch, input);
+    return lower_limited(gpa, scratch, input, .{});
+}
+
+/// `lower` with the caps of `limits`.
+pub fn lower_limited(
+    gpa: Allocator,
+    scratch: Allocator,
+    input: Input,
+    limits: Limits,
+) Error!?[]align(8) u8 {
+    const legacy = (try extract_limited(scratch, input, limits)) orelse
+        return lower_v0.lower(gpa, scratch, input);
     return lower_v0.lower_rows(gpa, scratch, input, legacy);
 }
