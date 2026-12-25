@@ -140,13 +140,15 @@
                 \\   - Bucket 1: Zig runtime/VM defect or text-vs-runtime mismatch (fix runtime!)
                 \\   - Bucket 2: Prompt/snippet/guard edit (only for observed model errors)
                 \\   - Bucket 3: Micro-contract to preserve or restore
-                \\5. Output in your done{} summary:
+                \\5. Output in your done{} summary (ALWAYS call done{status="pass", ...} once
+                \\   the report is complete; report mined defects in the summary, NOT status="issues"):
                 \\   (a) baseline `--prompt-stats` table,
                 \\   (b) grouped real-error findings + 3-bucket table,
                 \\   (c) self-contained CANDIDATE REFERENCE (`v1`) for blind probes,
                 \\   (d) 5 high-signal, non-trivial probe tasks targeting the riskiest edges.
             ,
             .task = "Run Phase 1 (baseline, surface inventory, real-error mining, candidate v1, 5 probe tasks) for:\n{task}",
+            .validate = "result and result.state == 'done' and result.status ~= 'blocked'",
             .on_ok = "probe_fanout",
             .on_fail = "block",
         },
@@ -154,6 +156,7 @@
             .id = "probe_fanout",
             .kind = .parallel,
             .policy = .all_ok,
+            .validate = "ok",
             .branches = .{
                 .{
                     .id = "sonnet55_low",
