@@ -234,6 +234,8 @@ pub const Body = struct {
     comment_focus: bool = false,
     /// The choice of this frame: the toolbar, the box or Cmd+Enter.
     pick: Pick = .none,
+    /// True when the user clicked the Copy lines action on the floating selection pill.
+    wants_copy: bool = false,
     first: u32 = 0,
     /// The pixels of row `top_row` above the view; they count only while it is the first row.
     top_px: f32 = 0,
@@ -701,6 +703,7 @@ pub const Body = struct {
     pub fn draw_selection(body: *Body, ctx: *Context, list: titan.Id, _: Geometry) Error!void {
         body.selection_card = null;
         body.pick = .none;
+        body.wants_copy = false;
         const selection = body.selection orelse return;
         if (ctx.metrics.unit != .pixel) return;
         for (ctx.frame_events()) |*event| {
@@ -794,10 +797,13 @@ pub const Body = struct {
             .clip_to = .attached_parent,
             .z_index = ctx.layer.z() + 3,
         };
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
         try ctx.open(id, declaration, .{
             .parent = parent,
             .color = .surface,
+            .fill_override = tokens.popover_bg,
             .border_color = .border_focus,
+            .border_override = tokens.popover_border,
             .border = .thin,
             .radius = .card,
             .popup_shadow = true,
@@ -819,6 +825,17 @@ pub const Body = struct {
             .role = .small,
             .icon = .message_square,
         });
+        const copy_lines = try titan.Button.draw(ctx, @src(), "Copy", .{
+            .tag = "diff_selection_copy",
+            .variant = .subtle,
+            .size = .default,
+            .role = .small,
+            .icon = .copy,
+        });
+        if (copy_lines) {
+            body.wants_copy = true;
+            ctx.refresh(@src());
+        }
         const close_id = try ctx.make_id(@src(), .none);
         const close = try titan.IconButton.draw(ctx, close_id, .close, .{
             .tag = "diff_selection_close",
@@ -853,10 +870,12 @@ pub const Body = struct {
             .tag("diff_comment_box").flex_col().w(.{ .percent = 1 }).h(.{ .fixed = height })
             .px(.md).py(.toolbar_pad));
         defer box.end(ctx);
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
         const card = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .tag("diff_comment_card").flex_col().size_full().p(.md).gap(.toolbar_pad)
-            .bg(.surface).border_1().border_color(.border_focus).overlay_border()
-            .rounded(.card).popup_shadow());
+            .bg(.surface).fill_override(tokens.popover_bg)
+            .border_1().border_color(.border_focus).border_override(tokens.popover_border)
+            .overlay_border().rounded(.card).popup_shadow());
         defer card.end(ctx);
         try body.draw_comment(ctx, card.id);
         return height;
@@ -1201,7 +1220,11 @@ pub const Body = struct {
                 };
                 const pixel_bar = @min(a.g.bar, 2 * c.metrics.line / 20);
                 const solid = if (c.metrics.unit == .pixel) pixel_bar else a.g.bar;
-                const theme_ink = if (a.marked) null else diff_ink(th, a.row.kind);
+                const tokens = titan.themes.tokens_of(th);
+                const theme_ink = if (a.marked)
+                    (if (c.metrics.unit == .pixel) tokens.diff_sel_bar else null)
+                else
+                    diff_ink(th, a.row.kind);
                 try line_row.lower(c, stripe(solid, a.total_height, bar, theme_ink));
                 try line_row.lower(c, stripe(a.g.bar - solid, a.total_height, .none, null));
                 const number = try line_row.begin(c, div().at(@src()).flex_row()

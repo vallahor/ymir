@@ -1,0 +1,97 @@
+# real --text PONG
+# Workbench v2 Right Contextual Dock visual & structural audit (Wave 2 / Lane 2A):
+# Underlined tab strip, Unified & Split Diff + Search toggle + #3409 header,
+# Odin FileTree + Opened File Viewer, Git 6-tab + Custom Targino Checkbox + Pinned Commit Composer,
+# and Pull Requests flat workbench panel.
+size 1400 900
+density 1
+wait "=Start chat"
+click "=Start chat"
+wait "Send a prompt to start"
+
+# 1) Diff tab (Right Dock): Unified & Split + collapsible search bar toggle + #3409 header
+wait "=Changes"
+wait 600
+audit-frame
+shot build/headless-shots/wbv2_2a_diff_unified.png
+
+click "<Search>" #2
+wait "Find in changes"
+audit-frame
+key esc
+wait-gone "Find in changes"
+
+click "<Columns_2>"
+wait 300
+audit-frame
+shot build/headless-shots/wbv2_2a_diff_split.png
+
+click "<Rows_3>"
+wait 200
+
+# 2) Files tab (Right Dock): Odin FileTree + Opened File Viewer (breadcrumb, code lines, find toggle, back)
+click "<Plus>" #2
+wait "=Files"
+click "=Files"
+wait "Filter files"
+wait 600
+audit-frame
+shot build/headless-shots/wbv2_2a_files_tree.png
+
+click "Filter files"
+type "build.zig"
+wait 300
+key enter
+wait "@import"
+click "<Search>" #2
+wait "Find in file"
+audit-frame
+key esc
+wait-gone "Find in file"
+audit-frame
+shot build/headless-shots/wbv2_2a_files_viewer.png
+
+click "=Files"
+wait "=build.zig"
+audit-frame
+
+# 3) Git tab (Right Dock): 6 underlined sub-tabs + Custom Targino Checkbox + Pinned Commit Composer
+click "<Plus>" #2
+wait "=Git"
+type "g"
+wait "Commit message"
+expect "=Status"
+expect "=Files"
+expect "=Branches"
+expect "=Commits"
+expect "=Stash"
+expect "=Worktrees"
+expect "=Amend"
+expect "=Commit"
+expect-not "Not a git repository"
+click "=Amend"
+click "Commit message"
+type "chore: audit"
+audit-frame
+shot build/headless-shots/wbv2_2a_git.png
+
+click "=Branches"
+wait "Local"
+audit-frame
+click "=Commits"
+wait 300
+audit-frame
+click "=Status"
+wait "chore: audit"
+audit-frame
+
+# 4) Pull Requests tab (Right Dock): Flat Workbench Panel
+click "<Plus>" #2
+wait "=Pull requests"
+click "=Pull requests"
+wait 600
+expect "<Git_Pull_Request>"
+audit-frame
+shot build/headless-shots/wbv2_2a_pulls.png
+
+quit

@@ -793,3 +793,47 @@ fn free_files(files: []git_panel.FileEntry) void {
     for (files) |file| gpa.free(file.path);
     gpa.free(files);
 }
+
+test "git_panel: custom Targino checkbox toggles stage and amend, and Cmd+Enter submits commit" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    const files = [_]git_panel.FileEntry{
+        .{
+            .path = "src/a.zig",
+            .status = .modified,
+            .working = true,
+            .staged = false,
+            .add = 2,
+            .del = 1,
+        },
+    };
+    try h.panel.set_files(&files);
+    h.panel.set_branch("main", false, 0, 0, true);
+    h.panel.set_tab(.status);
+    try h.draw();
+
+    // Toggle file staging via custom Targino checkbox.
+    try h.click("git_status_box");
+    const stage_act = h.panel.take_action() orelse return error.MissingAction;
+    try testing.expect(stage_act == .stage_file);
+    try testing.expectEqualStrings("src/a.zig", stage_act.stage_file);
+
+    // Toggle Amend via custom Targino checkbox.
+    try testing.expect(!h.panel.amend);
+    try h.click("git_amend");
+    try testing.expect(h.panel.amend);
+
+    // Focus multi-line commit composer, type message, and submit via Cmd+Enter.
+    try h.click("git_commit_msg");
+    try h.t.write_text("Fix right dock");
+    try h.draw();
+    try h.t.press_key(.enter, .{ .super = true });
+    try h.draw();
+
+    const commit_act = h.panel.take_action() orelse return error.MissingAction;
+    try testing.expect(commit_act == .commit);
+    try testing.expectEqualStrings("Fix right dock", commit_act.commit.message);
+    try testing.expect(commit_act.commit.amend);
+}

@@ -482,9 +482,17 @@ pub const State = struct {
     pub fn draw_conflict_banner(self: *State, ctx: *Context) Error!void {
         if (!self.has_conflicts()) return;
 
-        const banner = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+        const pixels = ctx.metrics.unit == .pixel;
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        var banner_tree = elements.open(ctx);
+        var banner_box = div().at(@src()).flex_col()
             .tag("jj_conflict_banner").w(.grow).px(.sm).py(.xs).gap(.xs).bg(.code)
-            .border(.hairline).border_color(.border));
+            .border(.hairline).border_color(.border);
+        if (pixels) {
+            banner_box = banner_box.fill_override(tokens.surface_2)
+                .border_override(tokens.border_soft);
+        }
+        const banner = try banner_tree.begin_and_close(ctx, banner_box);
         defer banner.end(ctx);
 
         {
@@ -542,9 +550,11 @@ pub const State = struct {
                 .tag("jj_stack_row").w(.grow).px(.xs).gap(.sm).items_center());
             defer row.end(ctx);
 
+            const tokens = titan.themes.tokens_of(&ctx.options.theme);
             _ = try titan.label(ctx, @src(), ch.id, .{
                 .color = .accent_text,
-                .role = .small,
+                .ink_override = if (ctx.metrics.unit == .pixel) tokens.accent else null,
+                .role = .mono,
             });
             if (ch.bookmarks.len > 0) {
                 _ = try titan.label(ctx, @src(), ch.bookmarks, .{

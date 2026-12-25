@@ -30,6 +30,9 @@ queued: ?gh.Work = null,
 active: ?Operation = null,
 url: [512:0]u8 = @splat(0),
 url_len: u16 = 0,
+search_bytes: [128]u8 = undefined,
+search_len: u32 = 0,
+search_open: bool = false,
 
 pub const Section = enum { summary, timeline, files };
 
@@ -64,6 +67,9 @@ pub fn open(state: *PullRequests, number: ?gh.Number) void {
         state.tabs[state.tabs_len] = id;
         state.tabs_len += 1;
     }
+}
+pub fn search_query(state: *const PullRequests) []const u8 {
+    return state.search_bytes[0..state.search_len];
 }
 
 pub fn close(state: *PullRequests, number: gh.Number) void {

@@ -298,3 +298,105 @@ test "Pull requests: HTTP fixture decodes the anonymous rate limit" {
         try gh.api_error(arena.allocator(), parsed, false),
     );
 }
+test "Pull requests: flat Targino Issues workbench panel filters and renders detail" {
+    const view = @import("pull_requests_view.zig");
+    const search = @import("issue_pr_search.zig");
+    const ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 420 }, 1));
+    defer t.deinit();
+
+    var state: view.IssuesViewState = .{ .selected_number = 42 };
+    const items = [_]search.ForgeSearchItem{
+        .{
+            .kind = .issue,
+            .number = 42,
+            .title = "Port right dock workbench v2",
+            .body = "Calm Targino tokens and underlined tabs.",
+            .state = .open,
+            .author = "alice",
+        },
+        .{
+            .kind = .issue,
+            .number = 7,
+            .title = "Closed legacy bug",
+            .state = .closed,
+            .author = "bob",
+        },
+    };
+    const IssuesScreen = struct {
+        st: *view.IssuesViewState,
+        rows: []const search.ForgeSearchItem,
+        pub fn run(self: *@This(), c: *titan.Context) titan.context.Error!void {
+            _ = try view.draw_issues(self.st, c, self.rows);
+        }
+    };
+    var screen: IssuesScreen = .{ .st = &state, .rows = &items };
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("issues_view") != null);
+    try testing.expect(ctx.find_tag("issue_row_42") != null);
+    try testing.expectEqual(null, ctx.find_tag("issue_row_7"));
+    try testing.expect(ctx.find_tag("issue_detail_card") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"#42\"") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Port right dock workbench v2\"") != null);
+}
+
+test "Pull requests: draw_issues scrolls overflow items and renders cleanly in cell mode" {
+    const view = @import("pull_requests_view.zig");
+    const search = @import("issue_pr_search.zig");
+
+    var items: [25]search.ForgeSearchItem = undefined;
+    var titles: [25][32]u8 = undefined;
+    for (&items, &titles, 0..) |*item, *title_buf, i| {
+        const title = std.mem.print(title_buf, "Issue item {d}", .{i + 1}) catch unreachable;
+        item.* = .{
+            .kind = .issue,
+            .number = @intCast(i + 1),
+            .title = title,
+            .body = "Detailed description",
+            .state = .open,
+            .author = "dev",
+        };
+    }
+
+    const IssuesScreen = struct {
+        st: *view.IssuesViewState,
+        rows: []const search.ForgeSearchItem,
+        pub fn run(self: *@This(), c: *titan.Context) titan.context.Error!void {
+            _ = try view.draw_issues(self.st, c, self.rows);
+        }
+    };
+
+    // Pixel mode: short viewport virtualizes and scrolls to item #25 via wheel.
+    {
+        const ctx = try titan.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 480, .height = 220 }, 1));
+        defer t.deinit();
+        var state: view.IssuesViewState = .{};
+        var screen: IssuesScreen = .{ .st = &state, .rows = &items };
+        _ = try t.settle(ctx, &screen);
+        try testing.expect(ctx.find_tag("issue_row_1") != null);
+        try testing.expectEqual(@as(?titan.Id, null), ctx.find_tag("issue_row_25"));
+
+        const list_id = ctx.find_tag("issues_list") orelse return error.TagNotFound;
+        const list_box = ctx.box_of(list_id) orelse return error.TagNotFound;
+        try t.push(.{ .wheel = .{ .position = list_box.center(), .delta = .{ .x = 0, .y = 60 } } });
+        _ = try t.settle(ctx, &screen);
+        try testing.expect(ctx.find_tag("issue_row_25") != null);
+    }
+
+    // Cell mode (TUI): renders rows and selected detail without pixel overrides.
+    {
+        const ctx = try titan.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: titan.testing.Testing = .init(gpa, .cells(80, 20));
+        defer t.deinit();
+        var state: view.IssuesViewState = .{ .selected_number = 1 };
+        var screen: IssuesScreen = .{ .st = &state, .rows = items[0..4] };
+        _ = try t.settle(ctx, &screen);
+        try testing.expect(ctx.find_tag("issue_row_1") != null);
+        try testing.expect(ctx.find_tag("issue_detail_card") != null);
+        try testing.expect(std.mem.find(u8, t.recorded(), "\"Issue item 1\"") != null);
+    }
+}

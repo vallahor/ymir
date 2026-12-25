@@ -2,6 +2,7 @@ const std = @import("std");
 const titan = @import("titan");
 const gh = @import("github.zig");
 const PullRequests = @import("PullRequests.zig");
+const issue_pr_search = @import("issue_pr_search.zig");
 const Ctx = titan.Context;
 const elements = titan.elements;
 const components = titan.components;
@@ -42,10 +43,14 @@ pub fn tabs(state: *PullRequests, ctx: *Ctx) Error!void {
 }
 
 pub fn draw(state: *PullRequests, ctx: *Ctx, width: f32) Error!Action {
+    const pixels = ctx.metrics.unit == .pixel;
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     const root = try ctx.make_id(@src(), .none);
     var tree = elements.open(ctx);
-    const view = try tree.begin_free(ctx, div().with_id(root).flex_col().tag("pull_requests_view")
-        .w(.grow).h(.grow).overflow_hidden());
+    var root_div = div().with_id(root).flex_col().tag("pull_requests_view")
+        .w(.grow).h(.grow).overflow_hidden();
+    if (pixels) root_div = root_div.bg(.surface).fill_override(tokens.canvas);
+    const view = try tree.begin_free(ctx, root_div);
     defer view.end(ctx);
     if (!state.project) {
         const title = "Open a project to see its pull requests";
@@ -116,9 +121,17 @@ fn failure(state: *PullRequests, ctx: *Ctx, request: gh.Request, message: []cons
 
 /// A raised bar row; the caller ends it after its children.
 fn toolbar(ctx: *Ctx, comptime src: std.lang.SourceLocation) Error!elements.Tree {
+    const pixels = ctx.metrics.unit == .pixel;
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     var tree = elements.open(ctx);
-    return tree.begin_free(ctx, div().at(src).w(.grow).items_center().gap(.sm).px(.sm).py(.xs)
-        .bg(.raised));
+    var bar = div().at(src).w(.grow).items_center().gap(.sm).px(.sm).py(.xs).bg(.raised);
+    if (pixels) {
+        bar = bar.fill_override(tokens.surface_2)
+            .border(.thin).border_color(.border_variant).border_override(tokens.border_soft)
+            .border_sides(.{ .left = false, .top = false, .right = false, .bottom = true })
+            .overlay_border();
+    }
+    return tree.begin_free(ctx, bar);
 }
 
 fn refresh(state: *PullRequests, ctx: *Ctx, request: gh.Request) Error!void {
@@ -157,8 +170,34 @@ fn filters(state: *PullRequests, ctx: *Ctx, width: f32) Error!void {
     }
     if (!narrow) try who_filters(state, ctx);
     try titan.spacer(ctx, @src(), .none);
+    if (try titan.IconButton.button(ctx, @src(), .search, .{
+        .tag = "pr_search_toggle",
+        .on = state.search_open or state.search_len > 0,
+        .accessible_label = "Filter pull requests",
+        .tooltip_text = "Filter pull requests",
+    })) {
+        state.search_open = !state.search_open;
+        if (!state.search_open) state.search_len = 0;
+        ctx.refresh(@src());
+    }
     try refresh(state, ctx, .{ .list = state.filters });
     first_bar.end(ctx);
+    if (state.search_open or state.search_len > 0) {
+        const search_bar = try toolbar(ctx, @src());
+        defer search_bar.end(ctx);
+        var buf: titan.TextField.TextBuffer = .{
+            .bytes = &state.search_bytes,
+            .len = state.search_len,
+        };
+        const res = try titan.TextField.new(.none).value(&buf)
+            .tag("pr_search")
+            .placeholder("Filter by #number, title, or author…")
+            .placeholder_focused(true)
+            .escape(.clear)
+            .show(ctx, @src());
+        state.search_len = buf.len;
+        if (res.changed) ctx.refresh(@src());
+    }
     if (!narrow) return;
     const second_bar = try toolbar(ctx, @src());
     defer second_bar.end(ctx);
@@ -188,7 +227,24 @@ fn rows_draw(state: *PullRequests, ctx: *Ctx, rows: gh.List) Error!Action {
     const row_height = ctx.metrics.control_height(.medium);
     const fit = @floor((height + gap) / (row_height + gap));
     const shown: u16 = @intFromFloat(std.math.clamp(fit, 1, gh.ROWS_MAX));
-    const numbers = rows.items(.number);
+    const query = std.mem.trim(u8, state.search_query(), " \t");
+    var visible_indices: [gh.ROWS_MAX]usize = undefined;
+    var visible_len: usize = 0;
+    for (0..rows.len) |at| {
+        if (visible_len >= gh.ROWS_MAX) break;
+        const row = rows.get(at);
+        if (query.len == 0 or row_matches_query(row, query)) {
+            visible_indices[visible_len] = at;
+            visible_len += 1;
+        }
+    }
+    if (visible_len == 0) {
+        _ = try notice(ctx, components.EmptyState.new("No pull requests match")
+            .icon(.git_pull_request)
+            .description("Clear the search filter to see loaded pull requests."));
+        return .none;
+    }
+    const visible = visible_indices[0..visible_len];
     const key = @as(usize, @backingInt(state.filters.state)) * PullRequests.WHO_FILTERS +
         @backingInt(state.filters.who);
     const list_src = @src();
@@ -197,7 +253,8 @@ fn rows_draw(state: *PullRequests, ctx: *Ctx, rows: gh.List) Error!Action {
     var reveal: ?u32 = null;
     var activate: ?gh.Number = null;
     // A row out of view keeps its Tab stop, with the id that it has when it draws.
-    for (numbers, 0..) |number, at| {
+    for (visible, 0..) |row_idx, at| {
+        const number = rows.items(.number)[row_idx];
         const id = titan.id.make(list, row_src, .{ .number = number });
         const hit = try ctx.tab_stop(id, .stop, 0);
         if (hit.ring) reveal = @intCast(at);
@@ -206,19 +263,19 @@ fn rows_draw(state: *PullRequests, ctx: *Ctx, rows: gh.List) Error!Action {
     const previous = &state.list_windows[key];
     // A shorter pane keeps the end in view if the list was already there.
     const keep_end = reveal == null and previous.at_end and shown < previous.shown;
-    const window = try titan.scroll.scroll_list_begin(ctx, list_src, @intCast(rows.len), .{
+    const window = try titan.scroll.scroll_list_begin(ctx, list_src, @intCast(visible.len), .{
         .tag = "pr_rows",
         .rows = shown,
         .row_height = row_height,
         .gap = .menu_row_gap,
-        .reveal = if (keep_end) @intCast(rows.len - 1) else reveal,
+        .reveal = if (keep_end) @intCast(visible.len - 1) else reveal,
         .key = .{ .number = key },
     });
     // The first frame has no pane size yet: its window says nothing about the end.
-    previous.* = .{ .shown = shown, .at_end = pane_box != null and window.end == rows.len };
+    previous.* = .{ .shown = shown, .at_end = pane_box != null and window.end == visible.len };
     defer titan.scroll.scroll_list_end(ctx);
     for (window.first..window.end) |at| {
-        const row = rows.get(at);
+        const row = rows.get(visible[at]);
         if (try row_draw(ctx, row_src, row, reveal == @as(u32, @intCast(at)))) {
             activate = @fromBackingInt(row.number);
         }
@@ -231,32 +288,172 @@ fn rows_draw(state: *PullRequests, ctx: *Ctx, rows: gh.List) Error!Action {
     return .none;
 }
 
+fn contains_icase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn row_matches_query(row: gh.Row, query: []const u8) bool {
+    var num_buf: [16]u8 = undefined;
+    const num_str = std.mem.print(&num_buf, "#{d}", .{row.number}) catch "";
+    if (contains_icase(num_str, query)) return true;
+    if (contains_icase(row.title, query)) return true;
+    if (row.author) |author| {
+        if (contains_icase(author.login, query)) return true;
+    }
+    return false;
+}
+
+const StatusBadgeStyle = struct {
+    label: []const u8,
+    bg: titan.command.Rgba,
+    border: titan.command.Rgba,
+    fg: titan.command.Rgba,
+    token: titan.command.ColorToken,
+};
+
+fn status_badge_style(
+    tokens: titan.themes.SemanticTokens,
+    state: gh.State,
+    draft: bool,
+) StatusBadgeStyle {
+    if (draft) return .{
+        .label = "Draft",
+        .bg = tokens.badge_neutral_bg,
+        .border = tokens.badge_neutral_border,
+        .fg = tokens.badge_neutral_fg,
+        .token = .muted,
+    };
+    return switch (state) {
+        .open => .{
+            .label = "Open",
+            .bg = tokens.badge_success_bg,
+            .border = tokens.badge_success_border,
+            .fg = tokens.badge_success_fg,
+            .token = .success,
+        },
+        .merged => .{
+            .label = "Merged",
+            .bg = tokens.badge_accent_bg,
+            .border = tokens.badge_accent_border,
+            .fg = tokens.badge_accent_fg,
+            .token = .accent_text,
+        },
+        .closed => .{
+            .label = "Closed",
+            .bg = tokens.badge_danger_bg,
+            .border = tokens.badge_danger_border,
+            .fg = tokens.badge_danger_fg,
+            .token = .danger,
+        },
+    };
+}
+
+fn badge_pill(style: StatusBadgeStyle) elements.Element {
+    return div().px(.xs).py(.none).rounded(.inner).items_center().justify_center()
+        .bg(.raised).fill_override(style.bg)
+        .border(.thin).border_color(.border).border_override(style.border).overlay_border()
+        .child(elements.text(style.label).text_role(.small).text_color(style.token)
+        .ink(style.fg).whitespace_nowrap());
+}
+
 fn row_draw(ctx: *Ctx, src: std.lang.SourceLocation, row: gh.Row, ring: bool) Error!bool {
     var tag: [24]u8 = undefined;
-    var metadata: [256]u8 = undefined;
+    const tag_str = std.mem.print(&tag, "pr_row_{d}", .{row.number}) catch unreachable;
     const login = if (row.author) |author| author.login else "";
-    const item = try components.ListRow.begin(ctx, src, .{
-        .key = .{ .number = row.number },
-        .tag = std.mem.print(&tag, "pr_row_{d}", .{row.number}) catch unreachable,
-        .lead = .{ .icon = .{ .icon = .git_pull_request, .color = state_color(row.state) } },
-        .title = if (row.title.len > 0) row.title else "Untitled",
-        .detail = std.mem.print(&metadata, "#{d} · {s} · {s}{s}", .{
-            row.number, login, row.updatedAt,
-            if (row.isDraft) " · Draft" else "",
-        }) catch "",
-        .selected = ring,
-        .tab_stop = false,
-    });
+    if (ctx.metrics.unit != .pixel) {
+        var metadata: [256]u8 = undefined;
+        const item = try components.ListRow.begin(ctx, src, .{
+            .key = .{ .number = row.number },
+            .tag = tag_str,
+            .lead = .{ .icon = .{ .icon = .git_pull_request, .color = state_color(row.state) } },
+            .title = if (row.title.len > 0) row.title else "Untitled",
+            .detail = std.mem.print(&metadata, "#{d} · {s} · {s}{s}", .{
+                row.number, login, row.updatedAt,
+                if (row.isDraft) " · Draft" else "",
+            }) catch "",
+            .selected = ring,
+            .tab_stop = false,
+        });
+        try draw_row_trailing(ctx, row, false);
+        return components.ListRow.end(ctx, item);
+    }
+
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
+    const id = try ctx.make_id(src, .{ .number = row.number });
+    const hit = try titan.element.interact(ctx, src, id, .{ .tab = null });
+    const fill_rgba = if (ring)
+        tokens.accent_soft
+    else if (hit.hovered)
+        tokens.hover
+    else
+        tokens.surface_2;
+    const border_rgba = if (ring)
+        tokens.accent
+    else if (hit.hovered)
+        tokens.border_focus
+    else
+        tokens.border_soft;
+    const row_height = ctx.metrics.control_height(.medium);
+    var num_buf: [16]u8 = undefined;
+    const num_label = std.mem.print(&num_buf, "#{d}", .{row.number}) catch "";
+    var meta_buf: [200]u8 = undefined;
+    const meta_label = if (login.len > 0 and row.updatedAt.len > 0)
+        std.mem.print(&meta_buf, "{s} · {s}", .{ login, row.updatedAt }) catch ""
+    else if (login.len > 0)
+        login
+    else
+        row.updatedAt;
+    const title = if (row.title.len > 0) row.title else "Untitled";
+    const badge = status_badge_style(tokens, row.state, row.isDraft);
+
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var card = try tree.begin(ctx, div().with_id(id).hit(hit).tag(tag_str)
+        .semantic(.button).accessible_label(title).selected(ring)
+        .flex_row().w(.grow).h(.{ .fixed = row_height }).px(.sm).gap(.sm).items_center()
+        .rounded(.group).bg(.bubble).fill_override(fill_rgba)
+        .border(.thin).border_color(if (ring) .accent else .border_variant)
+        .border_override(border_rgba).overlay_border().overflow_x_hidden());
+    defer card.end(ctx);
+
+    try card.lower(ctx, components.Icon.new(.git_pull_request).icon_size(.small)
+        .text_color(state_color(row.state)));
+    try card.lower(ctx, elements.text(num_label).text_role(.mono).text_color(.muted)
+        .ink(tokens.ink_id).whitespace_nowrap());
+    try card.lower(ctx, div().flex_1().min_w(0).overflow_x_hidden()
+        .flex_row().items_center().gap(.sm)
+        .child(elements.text(title).text_role(.ui).text_color(.strong).ink(tokens.strong)
+            .whitespace_nowrap())
+        .child(if (meta_label.len > 0)
+        elements.text(meta_label).text_role(.small).text_color(.muted).ink(tokens.muted)
+            .whitespace_nowrap()
+    else
+        .none));
+    try card.lower(ctx, badge_pill(badge));
+    try draw_row_trailing(ctx, row, true);
+    return hit.fired();
+}
+
+fn draw_row_trailing(ctx: *Ctx, row: gh.Row, pixels: bool) Error!void {
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     if (row.commits.nodes.len > 0) {
         if (row.commits.nodes[0].commit.statusCheckRollup) |rollup| {
             switch (rollup.state) {
                 .SUCCESS => _ = try titan.label(ctx, @src(), Icon.circle_check.glyph(), .{
                     .icon = .circle_check,
-                    .color = .muted,
+                    .color = .success,
+                    .ink_override = if (pixels) tokens.success else null,
                 }),
                 .FAILURE, .ERROR => _ = try titan.label(ctx, @src(), Icon.circle_x.glyph(), .{
                     .icon = .circle_x,
-                    .color = .muted,
+                    .color = .danger,
+                    .ink_override = if (pixels) tokens.danger else null,
                 }),
                 .PENDING, .EXPECTED => try titan.Spinner.draw(ctx, @src(), .{
                     .size = .compact,
@@ -270,7 +467,6 @@ fn row_draw(ctx: *Ctx, src: std.lang.SourceLocation, row: gh.Row, ring: bool) Er
         const label = std.mem.print(&count, "{d}", .{row.comments.totalCount}) catch unreachable;
         _ = try titan.label(ctx, @src(), label, .{ .role = .small, .color = .muted });
     }
-    return components.ListRow.end(ctx, item);
 }
 
 fn state_color(state: gh.State) titan.command.ColorToken {
@@ -318,24 +514,48 @@ fn detail_bar(
 
 fn detail_draw(state: *PullRequests, ctx: *Ctx, detail: gh.Detail) Error!Action {
     const pull = detail.pull;
+    const pixels = ctx.metrics.unit == .pixel;
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     const PageColumn = components.PageColumn;
     _ = try PageColumn.new().tag("pr_detail").key(.{ .number = pull.number }).begin(ctx, @src());
     defer PageColumn.end(ctx);
-    _ = try titan.label(ctx, @src(), pull.title, .{ .role = .bold });
-    const status: []const u8 = if (pull.merged_at != null)
-        "Merged"
-    else if (pull.draft)
-        "Draft"
-    else switch (pull.state) {
-        .open => "Open",
-        .closed => "Closed",
-        .merged => "Merged",
-    };
-    _ = try titan.label(ctx, @src(), status, .{ .color = state_color(pull.state) });
+    const effective_state: gh.State = if (pull.merged_at != null) .merged else pull.state;
+    const badge = status_badge_style(tokens, effective_state, pull.draft);
+    var num_buf: [16]u8 = undefined;
+    const num_label = std.mem.print(&num_buf, "#{d}", .{pull.number}) catch "";
     var branches: [640]u8 = undefined;
     const refs = .{ pull.base.ref, pull.head.ref };
-    const label = std.mem.print(&branches, "{s} ← {s}", refs) catch "";
-    if (label.len > 0) _ = try titan.label(ctx, @src(), label, .{ .color = .muted });
+    const branch_label = std.mem.print(&branches, "{s} ← {s}", refs) catch "";
+    if (pixels) {
+        var hdr_tree = elements.open(ctx);
+        defer hdr_tree.close();
+        var card = try hdr_tree.begin(ctx, div().at(@src()).tag("pr_detail_card").flex_col()
+            .w(.grow).p(.md).gap(.xs).rounded(.group)
+            .bg(.bubble).fill_override(tokens.surface_2)
+            .border(.thin).border_color(.border).border_override(tokens.border).overlay_border());
+        defer card.end(ctx);
+        try card.lower(ctx, div().flex_row().w(.grow).items_center().gap(.sm)
+            .child(elements.text(num_label).text_role(.mono).text_color(.muted).ink(tokens.ink_id)
+                .whitespace_nowrap())
+            .child(elements.text(pull.title).text_role(.bold)
+                .text_color(.strong).ink(tokens.strong))
+            .child(div().flex_1())
+            .child(badge_pill(badge)));
+        if (branch_label.len > 0) {
+            try card.lower(ctx, div().flex_row().items_center().gap(.xs)
+                .child(div().px(.xs).rounded(.inner).bg(.surface).fill_override(tokens.canvas)
+                .border(.thin).border_color(.border_variant).border_override(tokens.border_soft)
+                .overlay_border()
+                .child(elements.text(branch_label).text_role(.mono).text_color(.muted)
+                .ink(tokens.muted).whitespace_nowrap())));
+        }
+    } else {
+        _ = try titan.label(ctx, @src(), pull.title, .{ .role = .bold });
+        _ = try titan.label(ctx, @src(), badge.label, .{ .color = state_color(pull.state) });
+        if (branch_label.len > 0) {
+            _ = try titan.label(ctx, @src(), branch_label, .{ .color = .muted });
+        }
+    }
     try detail_sections(state, ctx, detail);
     switch (state.section) {
         .summary => try summary(ctx, detail),
@@ -384,14 +604,19 @@ fn summary(ctx: *Ctx, detail: gh.Detail) Error!void {
                     .label("Check pending"))
                 .child(elements.text(check.name)));
         } else {
-            const icon: Icon = switch (check.state) {
-                .pass => .circle_check,
-                .fail => .circle_x,
-                .skip => .circle,
+            const tokens = titan.themes.tokens_of(&ctx.options.theme);
+            const pixels = ctx.metrics.unit == .pixel;
+            const CheckLook = struct { Icon, titan.command.ColorToken, titan.command.Rgba };
+            const icon, const color, const rgba = switch (check.state) {
+                .pass => CheckLook{ .circle_check, .success, tokens.success },
+                .fail => CheckLook{ .circle_x, .danger, tokens.danger },
+                .skip => CheckLook{ .circle, .faint, tokens.faint },
                 .pending => unreachable,
             };
             _ = try titan.label(ctx, @src(), check.name, .{
                 .icon = icon,
+                .color = color,
+                .ink_override = if (pixels) rgba else null,
                 .key = .{ .number = at },
             });
         }
@@ -457,4 +682,232 @@ fn files(state: *PullRequests, ctx: *Ctx, detail: gh.Detail) Error!void {
             _ = try titan.label(ctx, @src(), patch, .{ .role = .mono, .key = .{ .number = at } });
         }
     }
+}
+/// Filter state for the flat Targino Issues workbench panel (`ymir-workbench-v2.html:3346-3372`).
+/// Exposed cleanly for Wave 3 `app.zig` wiring when Issues is mounted as a dock tab or center view.
+pub const IssuesFilter = enum(u8) { open, closed, all };
+
+pub const IssuesViewState = struct {
+    filter: IssuesFilter = .open,
+    selected_number: ?u32 = null,
+    search_bytes: [128]u8 = undefined,
+    search_len: u32 = 0,
+
+    pub fn query(self: *const IssuesViewState) []const u8 {
+        return self.search_bytes[0..self.search_len];
+    }
+};
+
+/// Draws the flat Targino workbench Issues panel over typed `issue_pr_search.ForgeSearchItem` rows.
+pub fn draw_issues(
+    state: *IssuesViewState,
+    ctx: *Ctx,
+    items: []const issue_pr_search.ForgeSearchItem,
+) Error!?u32 {
+    const pixels = ctx.metrics.unit == .pixel;
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
+    var tree = elements.open(ctx);
+    var root_div = div().at(@src()).flex_col().tag("issues_view")
+        .w(.grow).h(.grow).overflow_hidden();
+    if (pixels) root_div = root_div.bg(.surface).fill_override(tokens.canvas);
+    const root = try tree.begin_free(ctx, root_div);
+    defer root.end(ctx);
+
+    {
+        const hdr = try toolbar(ctx, @src());
+        defer hdr.end(ctx);
+        const names: [3][]const u8 = .{ "Open", "Closed", "All" };
+        var sel_filter: u32 = @backingInt(state.filter);
+        if (try components.Segmented.new(&sel_filter, &names).tag("issues_state")
+            .accessible_label("Issue state").show(ctx, @src()))
+        {
+            state.filter = std.enums.values(IssuesFilter)[sel_filter];
+            ctx.refresh(@src());
+        }
+        var buf: titan.TextField.TextBuffer = .{
+            .bytes = &state.search_bytes,
+            .len = state.search_len,
+        };
+        const res = try titan.TextField.new(.none).value(&buf)
+            .tag("issues_search")
+            .placeholder("Filter issues…")
+            .placeholder_focused(true)
+            .escape(.clear)
+            .show(ctx, @src());
+        state.search_len = buf.len;
+        if (res.changed) ctx.refresh(@src());
+    }
+
+    const q = std.mem.trim(u8, state.query(), " \t");
+    var visible_indices: [gh.ROWS_MAX]usize = undefined;
+    var visible_len: usize = 0;
+    var selected_item: ?issue_pr_search.ForgeSearchItem = null;
+    for (items, 0..) |item, at| {
+        if (item.kind != .issue) continue;
+        const state_ok = switch (state.filter) {
+            .open => item.state == .open or item.state == .draft,
+            .closed => item.state == .closed or item.state == .merged,
+            .all => true,
+        };
+        if (!state_ok) continue;
+        if (q.len > 0) {
+            var num_buf: [16]u8 = undefined;
+            const num_str = std.mem.print(&num_buf, "#{d}", .{item.number}) catch "";
+            const hit_q = contains_icase(num_str, q) or
+                contains_icase(item.title, q) or
+                contains_icase(item.author, q);
+            if (!hit_q) continue;
+        }
+        if (state.selected_number == item.number) selected_item = item;
+        if (visible_len < visible_indices.len) {
+            visible_indices[visible_len] = at;
+            visible_len += 1;
+        }
+    }
+
+    var activated: ?u32 = null;
+    {
+        const pane_id = try ctx.make_id(@src(), .none);
+        var pane_tree = elements.open(ctx);
+        const pane_box = try pane_tree.begin_free(ctx, div().with_id(pane_id).flex_col()
+            .w(.grow).flex_1().p(.sm).overflow_hidden());
+        defer pane_box.end(ctx);
+
+        if (visible_len == 0) {
+            _ = try notice(ctx, components.EmptyState.new("No issues match")
+                .icon(.circle_dot).description("Change the filters to see others."));
+        } else {
+            const box = ctx.box_of(pane_id);
+            const height = if (box) |b| b.height else ctx.metrics.size.height;
+            const gap = ctx.metrics.gap(.menu_row_gap);
+            const row_height = ctx.metrics.control_height(.medium);
+            const fit = @floor((height + gap) / (row_height + gap));
+            const shown: u16 = @intFromFloat(std.math.clamp(fit, 1, gh.ROWS_MAX));
+            const visible = visible_indices[0..visible_len];
+            const list_src = @src();
+            const row_src = @src();
+            const count: u32 = @intCast(visible.len);
+            const window = try titan.scroll.scroll_list_begin(ctx, list_src, count, .{
+                .tag = "issues_list",
+                .rows = shown,
+                .row_height = row_height,
+                .gap = .menu_row_gap,
+                .key = .{ .number = @backingInt(state.filter) },
+            });
+            defer titan.scroll.scroll_list_end(ctx);
+            for (window.first..window.end) |at| {
+                const item = items[visible[at]];
+                const is_sel = state.selected_number == item.number;
+                if (try issue_row_draw(ctx, row_src, item, is_sel)) {
+                    state.selected_number = item.number;
+                    selected_item = item;
+                    activated = item.number;
+                    ctx.refresh(@src());
+                }
+            }
+        }
+    }
+
+    if (selected_item) |sel_item| {
+        var det_tree = elements.open(ctx);
+        defer det_tree.close();
+        var num_buf: [16]u8 = undefined;
+        const num_str = std.mem.print(&num_buf, "#{d}", .{sel_item.number}) catch "";
+        var det_div = div().at(@src()).tag("issue_detail_card")
+            .flex_col().w(.grow).p(.md).gap(.xs).rounded(.group)
+            .bg(.bubble).border(.thin).border_color(.border).overlay_border();
+        if (pixels) {
+            det_div = det_div.fill_override(tokens.surface_2).border_override(tokens.border);
+        }
+        var det_box = try det_tree.begin(ctx, det_div);
+        defer det_box.end(ctx);
+        var num_el = elements.text(num_str).text_role(.mono).text_color(.muted);
+        var title_el = elements.text(sel_item.title).text_role(.bold).text_color(.strong);
+        if (pixels) {
+            num_el = num_el.ink(tokens.ink_id);
+            title_el = title_el.ink(tokens.strong);
+        }
+        try det_box.lower(ctx, div().flex_row().w(.grow).items_center().gap(.sm)
+            .child(num_el)
+            .child(title_el));
+        if (sel_item.body.len > 0) {
+            var body_el = elements.text(sel_item.body).text_role(.small).text_color(.muted);
+            if (pixels) body_el = body_el.ink(tokens.muted);
+            try det_box.lower(ctx, body_el);
+        }
+    }
+    return activated;
+}
+
+fn issue_row_draw(
+    ctx: *Ctx,
+    src: std.lang.SourceLocation,
+    item: issue_pr_search.ForgeSearchItem,
+    is_sel: bool,
+) Error!bool {
+    var tag_buf: [28]u8 = undefined;
+    const row_tag = std.mem.print(&tag_buf, "issue_row_{d}", .{item.number}) catch "issue_row";
+    const gh_state: gh.State = switch (item.state) {
+        .open, .draft => .open,
+        .merged => .merged,
+        .closed => .closed,
+    };
+    if (ctx.metrics.unit != .pixel) {
+        var meta_buf: [128]u8 = undefined;
+        const detail = if (item.author.len > 0)
+            std.mem.print(&meta_buf, "#{d} · {s}", .{ item.number, item.author }) catch ""
+        else
+            std.mem.print(&meta_buf, "#{d}", .{item.number}) catch "";
+        const row_item = try components.ListRow.begin(ctx, src, .{
+            .key = .{ .number = item.number },
+            .tag = row_tag,
+            .lead = .{ .icon = .{ .icon = .circle_dot, .color = state_color(gh_state) } },
+            .title = if (item.title.len > 0) item.title else "Untitled",
+            .detail = detail,
+            .selected = is_sel,
+        });
+        return components.ListRow.end(ctx, row_item);
+    }
+
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
+    const row_id = try ctx.make_id(src, .{ .number = item.number });
+    const hit = try titan.element.interact(ctx, src, row_id, .{});
+    const fill_rgba = if (is_sel)
+        tokens.accent_soft
+    else if (hit.hovered)
+        tokens.hover
+    else
+        tokens.surface_2;
+    const border_rgba = if (is_sel)
+        tokens.accent
+    else if (hit.hovered)
+        tokens.border_focus
+    else
+        tokens.border_soft;
+    const row_height = ctx.metrics.control_height(.medium);
+    const badge = status_badge_style(tokens, gh_state, item.state == .draft);
+    var num_buf: [16]u8 = undefined;
+    const num_str = std.mem.print(&num_buf, "#{d}", .{item.number}) catch "";
+    var row_tree = elements.open(ctx);
+    defer row_tree.close();
+    var card = try row_tree.begin(ctx, div().with_id(row_id).hit(hit).tag(row_tag)
+        .semantic(.button).accessible_label(item.title).selected(is_sel)
+        .flex_row().w(.grow).h(.{ .fixed = row_height }).px(.sm).gap(.sm).items_center()
+        .rounded(.group).bg(.bubble).fill_override(fill_rgba)
+        .border(.thin).border_color(if (is_sel) .accent else .border_variant)
+        .border_override(border_rgba).overlay_border().overflow_x_hidden());
+    defer card.end(ctx);
+    try card.lower(ctx, components.Icon.new(.circle_dot).icon_size(.small)
+        .text_color(state_color(gh_state)));
+    try card.lower(ctx, elements.text(num_str).text_role(.mono).text_color(.muted)
+        .ink(tokens.ink_id).whitespace_nowrap());
+    try card.lower(ctx, div().flex_1().min_w(0).overflow_x_hidden()
+        .child(elements.text(item.title).text_role(.ui).text_color(.strong)
+        .ink(tokens.strong).whitespace_nowrap()));
+    if (item.author.len > 0) {
+        try card.lower(ctx, elements.text(item.author).text_role(.small)
+            .text_color(.muted).ink(tokens.muted).whitespace_nowrap());
+    }
+    try card.lower(ctx, badge_pill(badge));
+    return hit.fired();
 }

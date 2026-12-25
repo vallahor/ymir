@@ -1136,7 +1136,7 @@ pub const DiffView = struct {
 };
 
 /// A toolbar control with a tooltip.
-const Tool = enum { source, counts, refresh, all, stacked, split, wrap, ws, tests, tree };
+const Tool = enum { source, counts, search, refresh, all, stacked, split, wrap, ws, tests, tree };
 
 /// The tooltip of a toolbar control in the view's state: the EN strings of the reference
 /// (src/gui/app_panel.odin:346 toolbar_items, :405 toolbar_views).
@@ -1151,6 +1151,7 @@ fn tool_tip(view: *const DiffView, control: Tool, buffer: *[64]u8) []const u8 {
             "worktree totals are net changes." else "Net Git changes for all visible files " ++
             "in this source, not just the selected file. Hidden test files are excluded. " ++
             "Transcript edit totals can count repeated edits and omit command-produced changes.",
+        .search => if (view.find.shown) "Hide search" else "Find in changes",
         .refresh => if (view.loading) "Refreshing diff…" else "Refresh diff",
         .all => if (view.any_open()) "Collapse all files" else "Expand all files",
         .stacked => "Stacked view",
@@ -1245,21 +1246,30 @@ pub fn draw(
     }
     const visible = view.visible_count();
     if (view.error_len > 0 and visible > 0) try draw_old_note(view, ctx);
-    const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow).h(.grow));
+    const body_id = try ctx.make_id(@src(), .none);
+    const body = try elements.open(ctx).begin_and_close(
+        ctx,
+        div().with_id(body_id).w(.grow).h(.grow),
+    );
     const show_empty = view.request == null and visible == 0 and
         (view.error_len > 0 or view.source != .pending);
     const files_action: Action = if (show_empty) empty: {
         var empty_buf: [192]u8 = undefined;
-        var tree = elements.open(ctx);
-        defer tree.close();
-        var empty = try tree.begin(ctx, div().at(@src()).tag("diff_empty").flex_col().w(.grow)
-            .h(.grow).items_center().justify_center().px(.md).gap(.sm));
-        defer empty.end(ctx);
-        try empty.lower(ctx, titan.components.Icon.new(.file_diff).icon_size(.normal)
-            .text_color(.faint));
-        try empty.lower(ctx, elements.text(empty_state_text(view, &empty_buf)).text_role(.small)
-            .text_color(if (view.error_len > 0) .danger else .faint));
-        if (view.error_len > 0) try retry_button(view, ctx);
+        {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            var empty = try tree.begin(ctx, div().at(@src()).tag("diff_empty").flex_col().w(.grow)
+                .h(.grow).items_center().justify_center().px(.md).gap(.sm));
+            defer empty.end(ctx);
+            try empty.lower(ctx, titan.components.Icon.new(.file_diff).icon_size(.normal)
+                .text_color(.faint));
+            try empty.lower(ctx, elements.text(empty_state_text(view, &empty_buf)).text_role(.small)
+                .text_color(if (view.error_len > 0) .danger else .faint));
+            if (view.error_len > 0) try retry_button(view, ctx);
+        }
+        if (ctx.box_of(body_id)) |area| {
+            try view.find.bar(ctx, &view.rows, area);
+        } else if (view.find.shown) ctx.refresh(@src());
         break :empty .none;
     } else try draw_files(view, ctx, sizes, pane_width, options);
     if (view.tree and visible > 0) try draw_tree(view, ctx, sizes);
@@ -1303,13 +1313,18 @@ fn retry_button(view: *DiffView, ctx: *Context) Error!void {
 
 pub fn strip_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
     const outline = Tab.outline(ctx);
+    const pixels = ctx.metrics.unit == .pixel;
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     var tree = elements.open(ctx);
     defer tree.close();
     var strip = try tree.begin(ctx, div().at(@src()).tag(tag).w(.grow)
-        .h(.{ .fixed = sizes.strip }).bg(if (ctx.metrics.unit == .pixel) .tab_bar else .none)
-        .border(if (outline) .hairline else .none).border_color(.tab_outline)
-        .border_sides(.{ .left = false, .top = false, .right = false }).overlay_border()
-        .items_end());
+        .h(.{ .fixed = sizes.strip }).bg(if (pixels) .tab_bar else .none)
+        .fill_override(if (pixels) tokens.bg else ctx.options.theme.rgba(.none))
+        .border(if (outline) .hairline else if (pixels) .thin else .none)
+        .border_color(if (outline) .tab_outline else .border_variant)
+        .border_rgba(if (!outline and pixels) tokens.border_soft else null)
+        .border_sides(.{ .left = false, .top = false, .right = false, .bottom = true })
+        .overlay_border().items_end());
     _ = try strip.begin(ctx, div().at(@src()).w(.grow).h(.{ .fixed = sizes.tab_height })
         .gap(.tab_gap));
 }
@@ -2143,13 +2158,15 @@ pub fn panel_strip(
     var outer_tree = elements.open(ctx);
     defer outer_tree.close();
     const tokens = titan.themes.tokens_of(&ctx.options.theme);
-    var strip = try outer_tree.begin(ctx, div().with_id(strip_id).tag("panel_tabs").w(.grow)
+    var strip_div = div().with_id(strip_id).tag("panel_tabs").w(.grow)
         .h(.{ .fixed = sizes.strip }).bg(if (pixels) .background else .none)
         .border(if (outline) .hairline else if (pixels) .thin else .none)
         .border_color(if (outline) .tab_outline else .border_variant)
         .border_rgba(if (!outline and pixels) tokens.border_soft else null)
         .border_sides(.{ .left = false, .top = false, .right = false, .bottom = true })
-        .overlay_border().items_end());
+        .overlay_border().items_end();
+    if (pixels) strip_div = strip_div.fill_override(tokens.bg);
+    var strip = try outer_tree.begin(ctx, strip_div);
     defer strip.end(ctx);
     var row = try strip.begin(ctx, div().at(@src()).w(.grow)
         .h(.{ .fixed = sizes.tab_height }).gap(.tab_gap));
@@ -2211,8 +2228,10 @@ pub fn panel_strip(
                     {
                         var tree = elements.open(ctx);
                         defer tree.close();
+                        const surface_active = !terminal_on and !(beside_diff and view.file_shown);
                         try tree.lower(ctx, Tab.new(title, .{
-                            .active = !terminal_on and !(beside_diff and view.file_shown),
+                            .active = surface_active,
+                            .underlined = surface_active and pixels,
                             .icon = icon,
                             .close_tag = "tab_close",
                             .join = if (i == 0) .flush_left else .curved,
@@ -2241,8 +2260,10 @@ pub fn panel_strip(
                     {
                         var tree = elements.open(ctx);
                         defer tree.close();
+                        const file_active = file_on and !terminal_on;
                         try tree.lower(ctx, Tab.new(std.fs.path.basenamePosix(name), .{
-                            .active = file_on and !terminal_on,
+                            .active = file_active,
+                            .underlined = file_active and pixels,
                             .icon = .file,
                             .file_icon = titan.command.FileIcon.from_path(name),
                             .pinned = entry.pinned,
@@ -2275,8 +2296,10 @@ pub fn panel_strip(
                     {
                         var tree = elements.open(ctx);
                         defer tree.close();
+                        const term_active = terminals != null and terminals.?.selected == tid;
                         try tree.lower(ctx, Tab.new(label, .{
-                            .active = terminals != null and terminals.?.selected == tid,
+                            .active = term_active,
+                            .underlined = term_active and pixels,
                             .pinned = entry.pinned,
                             .close_tag = "terminal_close",
                             .join = if (i == 0) .flush_left else .curved,
@@ -2742,6 +2765,7 @@ fn draw_toolbar(
     width: f32,
 ) Error!bool {
     const before = controls(view);
+    const before_search = view.find.shown;
     const totals = view.totals();
     const viewed = view.viewed_counts();
     const has_branches = view.head_len > 0 and !view.subagent.active;
@@ -2750,6 +2774,7 @@ fn draw_toolbar(
     const measure = try ctx.state(ToolbarMeasure, toolbar_id, 0, .{});
     const viewed_mix: u64 = (@as(u64, viewed.viewed) *% 0x9e3779b97f4a7c15) ^
         (@as(u64, viewed.total) *% 0xbf58476d1ce4e5b9);
+    const search_mix: u64 = if (view.find.shown) 0x517cc1b727220a95 else 0;
     const content_key = view_key.hash(.{ .toolbar_measure = .{
         .unit = @backingInt(ctx.metrics.unit),
         .line = ctx.metrics.line,
@@ -2787,7 +2812,7 @@ fn draw_toolbar(
         .measured = measure.measured,
         .loading = view.loading,
         .spin_ms = if (view.loading) ctx.now_ms else 0,
-    } }) ^ viewed_mix;
+    } }) ^ viewed_mix ^ search_mix;
     var pass: ToolbarPass = .{
         .view = view,
         .sizes = sizes,
@@ -2806,9 +2831,11 @@ fn draw_toolbar(
         const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .tag("diff_toolbar_compact").flex_col().w(.grow));
         defer column.end(ctx);
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
         const first = try elements.open(ctx).begin_and_close(ctx, toolbar_row(sizes).at(@src())
             .tag("diff_toolbar").gap(row_gap)
-            .border(.thin).border_sides(bottom_line).overlay_border());
+            .border(.thin).border_rgba(if (!cells) tokens.border_soft else null)
+            .border_sides(bottom_line).overlay_border());
         pass.part = .items;
         try mount_toolbar(ctx, &pass, measure);
         first.end(ctx);
@@ -2821,9 +2848,11 @@ fn draw_toolbar(
         try tool_tips(view, ctx);
         return !std.meta.eql(before, controls(view));
     }
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     const row = try elements.open(ctx).begin_and_close(ctx, toolbar_row(sizes).at(@src())
         .tag("diff_toolbar").gap(row_gap)
-        .border(.thin).border_sides(bottom_line).overlay_border());
+        .border(.thin).border_rgba(if (!cells) tokens.border_soft else null)
+        .border_sides(bottom_line).overlay_border());
     if (try titan.view.begin(ctx, @src(), key)) {
         defer titan.view.end(ctx);
         try mount_toolbar(ctx, &pass, measure);
@@ -2834,7 +2863,7 @@ fn draw_toolbar(
     }
     row.end(ctx);
     try tool_tips(view, ctx);
-    return !std.meta.eql(before, controls(view));
+    return !std.meta.eql(before, controls(view)) or before_search != view.find.shown;
 }
 
 /// The states the toolbar's toggles change.
@@ -2869,6 +2898,7 @@ fn mount_toolbar(ctx: *Context, pass: *ToolbarPass, measure: *ToolbarMeasure) Er
         view.base_button = ctx.find_tag("base") orelse view.base_button;
         ids.set(.source, view.source_button);
         ids.set(.counts, ctx.find_tag("diff_counts") orelse .none);
+        ids.set(.search, ctx.find_tag("diff_search") orelse .none);
         ids.set(.refresh, ctx.find_tag("refresh") orelse .none);
         ids.set(.all, ctx.find_tag("all") orelse .none);
         measure.right_id = ctx.find_tag("diff_toolbar_right") orelse .none;
@@ -2926,6 +2956,13 @@ fn render_toolbar(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) 
             .child(Gap.w(m.gap(.xs)));
     }
     var tip: [64]u8 = undefined;
+    const search_btn = IconButton.fixed("diff_search", .search, sizes.tool_button)
+        .tag("diff_search")
+        .accessible_label(tool_tip(view, .search, &tip))
+        .no_tab_stop()
+        .selected(view.find.shown)
+        .on_click(cx.listener(toggle_search));
+    right = right.child(search_btn);
     const refresh = IconButton.fixed("refresh", .refresh, sizes.tool_button)
         .accessible_label(tool_tip(view, .refresh, &tip)).loading(view.loading);
     right = right.child(refresh.tag("refresh").no_tab_stop().on_click(cx.listener(refresh_now)));
@@ -2986,6 +3023,17 @@ fn toggle_base_menu(pass: *ToolbarPass, cx: *ToolbarCx) void {
     cx.window.context().refresh(@src());
 }
 
+fn toggle_search(pass: *ToolbarPass, cx: *ToolbarCx) void {
+    const view = pass.view;
+    view.find.shown = !view.find.shown;
+    if (view.find.shown) {
+        view.find.focus = true;
+    } else if (view.find.field != .none and cx.window.context().focus == view.find.field) {
+        cx.window.context().focus = .none;
+        view.find.field = .none;
+    }
+    cx.window.context().refresh(@src());
+}
 fn refresh_now(pass: *ToolbarPass, _: *ToolbarCx) void {
     pass.view.wants_refresh = true;
 }
@@ -3011,10 +3059,18 @@ fn toolbar_views(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) E
     var tip: [64]u8 = undefined;
     // Whitespace is a Git flag of the Branch source: recorded patches are what they are.
     const branch = view.pick == .changes;
+    const pixels = window.metrics_of().unit == .pixel;
+    const tokens = titan.themes.tokens_of(&window.context().options.theme);
+    var views_group = div().tag("views").flex_row().p(.xs).gap(.xs).bg(.background).rounded(.card)
+        .items_center();
+    if (pixels) {
+        views_group = views_group.fill_override(tokens.surface_2)
+            .border(.thin).border_color(.border_variant).border_override(tokens.border_soft)
+            .overlay_border();
+    }
     var row = div().tag("diff_toolbar_views").flex_row().gap(gap).items_center()
         .child(
-            div().tag("views").flex_row().p(.xs).gap(.xs).bg(.background).rounded(.card)
-                .items_center()
+            views_group
                 .child(
                     IconButton.fixed("stacked", .stacked, sizes.segment)
                         .tag("stacked")
@@ -3574,8 +3630,10 @@ fn draw_split_pair(
         try pair_row.lower(ctx, div().w(.{ .fixed = left_w }).h(.{ .fixed = pair_h }).bg(.code));
     }
     if (divider_w > 0) {
-        try pair_row.lower(ctx, div().w(.{ .fixed = divider_w }).h(.{ .fixed = pair_h })
-            .bg(.border));
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        var div_el = div().w(.{ .fixed = divider_w }).h(.{ .fixed = pair_h }).bg(.border);
+        if (ctx.metrics.unit == .pixel) div_el = div_el.fill_override(tokens.border_soft);
+        try pair_row.lower(ctx, div_el);
     }
     if (pair.right != SplitPair.NONE) {
         _ = try body.draw_line(&view.rows, ctx, g, file_index, pair.right, y, .{
@@ -3774,6 +3832,10 @@ fn draw_files(
         }
     };
     try body.draw_selection(ctx, if (content) |c| c.id else list, g);
+    if (body.wants_copy) {
+        if (body.selection) |s| try s.copy(&view.rows, ctx);
+        body.wants_copy = false;
+    }
     body.input(ctx, list, &view.rows, g, hit_box);
     body.apply_wheel(ctx, heights, end);
     if (body.sideways_file) |file| {
@@ -4211,9 +4273,7 @@ fn render_file_row(pass: *RowPass, window: *elements.Window, cx: *RowCx) Element
     const count_gap = if (pixels) m.gap(.toolbar_pad) + overhang else 0;
     row = row
         .child(lead)
-        .child(status_pill.new(window.context(), file.status)
-            .tag(frame_tag(window, "status", index)))
-        .child(Gap.w(if (pixels) m.gap(.toolbar_pad) else 0))
+        .child(Gap.w(if (pixels) m.gap(.xs) else 0))
         .child(lead_part);
     if (file.omitted) {
         const note = if (file.binary) "Binary · patch omitted" else "Patch omitted";
@@ -4225,6 +4285,9 @@ fn render_file_row(pass: *RowPass, window: *elements.Window, cx: *RowCx) Element
     }
     return row
         .child(TriStat.from_counts(view.line_counts(index), count_gap))
+        .child(Gap.w(if (pixels) m.gap(.sm) else m.gap(.xs)))
+        .child(status_pill.new(window.context(), file.status)
+            .tag(frame_tag(window, "status", index)))
         .child(Gap.w(overhang));
 }
 fn row_listener(cx: *const RowCx, action: RowAction) elements.Listener {
@@ -5589,7 +5652,7 @@ test "diff view: a file header is read-only and counts a replaced line once" {
     for (0..3) |index| {
         const row_tag = try std.mem.print(&tag_buffer, "file_{d}", .{index});
         var end = ctx.box_of(ctx.find_tag(row_tag) orelse return error.TagNotFound).?.x;
-        for ([_][]const u8{ "status", "copy", "open" }) |part| {
+        for ([_][]const u8{ "copy", "open", "status" }) |part| {
             const tag = try std.mem.print(&tag_buffer, "{s}_{d}", .{ part, index });
             const box = ctx.box_of(ctx.find_tag(tag) orelse return error.TagNotFound).?;
             try testing.expect(box.width > 0 and box.x > end);

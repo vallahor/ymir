@@ -1159,9 +1159,20 @@ pub const Panel = struct {
     }
 
     fn draw_toolbar(panel: *Panel, ctx: *Context) Error!void {
-        const toolbar = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-            .tag("git_toolbar").w(.grow).px(.sm).py(.xs).gap(.xs).items_center().border(.hairline)
-            .border_sides(.{ .bottom = true }));
+        const pixels = ctx.metrics.unit == .pixel;
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        var tb_tree = elements.open(ctx);
+        var tb_box = div().at(@src())
+            .tag("git_toolbar").w(.grow).px(.sm).py(.xs).gap(.xs).items_center()
+            .border(.hairline)
+            .border_sides(.{ .left = false, .top = false, .right = false, .bottom = true });
+        if (pixels) {
+            tb_box = tb_box.h(.{ .fixed = 38 * ctx.metrics.line / 20.0 })
+                .bg(.surface).fill_override(tokens.surface)
+                .border_color(.border_variant).border_override(tokens.border_soft)
+                .overlay_border();
+        }
+        const toolbar = try tb_tree.begin_and_close(ctx, tb_box);
         defer toolbar.end(ctx);
 
         const br = if (panel.branch_len > 0) panel.branch() else if (panel.is_jj) "@" else "HEAD";
@@ -1181,7 +1192,8 @@ pub const Panel = struct {
             _ = try titan.label(ctx, @src(), ab, .{
                 .tag = "git_ahead_behind",
                 .color = .muted,
-                .role = .small,
+                .ink_override = if (pixels) tokens.faint else null,
+                .role = .mono,
             });
         }
 
@@ -1233,9 +1245,18 @@ pub const Panel = struct {
         }
         if (panel.op_state == .none) return;
 
-        const op_banner = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        const pixels = ctx.metrics.unit == .pixel;
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        var banner_tree = elements.open(ctx);
+        var banner_box = div().at(@src())
             .tag("git_op_banner").w(.grow).px(.sm).py(.xs).gap(.xs).items_center().bg(.code)
-            .border(.hairline).border_sides(.{ .bottom = true }));
+            .border(.hairline)
+            .border_sides(.{ .left = false, .top = false, .right = false, .bottom = true });
+        if (pixels) {
+            banner_box = banner_box.fill_override(tokens.surface_2)
+                .border_color(.border_variant).border_override(tokens.border_soft);
+        }
+        const op_banner = try banner_tree.begin_and_close(ctx, banner_box);
         defer op_banner.end(ctx);
 
         _ = try titan.label(ctx, @src(), "", .{ .icon = .triangle_alert, .color = .warning });
@@ -1278,6 +1299,18 @@ pub const Panel = struct {
     }
 
     fn draw_tabs(panel: *Panel, ctx: *Context) Error!void {
+        const pixels = ctx.metrics.unit == .pixel;
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        var strip_tree = elements.open(ctx);
+        var strip_box = div().at(@src()).w(.grow).flex_row().items_center();
+        if (pixels) {
+            strip_box = strip_box.bg(.surface).fill_override(tokens.surface)
+                .border(.thin).border_color(.border_variant).border_override(tokens.border_soft)
+                .border_sides(.{ .left = false, .top = false, .right = false, .bottom = true })
+                .overlay_border();
+        }
+        const strip = try strip_tree.begin_and_close(ctx, strip_box);
+        defer strip.end(ctx);
         const all = std.enums.values(Tab);
         var names: [all.len][]const u8 = undefined;
         var content: [all.len]kit.Tabs.Content = undefined;
@@ -1304,9 +1337,18 @@ pub const Panel = struct {
     fn draw_confirm_strip(panel: *Panel, ctx: *Context) Error!void {
         if (panel.confirm == .none) return;
 
-        const confirm_strip = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        const pixels = ctx.metrics.unit == .pixel;
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        var confirm_tree = elements.open(ctx);
+        var strip_box = div().at(@src())
             .tag("git_confirm_strip").w(.grow).px(.sm).py(.xs).gap(.xs).items_center().bg(.code)
-            .border(.hairline).border_color(.danger));
+            .border(.hairline).border_color(.danger);
+        if (pixels) {
+            strip_box = strip_box.fill_override(tokens.danger_soft)
+                .border_override(tokens.btn_danger_border)
+                .border_sides(.{ .left = false, .top = true, .right = false, .bottom = true });
+        }
+        const confirm_strip = try confirm_tree.begin_and_close(ctx, strip_box);
         defer confirm_strip.end(ctx);
 
         const ref = panel.confirm_ref();
@@ -1404,6 +1446,17 @@ pub const Panel = struct {
                     panel.pending_action = if (all_staged) .unstage_all else .stage_all;
                     ctx.refresh(@src());
                 }
+                if (panel.working_count() > 0) {
+                    if (try titan.Button.draw(ctx, @src(), Strings.discard, .{
+                        .tag = "git_status_discard_all",
+                        .variant = .subtle,
+                        .size = .compact,
+                        .disabled = panel.busy,
+                    })) {
+                        panel.ask_confirm(.discard_all, "");
+                        ctx.refresh(@src());
+                    }
+                }
             }
             try header.end(ctx);
         }
@@ -1448,10 +1501,11 @@ pub const Panel = struct {
             const full = f.staged and !f.working;
             const mixed = f.staged and f.working;
             var checked = f.staged;
-            if (try titan.Checkbox.new(.{ .number = idx }).checked(&checked)
-                .tag("git_status_box").mixed(mixed).disabled(panel.busy)
-                .show(ctx, @src()))
-            {
+            if (try draw_targino_checkbox(ctx, @src(), .{ .number = idx }, &checked, .{
+                .tag = "git_status_box",
+                .mixed = mixed,
+                .disabled = panel.busy,
+            })) {
                 panel.pending_action = if (full)
                     .{ .unstage_file = f.path }
                 else
@@ -1987,30 +2041,156 @@ pub const Panel = struct {
         }
     }
 
+    /// Custom Targino Checkbox (matches .gp-cb in ymir-workbench-v2.html:1609-1620):
+    /// calm dark plum checked fill + subtle border_focus, NEVER white or neon.
+    /// Falls back to titan.Checkbox in cell mode.
+    fn draw_targino_checkbox(
+        ctx: *Context,
+        src: std.lang.SourceLocation,
+        key: titan.id.Key,
+        checked: *bool,
+        opts: struct {
+            tag: []const u8 = "",
+            label: []const u8 = "",
+            mixed: bool = false,
+            disabled: bool = false,
+        },
+    ) Error!bool {
+        if (ctx.metrics.unit != .pixel) {
+            return titan.Checkbox.new(key)
+                .label(opts.label)
+                .checked(checked)
+                .tag(opts.tag)
+                .mixed(opts.mixed)
+                .disabled(opts.disabled)
+                .show(ctx, src);
+        }
+        const id = try ctx.make_id(src, key);
+        const hit = try titan.element.interact(ctx, src, id, .{
+            .disabled = opts.disabled,
+        });
+        const toggled = hit.fired();
+        if (toggled) checked.* = if (opts.mixed) true else !checked.*;
+        const shown_mixed = opts.mixed and !toggled;
+        const on = checked.* or shown_mixed;
+        const states = hit.states(on, opts.disabled);
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        const scale = ctx.metrics.line / 20.0;
+        const side: f32 = 14.0 * scale;
+
+        const bg_rgba = if (opts.disabled)
+            tokens.raised
+        else if (shown_mixed)
+            tokens.accent_soft
+        else if (checked.*)
+            tokens.btn_primary_bg
+        else
+            tokens.input;
+        const border_rgba = if (opts.disabled)
+            tokens.border
+        else if (states.focus or states.hover or on)
+            tokens.border_focus
+        else
+            tokens.border;
+        const fg_rgba = if (opts.disabled)
+            tokens.faint
+        else if (shown_mixed)
+            tokens.strong
+        else
+            tokens.btn_primary_fg;
+
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var outer = try tree.begin(ctx, div().with_id(id).hit(hit).tag(opts.tag)
+            .semantic(.checkbox)
+            .accessible_label(if (opts.label.len > 0) opts.label else "Toggle")
+            .selected(on).flex_row().items_center().gap(.sm));
+        defer outer.end(ctx);
+        var box = try outer.begin(ctx, div().at(@src())
+            .w(.{ .fixed = side }).h(.{ .fixed = side })
+            .items_center().justify_center()
+            .rounded(.checkbox)
+            .bg(if (on) .selection else .input).fill_override(bg_rgba)
+            .border(.thin).border_color(if (on) .border_focus else .border)
+            .border_override(border_rgba).overlay_border());
+        if (shown_mixed) {
+            try box.lower(ctx, div().w(.{ .fixed = 8.0 * scale })
+                .h(.{ .fixed = @max(1.0, 1.5 * scale) })
+                .bg(.strong).fill_override(fg_rgba));
+        } else if (checked.*) {
+            try box.lower(ctx, kit.Icon.new(.check).icon_size(.small)
+                .text_color(.strong).ink(fg_rgba));
+        }
+        box.end(ctx);
+        if (opts.label.len > 0) {
+            try outer.lower(ctx, elements.text(opts.label).text_role(.small)
+                .text_color(if (opts.disabled) .faint else .muted)
+                .ink(if (opts.disabled) tokens.faint else tokens.muted)
+                .whitespace_nowrap());
+        }
+        return toggled;
+    }
+
     fn draw_composer(panel: *Panel, ctx: *Context) Error!void {
-        const composer = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("git_composer").w(.grow).p(.sm).gap(.xs).border(.hairline)
-            .border_sides(.{ .top = true }));
+        const pixels = ctx.metrics.unit == .pixel;
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        var comp_tree = elements.open(ctx);
+        var comp_box = div().at(@src()).flex_col()
+            .tag("git_composer").w(.grow).p(.sm).gap(.sm).border(.hairline)
+            .border_sides(.{ .left = false, .top = true, .right = false, .bottom = false });
+        if (pixels) {
+            comp_box = comp_box.bg(.raised).fill_override(tokens.raised)
+                .border(.thin).border_color(.border).border_override(tokens.border)
+                .overlay_border();
+        }
+        const composer = try comp_tree.begin_and_close(ctx, comp_box);
         defer composer.end(ctx);
 
         if (panel.is_jj) {
             try panel.jj.draw_stack(ctx);
         }
 
-        var buf: titan.TextField.TextBuffer = .{
-            .bytes = &panel.commit_msg_bytes,
-            .len = panel.commit_msg_len,
-        };
-        const res = try titan.TextField.new(.none).value(&buf)
-            .tag("git_commit_msg")
-            .placeholder(if (panel.is_jj) jj_panel.Strings.msg_hint else Strings.msg_hint)
-            .enter(.submit)
-            .height(.{ .fixed = ctx.metrics.control_height(.medium) })
-            .show(ctx, @src());
-        panel.commit_msg_len = buf.len;
-        if (res.submitted) {
-            _ = panel.submit_commit();
-            ctx.refresh(@src());
+        if (pixels) {
+            var ed_buf: titan.Editor.TextBuffer = .{
+                .bytes = &panel.commit_msg_bytes,
+                .len = panel.commit_msg_len,
+            };
+            const ed_res = try titan.Editor.new(.none).value(&ed_buf)
+                .tag("git_commit_msg")
+                .placeholder(if (panel.is_jj) jj_panel.Strings.msg_hint else Strings.msg_hint)
+                .placeholder_focused(true)
+                .lines(2)
+                .show(ctx, @src());
+            panel.commit_msg_len = ed_buf.len;
+            if (ed_res.focused) {
+                for (ctx.frame_events()) |*ev| {
+                    if (ev.handled or ev.data != .key) continue;
+                    const key = ev.data.key;
+                    const submit_mod = key.mods.super or key.mods.ctrl;
+                    if (key.action == .press and key.code == .enter and submit_mod) {
+                        ctx.handle(ev, @src());
+                        _ = panel.submit_commit();
+                        ctx.refresh(@src());
+                        break;
+                    }
+                }
+            }
+        } else {
+            var buf: titan.TextField.TextBuffer = .{
+                .bytes = &panel.commit_msg_bytes,
+                .len = panel.commit_msg_len,
+            };
+            const res = try titan.TextField.new(.none).value(&buf)
+                .tag("git_commit_msg")
+                .placeholder(if (panel.is_jj) jj_panel.Strings.msg_hint else Strings.msg_hint)
+                .enter(.submit)
+                .height(.{ .fixed = ctx.metrics.control_height(.medium) })
+                .show(ctx, @src());
+            panel.commit_msg_len = buf.len;
+            if (res.submitted) {
+                _ = panel.submit_commit();
+                ctx.refresh(@src());
+            }
         }
 
         {
@@ -2018,8 +2198,9 @@ pub const Panel = struct {
             defer row.end(ctx);
 
             if (!panel.is_jj) {
-                if (try titan.Toggle.draw(ctx, @src(), Strings.amend, &panel.amend, .{
+                if (try draw_targino_checkbox(ctx, @src(), .none, &panel.amend, .{
                     .tag = "git_amend",
+                    .label = Strings.amend,
                     .disabled = panel.busy,
                 })) {
                     ctx.refresh(@src());
@@ -2551,23 +2732,26 @@ pub const Panel = struct {
             defer row.end(ctx);
 
             var untracked = panel.stash_flags.untracked;
-            if (try titan.Checkbox.new(.none).label(Strings.opt_untracked).checked(&untracked)
-                .tag("git_stash_untracked").show(ctx, @src()))
-            {
+            if (try draw_targino_checkbox(ctx, @src(), .{ .text = "untracked" }, &untracked, .{
+                .label = Strings.opt_untracked,
+                .tag = "git_stash_untracked",
+            })) {
                 panel.stash_flags.untracked = untracked;
                 ctx.refresh(@src());
             }
             var staged_only = panel.stash_flags.staged;
-            if (try titan.Checkbox.new(.none).label(Strings.opt_staged).checked(&staged_only)
-                .tag("git_stash_staged").show(ctx, @src()))
-            {
+            if (try draw_targino_checkbox(ctx, @src(), .{ .text = "staged" }, &staged_only, .{
+                .label = Strings.opt_staged,
+                .tag = "git_stash_staged",
+            })) {
                 panel.stash_flags.staged = staged_only;
                 ctx.refresh(@src());
             }
             var keep_idx = panel.stash_flags.keep;
-            if (try titan.Checkbox.new(.none).label(Strings.opt_keep).checked(&keep_idx)
-                .tag("git_stash_keep").show(ctx, @src()))
-            {
+            if (try draw_targino_checkbox(ctx, @src(), .{ .text = "keep" }, &keep_idx, .{
+                .label = Strings.opt_keep,
+                .tag = "git_stash_keep",
+            })) {
                 panel.stash_flags.keep = keep_idx;
                 ctx.refresh(@src());
             }

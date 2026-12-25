@@ -205,6 +205,7 @@ test "diff toolbar: view controls match recorded frame before component move" {
         \\text 10,18.5 12x12 role=ui color=text "±" icon=file_diff
         \\text 29,17.5 28x14 role=small color=text "Diff"
         \\text 65,18.5 12x12 role=ui color=muted "×" icon=close
+        \\rectangle 0,39 83x1 color=accent radius=none tag=active_tab_line
         \\text 500,13 14x14 role=ui color=muted "+" icon=plus
         \\text 523,13 14x14 role=ui color=muted "⤢" icon=expand
         \\border 0,0 540x40 color=border_variant kind=thin radius=none width=0,0,0,1 tag=panel_tabs
@@ -218,14 +219,16 @@ test "diff toolbar: view controls match recorded frame before component move" {
         \\text 127,51 12x12 role=small color=faint "→" icon=arrow_right
         \\text 150,50 28x14 role=small color=text "main"
         \\text 182,51 12x12 role=small color=faint_text "▾" icon=chevron_down
-        \\text 290,49 24x16 role=mono color=success "+12"
-        \\text 318,49 16x16 role=mono color=danger "-3"
+        \\text 266,49 24x16 role=mono color=success "+12"
+        \\text 294,49 16x16 role=mono color=danger "-3"
+        \\text 323,50 14x14 role=ui color=muted "⌕" icon=search
         \\text 347,50 14x14 role=ui color=muted "↻" icon=refresh
         \\text 371,50 14x14 role=ui color=muted "⊟" icon=collapse_all
         \\rectangle 392,45 46x24 color=background radius=card tag=views
         \\rectangle 394,47 20x20 color=selection radius=round tag=stacked
         \\text 397,50 14x14 role=ui color=strong "☰" icon=stacked
         \\text 419,50 14x14 role=ui color=muted "◫" icon=split
+        \\border 392,45 46x24 color=border_variant kind=thin radius=card width=1,1,1,1 tag=views
         \\rectangle 442,47 20x20 color=selection radius=round tag=wrap
         \\text 445,50 14x14 role=ui color=strong "↩" icon=wrap
         \\rectangle 466,47 20x20 color=selection radius=round tag=ws
@@ -240,14 +243,14 @@ test "diff toolbar: view controls match recorded frame before component move" {
         \\scissor_start 0,74 540x32
         \\rectangle 0,74 540x32 color=bubble radius=none tag=file_0
         \\text 8,82 16x16 role=ui color=muted "▾" icon=chevron_down
-        \\text 25.5,82 8x16 role=mono color=warning "M"
-        \\scissor_start 41,82 89x16
-        \\text 41,82 88x16 role=ui color=strong "fixture.zig"
+        \\scissor_start 26,82 89x16
+        \\text 26,82 88x16 role=ui color=strong "fixture.zig"
         \\scissor_end 0,0 0x0
-        \\text 138,84 12x12 role=ui color=faint_text "⧉" icon=copy
-        \\text 162,84 12x12 role=ui color=faint_text "▯" icon=file
-        \\text 480,82 24x16 role=mono color=success "+12"
-        \\text 511,82 16x16 role=mono color=danger "-3"
+        \\text 123,84 12x12 role=ui color=faint_text "⧉" icon=copy
+        \\text 147,84 12x12 role=ui color=faint_text "▯" icon=file
+        \\text 465,82 24x16 role=mono color=success "+12"
+        \\text 496,82 16x16 role=mono color=danger "-3"
+        \\text 517.5,82 8x16 role=mono color=warning "M"
         \\border 0,74 540x32 color=border kind=thin radius=none width=0,0,0,1 tag=file_0
         \\scissor_end 0,0 0x0
         \\border 0,74 540x32 color=border kind=thin radius=group width=1,1,1,1
@@ -410,8 +413,8 @@ fn expect_recorded_edits_adapt(subagent: bool) !void {
         const wide_src_box = try box_of(ctx, "source");
         try testing.expect(wide_tree.y < wide_src_box.y + wide_src_box.height);
 
-        // Live resize to 360 px: single frame adapts without clipping; source ends with "…".
-        const narrow = 360 * scale;
+        // Live resize to 384 px: single frame adapts without clipping; source ends with "…".
+        const narrow = 384 * scale;
         st.inner.frame_metrics = .pixels(.{ .width = narrow, .height = 300 * scale }, scale);
         _ = try titan.renderer.run_frame(ctx, &st, &screen);
         try expect_controls_inside(ctx, st.inner.recorded(), narrow, false);
@@ -522,4 +525,69 @@ fn parse_box(bytes: []const u8) !Rect {
         .width = try std.fmt.parseFloat(f32, w),
         .height = try std.fmt.parseFloat(f32, h),
     };
+}
+
+test "diff toolbar: diff_search toggles find bar open and closed" {
+    var screen: Screen = .{ .view = .{ .gpa = gpa } };
+    defer screen.view.clear();
+    try screen.view.load(&.{.{
+        .path = "src/example.zig",
+        .patch = "--- a/src/example.zig\n+++ b/src/example.zig\n" ++
+            "@@ -1,2 +1,2 @@\n-const a = 1;\n+const a = 2;\n const b = 3;\n",
+        .add = 1,
+        .del = 1,
+    }}, "", "");
+    screen.view.pick = .all;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 640, .height = 400 }, 1));
+    defer t.deinit();
+
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(!screen.view.find.shown);
+    try t.click_tag(ctx, "diff_search");
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(screen.view.find.shown);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Find in changes") != null);
+
+    try t.click_tag(ctx, "diff_search");
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(!screen.view.find.shown);
+}
+
+test "diff body: diff_selection_copy sets wants_copy and copies selected lines" {
+    var screen: Screen = .{ .view = .{ .gpa = gpa } };
+    defer screen.view.clear();
+    try screen.view.load(&.{.{
+        .path = "src/copy_me.zig",
+        .patch = "--- a/src/copy_me.zig\n+++ b/src/copy_me.zig\n" ++
+            "@@ -1,2 +1,3 @@\n const keep = 1;\n-const old_val = 2;\n" ++
+            "+const new_val = 3;\n+const extra = 4;\n",
+        .add = 2,
+        .del = 1,
+    }}, "", "");
+    screen.view.pick = .all;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 640, .height = 400 }, 1));
+    defer t.deinit();
+
+    _ = try t.settle(ctx, &screen);
+    // Select the first added/removed rows in file 0.
+    screen.view.body.selection = .{
+        .file = 0,
+        .anchor = .{ .row = 1, .byte = 0 },
+        .end = .{ .row = 2, .byte = 0 },
+        .lines = true,
+        .dragging = false,
+    };
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("diff_selection_copy") != null);
+
+    try t.click_tag(ctx, "diff_selection_copy");
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(!screen.view.body.wants_copy);
+    try testing.expect(std.mem.find(u8, t.clipboard_text(), "old_val") != null or
+        std.mem.find(u8, t.clipboard_text(), "new_val") != null);
 }

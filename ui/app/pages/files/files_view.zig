@@ -67,6 +67,8 @@ vbar_grab: f32 = 0,
 has_vbar: bool = false,
 /// Set when the user activates a file row this frame so the host opens/activates its tab.
 opened_this_frame: bool = false,
+copied_path: ?Path = null,
+copied_at_ms: u64 = 0,
 preview: Preview = .loading,
 markdown: MarkdownPreview = .{},
 source: std.ArrayList(u8) = .empty,
@@ -573,7 +575,10 @@ fn draw_node(files: *Files, ctx: *titan.Context, id: Tree.Id, options: Options) 
     const node = files.tree.at(id);
     const name = files.bytes[node.start..node.end];
     const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(id) });
-    const row = try elements.open(ctx).begin_and_close(ctx, div().with_id(row_id).w(.grow));
+    const row = try elements.open(ctx).begin_and_close(
+        ctx,
+        div().with_id(row_id).w(.grow).items_center(),
+    );
     defer row.end(ctx);
     if (node.depth != 0) {
         const indent = @as(f32, @floatFromInt(node.depth)) * ctx.metrics.line / 2;
@@ -581,14 +586,48 @@ fn draw_node(files: *Files, ctx: *titan.Context, id: Tree.Id, options: Options) 
     }
     const selected = files.selected == id;
     return switch (node.kind) {
-        .folder => |expanded| titan.list_item(ctx, @src(), name, .{
-            .tag = "files_folder",
-            .height = TREE_ROW_HEIGHT,
-            .selected = selected,
-            .icon = titan.components.Chevron.icon_of(expanded),
-        }),
+        .folder => |expanded| files.draw_folder(ctx, id, name, expanded, selected, options),
         .file => files.draw_path(ctx, node.file, name, "", selected, options),
     };
+}
+
+fn draw_folder(
+    files: *Files,
+    ctx: *titan.Context,
+    id: Tree.Id,
+    name: []const u8,
+    expanded: bool,
+    selected: bool,
+    options: Options,
+) Error!bool {
+    const pixels = ctx.metrics.unit == .pixel;
+    const folder_id = try ctx.make_id(@src(), .{ .number = @backingInt(id) });
+    const hit = try titan.element.interact(ctx, @src(), folder_id, .{});
+    const height = ctx.metrics.line * (TREE_ROW_HEIGHT / 20.0);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    const chevron = kit.Icon.new(titan.components.Chevron.icon_of(expanded))
+        .text_color(.muted)
+        .icon_size(.normal);
+    const name_box = div().flex_row().flex_1().min_w(0).items_center().overflow_x_hidden()
+        .child(elements.text(name).whitespace_nowrap());
+    var folder_row = try tree.begin(ctx, div().with_id(folder_id).hit(hit).style(.list)
+        .selected(selected).tag("files_folder").w(.grow)
+        .h(if (pixels) .{ .fixed = height } else .fit)
+        .semantic(.list_item).accessible_label(name).items_center().gap(.sm)
+        .px(if (pixels) .sm else .xs).overflow_x_hidden()
+        .child(chevron)
+        .child(name_box));
+    defer folder_row.end(ctx);
+    if (pixels) {
+        if (options.diff) |diff| if (files.folder_has_dirty(id, diff)) {
+            const tokens = titan.themes.tokens_of(&ctx.options.theme);
+            try folder_row.lower(ctx, div().tag("files_folder_dirty")
+                .w(.{ .fixed = 5 }).h(.{ .fixed = 5 })
+                .rounded(.pill).bg(.tool).fill_override(tokens.tool));
+        };
+    }
+    return hit.fired();
 }
 
 fn activate(files: *Files, ctx: *titan.Context, id: Tree.Id) void {
@@ -773,28 +812,129 @@ fn draw_path(
     selected: bool,
     options: Options,
 ) Error!bool {
+    const full = files.path(index);
+    const pixels = ctx.metrics.unit == .pixel;
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     const row = try ctx.make_id(@src(), .{ .number = @backingInt(index) });
     const hit = try titan.element.interact(ctx, @src(), row, .{ .click = false });
     const height = ctx.metrics.line * (TREE_ROW_HEIGHT / 20.0);
+    if (files.copied_path == index and ctx.now_ms >= files.copied_at_ms + 1400) {
+        files.copied_path = null;
+    }
+    const copied = files.copied_path == index;
+    const diff_index = if (options.diff) |diff| diff.find_path(full) else null;
     var tree = elements.open(ctx);
     defer tree.close();
-    const file_icon = kit.Icon.file(titan.command.FileIcon.from_path(files.path(index)))
+    const file_icon = kit.Icon.file(titan.command.FileIcon.from_path(full))
         .text_color(.muted)
         .icon_size(.normal);
+    const name_box = div().flex_row().flex_1().min_w(0).items_center().gap(.sm).overflow_x_hidden()
+        .child(elements.text(name).whitespace_nowrap())
+        .child(if (folder.len > 0) kit.Label.muted(folder).whitespace_nowrap() else .none);
     var path_row = try tree.begin(ctx, div().with_id(row).hit(hit).style(.list).selected(selected)
         .tag("files_path").w(.grow)
         .h(if (ctx.metrics.unit == .cell) .fit else .{ .fixed = height })
-        .semantic(.tree_item).accessible_label(files.path(index)).items_center().gap(.sm)
-        .px(.sm).child(file_icon)
-        .child(elements.text(name).whitespace_nowrap())
-        .child(if (folder.len > 0) kit.Label.muted(folder).whitespace_nowrap() else .none));
+        .semantic(.tree_item).accessible_label(full).items_center().gap(.sm)
+        .px(.sm).overflow_x_hidden().child(file_icon)
+        .child(name_box));
     defer path_row.end(ctx);
-    const clicked = if (hit.target) |target|
-        files.path_pointer(ctx, target, index, options.composer)
+    var copy_clicked = false;
+    var open_clicked = false;
+    const seed = ctx.id_seed();
+    const copy_src = @src();
+    const copy_key: titan.id.Key = .{ .number = @backingInt(index) };
+    const copy_id = titan.id.make(seed, copy_src, copy_key);
+    const open_src = @src();
+    const open_key: titan.id.Key = .{ .number = @backingInt(index) };
+    const open_id = titan.id.make(seed, open_src, open_key);
+    const action_active = ctx.capture == copy_id or ctx.focus == copy_id or
+        ctx.capture == open_id or ctx.focus == open_id;
+    if (pixels and (hit.hovered or selected or copied or action_active)) {
+        const btn_side = @min(height - 4, titan.IconButton.side_of(&ctx.metrics, .compact));
+        copy_clicked = try titan.IconButton.button(ctx, copy_src, if (copied) .check else .copy, .{
+            .key = copy_key,
+            .shape = .fixed,
+            .side = btn_side,
+            .tag = "files_row_copy",
+            .on = copied,
+            .tooltip_text = if (copied) "Copied" else "Copy path",
+            .tab = false,
+        });
+        if (copy_clicked) {
+            try ctx.copy(full);
+            files.copied_path = index;
+            files.copied_at_ms = ctx.now_ms;
+            ctx.wake_at(ctx.now_ms + 1400, @src());
+            ctx.refresh(@src());
+        }
+        open_clicked = try titan.IconButton.button(ctx, open_src, .file, .{
+            .key = open_key,
+            .shape = .fixed,
+            .side = btn_side,
+            .tag = "files_row_open",
+            .tooltip_text = "Open file",
+            .tab = false,
+        });
+    }
+    if (pixels and diff_index != null) {
+        const diff = options.diff.?;
+        try path_row.lower(ctx, div().w(.{ .fixed = 5 }).h(.{ .fixed = 5 })
+            .rounded(.pill).bg(.tool).fill_override(tokens.tool));
+        try path_row.lower(ctx, status_pill.new(ctx, diff.files[diff_index.?].status)
+            .tag("files_row_status"));
+    }
+    const clicked = if (!copy_clicked and !open_clicked)
+        (if (hit.target) |target|
+            files.path_pointer(ctx, target, index, options.composer)
+        else
+            false)
     else
         false;
     if (files.menu == index) files.menu_id = row;
-    return clicked or hit.fired();
+    return open_clicked or (!copy_clicked and (clicked or hit.fired()));
+}
+
+fn folder_has_dirty(files: *const Files, folder_id: Tree.Id, diff: *const DiffView) bool {
+    if (diff.count == 0) return false;
+    var prefix_buf: [SourceTarget.PATH_BYTES_MAX]u8 = undefined;
+    var parts: [Tree.DEPTH_MAX + 1][]const u8 = undefined;
+    var depth: usize = 0;
+    var cur: ?Tree.Id = folder_id;
+    while (cur) |id| {
+        const n = files.tree.at(id);
+        if (depth >= parts.len) return false;
+        parts[depth] = files.bytes[n.start..n.end];
+        depth += 1;
+        cur = n.parent;
+    }
+    var len: usize = 0;
+    var k = depth;
+    while (k > 0) {
+        k -= 1;
+        const part = parts[k];
+        if (len + part.len + 1 > prefix_buf.len) return false;
+        @memcpy(prefix_buf[len..][0..part.len], part);
+        len += part.len;
+        prefix_buf[len] = '/';
+        len += 1;
+    }
+    const prefix = prefix_buf[0..len];
+    for (0..diff.count) |i| {
+        if (std.mem.startsWith(u8, diff.path(@intCast(i)), prefix)) return true;
+    }
+    return false;
+}
+
+fn find_path_index(files: *const Files, target: []const u8) ?Path {
+    const count: usize = switch (files.result) {
+        .ready => |n| n,
+        else => return null,
+    };
+    for (0..count) |i| {
+        const idx: Path = @fromBackingInt(@as(u32, @intCast(i)));
+        if (std.mem.eql(u8, files.path(idx), target)) return idx;
+    }
+    return null;
 }
 
 /// The row holds the pointer until release so a drag cannot also open the file.
@@ -868,20 +1008,96 @@ fn draw_preview(
 ) Error!void {
     const font = options.font;
     const name = files.open_bytes[0..files.open_len];
-    if (ctx.metrics.unit == .pixel) {
-        const head = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow).gap(.sm)
-            .items_center());
+    const pixels = ctx.metrics.unit == .pixel;
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
+    const wrap_card: ?elements.Tree = if (pixels)
+        try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("file_viewer_card")
+            .size_full().bg(.code).fill_override(tokens.code).rounded(.group)
+            .border(.thin).border_color(.border_variant).border_override(tokens.border_soft)
+            .overlay_border().overflow_hidden())
+    else
+        null;
+    defer if (wrap_card) |card| card.end(ctx);
+    var closed_viewer = false;
+    if (pixels) {
+        const head = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("file_viewer_hdr")
+            .w(.grow).h(.{ .fixed = 34 * ctx.metrics.line / 20.0 })
+            .px(.sm).gap(.xs).items_center()
+            .bg(.bubble).fill_override(tokens.surface_2)
+            .border(.thin).border_color(.border_variant).border_override(tokens.border_soft)
+            .border_sides(.{ .top = false, .left = false, .right = false, .bottom = true })
+            .overlay_border());
+        defer head.end(ctx);
+        const btn_size = titan.IconButton.side_of(&ctx.metrics, .default);
+        if (try titan.IconButton.button(ctx, @src(), .chevron_left, .{
+            .shape = .fixed,
+            .side = btn_size,
+            .tag = "file_back",
+            .tooltip_text = "Back to file tree",
+        })) {
+            files.close();
+            ctx.refresh(@src());
+            closed_viewer = true;
+        }
+        {
+            var icon_tree = elements.open(ctx);
+            defer icon_tree.close();
+            try icon_tree.lower(ctx, kit.Icon.file(titan.command.FileIcon.from_path(name))
+                .icon_size(.small).text_color(.muted));
+        }
         const folder_box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
-            .overflow_x_hidden());
+            .items_center().overflow_x_hidden());
+        const base = std.fs.path.basenamePosix(name);
         if (std.fs.path.dirnamePosix(name)) |folder| {
             var bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined;
             const prefix = std.mem.print(&bytes, "{s}/", .{folder}) catch unreachable;
-            _ = try titan.label(ctx, @src(), prefix, .{ .color = .muted, .wrap = .none });
-        } else {
-            _ = try titan.label(ctx, @src(), name, .{ .color = .muted, .wrap = .none });
+            _ = try titan.label(ctx, @src(), prefix, .{
+                .role = .mono,
+                .color = .muted,
+                .ink_override = tokens.faint,
+                .wrap = .none,
+            });
+        }
+        _ = try titan.label(ctx, @src(), base, .{
+            .role = .mono,
+            .color = .strong,
+            .ink_override = tokens.strong,
+            .wrap = .none,
+        });
+        if (files.active_line) |line_zero| {
+            var line_buf: [16]u8 = undefined;
+            const line_tag = std.mem.print(&line_buf, ":{d}", .{line_zero + 1}) catch "";
+            _ = try titan.label(ctx, @src(), line_tag, .{
+                .role = .mono,
+                .color = .accent_text,
+                .ink_override = tokens.accent,
+                .wrap = .none,
+            });
         }
         folder_box.end(ctx);
-        const btn_size = titan.IconButton.side_of(&ctx.metrics, .default);
+        if (options.diff) |diff| if (diff.find_path(name)) |index| {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, div().at(@src()).w(.{ .fixed = 5 }).h(.{ .fixed = 5 })
+                .rounded(.pill).bg(.tool).fill_override(tokens.tool));
+            const status = diff.files[index].status;
+            try tree.lower(ctx, status_pill.new(ctx, status).at(@src()).tag("preview_status"));
+            const counts = diff.line_counts(index);
+            try tree.lower(ctx, kit.TriStat.from_counts(counts, ctx.metrics.gap(.sm)));
+        };
+        if (try titan.IconButton.button(ctx, @src(), .search, .{
+            .shape = .fixed,
+            .side = btn_size,
+            .tag = "file_find_toggle",
+            .on = files.find.shown,
+            .tooltip_text = "Find in file",
+        })) {
+            files.find.shown = !files.find.shown;
+            if (files.find.shown) files.find.focus = true;
+            ctx.refresh(@src());
+        }
         if (try titan.IconButton.button(ctx, @src(), .copy, .{
             .shape = .fixed,
             .side = btn_size,
@@ -891,20 +1107,23 @@ fn draw_preview(
             try ctx.copy(name);
             ctx.refresh(@src());
         }
-        if (options.diff) |diff| if (diff.find_path(name)) |index| {
-            var tree = elements.open(ctx);
-            defer tree.close();
-            const status = diff.files[index].status;
-            try tree.lower(ctx, status_pill.new(ctx, status).tag("preview_status"));
-            const counts = diff.line_counts(index);
-            try tree.lower(ctx, kit.TriStat.from_counts(counts, ctx.metrics.gap(.sm)));
-        };
-        head.end(ctx);
+        if (try titan.IconButton.button(ctx, @src(), .at_sign, .{
+            .shape = .fixed,
+            .side = btn_size,
+            .tag = "file_cite",
+            .tooltip_text = "Cite in prompt",
+        })) {
+            if (files.find_path_index(name)) |idx| {
+                files.mention = idx;
+                ctx.refresh(@src());
+            }
+        }
     } else if (std.fs.path.dirnamePosix(name)) |folder| {
         var bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined;
         const prefix = std.mem.print(&bytes, "{s}/", .{folder}) catch unreachable;
         _ = try titan.label(ctx, @src(), prefix, .{ .color = .muted, .wrap = .none });
     }
+    if (closed_viewer) return;
     switch (files.preview) {
         .loading => _ = try titan.label(ctx, @src(), "Loading file…", .{}),
         .unavailable => _ = try titan.label(ctx, @src(), "Cannot read file", .{}),
@@ -1075,6 +1294,10 @@ fn draw_lines(files: *Files, ctx: *titan.Context, font: i32) Error!void {
         }
     }
     try files.body.draw_selection(ctx, if (content) |c| c.id else list, g);
+    if (files.body.wants_copy) {
+        try files.copy_selection(ctx);
+        files.body.wants_copy = false;
+    }
     files.body.input_file(
         ctx,
         list,
@@ -2162,4 +2385,7 @@ test "files view: the finder gives the focus back to the control that had it" {
     _ = try t.settle(ctx, &screen);
     try testing.expect(!files.finder_shown);
     try testing.expectEqual(screen.opener, ctx.focus);
+}
+test {
+    _ = @import("files_view_test.zig");
 }
