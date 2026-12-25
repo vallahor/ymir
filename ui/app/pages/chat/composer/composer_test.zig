@@ -1613,8 +1613,8 @@ const DRAFT_CHIP_LINES = [_][]const u8{
     "label 60,14.75 96x16 img_chip_fg pasted-1.png",
 };
 const SENT_CHIP_LINES = [_][]const u8{
-    "chip 12,8 142x22 img_chip radius=7",
-    "label 60,11 56x16 img_chip_fg Image 1",
+    "chip 12,9 142x22 img_chip radius=7",
+    "label 60,12 56x16 img_chip_fg Image 1",
 };
 
 fn record_image_chip(screen: *Screen, writer: *std.Io.Writer, sent: bool) !ChipInsets {

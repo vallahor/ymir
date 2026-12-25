@@ -2017,6 +2017,91 @@ test "user bubble: an inline image marker draws an image chip in the text" {
     try testing.expect(std.mem.find(u8, shown, "[Image #1]") == null);
 }
 
+test "user bubble: chips on consecutive lines do not touch, and the bubble holds their lines" {
+    const texts = [_][]const u8{
+        "[Image #1]\n[Image #2]\nend",
+        "@src/a.zig:foo\n@src/b.zig:bar\nend",
+    };
+    const tags = [_][]const u8{ "message_image_chip", "mention_chip" };
+    for (texts, tags) |text, tag| for ([_]f32{ 1, 2 }) |scale| {
+        var f = try user_images_frame(text, 2);
+        defer f.deinit();
+        f.renderer.frame_metrics = .pixels(.{ .width = 640, .height = 480 }, scale);
+        _ = try f.frame();
+        _ = try f.frame();
+
+        var chips: [2]titan.Rect = undefined;
+        var count: usize = 0;
+        for (f.ctx.tags.items) |item| {
+            if (!std.mem.eql(u8, f.ctx.event_text(item.tag), tag)) continue;
+            if (count == chips.len) return error.TooManyChips;
+            chips[count] = f.ctx.box_of(item.id) orelse return error.NoChipBox;
+            count += 1;
+        }
+        try testing.expectEqual(chips.len, count);
+        const gap = f.ctx.metrics.gap(.xs);
+        const chip_height = f.ctx.metrics.inline_chip_height();
+        try testing.expectApproxEqAbs(chip_height, chips[0].height, 0.01);
+        const chip_bottom = chips[0].y + chips[0].height;
+        try testing.expectApproxEqAbs(chip_bottom + gap, chips[1].y, 0.01);
+
+        const bubble_id = f.ctx.find_tag("user_bubble") orelse return error.NoBubble;
+        const bubble_box = f.ctx.box_of(bubble_id) orelse return error.NoBubble;
+        const chat = f.ctx.metrics.chat;
+        const border: f32 = @floatFromInt(f.ctx.metrics.border(.thin));
+        const edge = @max(border, chat.bubble_inner);
+        const lines_height = 2 * (chip_height + gap) + chat.body_line;
+        try testing.expectApproxEqAbs(2 * edge + lines_height, bubble_box.height, 1);
+    };
+}
+
+const CHIP_LINES = "@a.zig:a\n@a.zig:b\n@a.zig:c\n@a.zig:d\n@a.zig:e\n@a.zig:f\n" ++
+    "@a.zig:g\n@a.zig:h\n@a.zig:i\n@a.zig:j\n@a.zig:k\n";
+
+/// The room under the last sent bubble in a full window that follows its end.
+fn room_below_bubble(text: []const u8) !f32 {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 14 };
+    defer f.deinit();
+    f.renderer.frame_metrics = .pixels(.{ .width = 800, .height = 320 }, 1);
+    const json = try f.arena.allocator().print(
+        "{{\"snapshot_seq\":1," ++
+            "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+            "\"items\":[{{\"id\":\"a\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+            "\"data\":{{\"text\":\"1\\n\\n2\\n\\n3\\n\\n4\\n\\n5\\n\\n6\\n\\n7\\n\\n8\"}}}}," ++
+            "{{\"id\":\"u\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{{\"text\":{f}}}}}]}}",
+        .{std.json.fmt(text, .{})},
+    );
+    try f.load(json);
+    for (0..2) |_| _ = try f.frame();
+    const list = f.ctx.box_of(f.view.last_list) orelse return error.NoViewport;
+    const bubble_id = f.ctx.find_tag("user_bubble") orelse return error.NoBubble;
+    const bubble_box = f.ctx.box_of(bubble_id) orelse return error.NoBubble;
+    return list.y + list.height - bubble_box.y - bubble_box.height;
+}
+
+test "user bubble: the measured height and the fold count the height of the chip lines" {
+    // The list places its end from the measured heights: a bubble that draws higher or lower
+    // than its measure changes the room under it.
+    const plain_room = try room_below_bubble("a\nb\nend");
+    const chip_room = try room_below_bubble("@src/a.zig:foo\n@src/b.zig:bar\nend");
+    try testing.expectApproxEqAbs(plain_room, chip_room, 0.01);
+
+    var f = try user_images_frame(CHIP_LINES ++ "end", 0);
+    defer f.deinit();
+    f.renderer.frame_metrics = .pixels(.{ .width = 640, .height = 480 }, 1);
+    for (0..2) |_| _ = try f.frame();
+    const metrics = &f.ctx.metrics;
+    const chip_line = metrics.inline_chip_height() + metrics.gap(.xs);
+
+    // The first fold step is 176 px: the cut bubble stays in it, and has no room for one more.
+    try testing.expect(f.ctx.find_tag("user_show_more") != null);
+    const bubble_id = f.ctx.find_tag("user_bubble") orelse return error.NoBubble;
+    const bubble_box = f.ctx.box_of(bubble_id) orelse return error.NoBubble;
+    try testing.expect(bubble_box.height <= 176);
+    try testing.expect(bubble_box.height + chip_line > 176);
+}
+
 // reference: src/gui/app_layout.odin:583-587 (the chips over the bubble, only when the text has
 // no inline "[Image #n]" chip) and :1138-1152 (right to left, an image icon, "image" / "image %d")
 test "user bubble: image chips show over the bubble only without an inline image marker" {
