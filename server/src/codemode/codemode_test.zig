@@ -20574,3 +20574,41 @@ test "codemode edit: after newline, delete, atomic tag mismatch, plain ints with
     try expect_has(got.text, "atomic_ok: true");
     try expect_has(got.text, "plain_ok: true");
 }
+
+test "codemode window: bool flags and non-destructive pct column naming" {
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const got = try tree.run(
+        \\local rows = {
+        \\  { name = "a", lines = 75 },
+        \\  { name = "b", lines = 25 },
+        \\}
+        \\local w1 = rows:window{
+        \\  order = "-lines", row_number = true, rank = true, pct = "lines", running_sum = "lines",
+        \\}
+        \\local w2 = rows:window{order = "-lines", pct = true}
+        \\local w3 = rows:window{order = "-lines", pct = "share"}
+        \\local w4 = rows:window{order = "name", pct = {col = "lines", as = "ratio"}}
+        \\return {
+        \\  rn1 = w1[1].row_number,
+        \\  rk2 = w1[2].rank,
+        \\  kept = w1[1].lines,
+        \\  pct1 = w1[1].pct_lines,
+        \\  run2 = w1[2].running_lines,
+        \\  bool_pct = w2[1].pct,
+        \\  alias_pct = w3[1].share,
+        \\  tbl_pct = w4[2].ratio,
+        \\}
+    );
+    errdefer std.debug.print("window flags: {s}\n", .{got.text});
+    try testing.expect(!got.is_error);
+    try expect_has(got.text, "rn1: 1");
+    try expect_has(got.text, "rk2: 2");
+    try expect_has(got.text, "kept: 75");
+    try expect_has(got.text, "pct1: 75");
+    try expect_has(got.text, "run2: 100");
+    try expect_has(got.text, "bool_pct: 75");
+    try expect_has(got.text, "alias_pct: 75");
+    try expect_has(got.text, "tbl_pct: 25");
+}

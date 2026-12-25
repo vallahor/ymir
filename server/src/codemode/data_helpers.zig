@@ -3334,7 +3334,9 @@ const AggCol = struct {
 fn unquote_agg_lit(raw: []const u8) ?[]const u8 {
     const t = std.mem.trim(u8, raw, " \t");
     if (t.len >= 2 and ((t[0] == '\'' and t[t.len - 1] == '\'') or (t[0] == '"' and t[t.len - 1] == '"'))) {
-        return t[1 .. t.len - 1];
+        const inner = t[1 .. t.len - 1];
+        if (std.mem.findScalar(u8, inner, t[0]) != null) return null;
+        return inner;
     }
     return null;
 }
@@ -4984,6 +4986,7 @@ fn exec_window(
     limit_n: ?i64,
     rn_col: ?[]const u8,
     rank_col: ?[]const u8,
+    pct_src: ?[]const u8,
     pct_col: ?[]const u8,
     rsum_src: ?[]const u8,
     rsum_col: ?[]const u8,
@@ -5070,16 +5073,35 @@ fn exec_window(
         }
     };
     const wsort: WinSort = .{ .o = &ev.o, .specs = order_specs };
-    const need_copy = rn_col != null or rank_col != null or pct_col != null or rsum_col != null;
+    var eff_pct_src = pct_src;
+    var eff_pct_col = pct_col;
+    if (eff_pct_src == null and eff_pct_col != null) {
+        for (buckets.items) |b| {
+            if (b.items.items.len > 0 and b.items.items[0].item.kind == .table) {
+                const probe = value.raw_get_str(&ev.o, b.items.items[0].item.u.t, eff_pct_col.?);
+                if (probe.kind != .nil) {
+                    eff_pct_src = eff_pct_col;
+                    eff_pct_col = try std.fmt.allocPrint(ev.arena, "pct_{s}", .{eff_pct_src.?});
+                }
+                break;
+            }
+        }
+    }
+    const pct_key: ?Key = if (eff_pct_src) |ps|
+        try key_of(ev, helper, try value.str_copy(&ev.o, ev.arena, ps))
+    else
+        null;
+    const need_copy = rn_col != null or rank_col != null or eff_pct_col != null or rsum_col != null;
 
     for (buckets.items) |*b| {
         if (order_specs.len > 0) {
             std.mem.sort(WinItem, b.items.items, wsort, WinSort.less);
         }
         var part_total: f64 = 0;
-        if (pct_col != null and order_specs.len > 0) {
+        if (eff_pct_col != null and (pct_key != null or order_specs.len > 0)) {
             for (b.items.items) |wi| {
-                if (agg_num(wi.keys[0].key)) |nv| part_total += nv;
+                const pv = if (pct_key) |pk| try field(ev, wi.item, pk) else wi.keys[0].key;
+                if (agg_num(pv)) |nv| part_total += nv;
             }
         }
         var running: f64 = 0;
@@ -5105,9 +5127,11 @@ fn exec_window(
             }
             if (rn_col) |c| try value.raw_set_str(&ev.o, ev.arena, copy, c, value.int_value(@intCast(idx + 1)));
             if (rank_col) |c| try value.raw_set_str(&ev.o, ev.arena, copy, c, value.int_value(cur_rank));
-            if (pct_col) |c| {
-                const pct_v: f64 = if (part_total > 0 and order_specs.len > 0) blk: {
-                    const num = agg_num(wi.keys[0].key) orelse 0;
+            if (eff_pct_col) |c| {
+                const has_pct_src = pct_key != null or order_specs.len > 0;
+                const pct_v: f64 = if (part_total > 0 and has_pct_src) blk: {
+                    const pv = if (pct_key) |pk| try field(ev, wi.item, pk) else wi.keys[0].key;
+                    const num = agg_num(pv) orelse 0;
                     break :blk @round(num * 1000.0 / part_total) / 10.0;
                 } else 0;
                 try value.raw_set_str(&ev.o, ev.arena, copy, c, value.float_value(pct_v));
@@ -5134,7 +5158,20 @@ fn lib_top_per(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     if (part_v.kind == .nil) return usage_error(ev, args, 1, .top_per, "group column(s)");
     if (order_v.kind == .nil) return usage_error(ev, args, 2, .top_per, "order spec (e.g. \"-lines\")");
     if (n_v.kind != .int) return usage_error(ev, args, 3, .top_per, "an integer limit N");
-    return exec_window(ev, list, part_v, order_v, n_v.u.i, null, null, null, null, null, .top_per);
+    return exec_window(
+        ev,
+        list,
+        part_v,
+        order_v,
+        n_v.u.i,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        .top_per,
+    );
 }
 
 fn lib_window(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
@@ -5151,6 +5188,35 @@ fn lib_window(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const rank_v = value.raw_get_str(&ev.o, spec_v.u.t, "rank");
     const pct_v = value.raw_get_str(&ev.o, spec_v.u.t, "pct");
     const rs_v = value.raw_get_str(&ev.o, spec_v.u.t, "running_sum");
+    const rn_col: ?[]const u8 = if (rn_v.kind == .string)
+        value.as_str(&ev.o, rn_v)
+    else if (rn_v.kind == .bool and rn_v.u.b)
+        "row_number"
+    else
+        null;
+    const rank_col: ?[]const u8 = if (rank_v.kind == .string)
+        value.as_str(&ev.o, rank_v)
+    else if (rank_v.kind == .bool and rank_v.u.b)
+        "rank"
+    else
+        null;
+    var pct_src: ?[]const u8 = null;
+    var pct_col: ?[]const u8 = null;
+    if (pct_v.kind == .string) {
+        pct_col = value.as_str(&ev.o, pct_v);
+    } else if (pct_v.kind == .bool and pct_v.u.b) {
+        pct_col = "pct";
+    } else if (pct_v.kind == .table) {
+        const cv = value.raw_get_str(&ev.o, pct_v.u.t, "col");
+        const av = value.raw_get_str(&ev.o, pct_v.u.t, "as");
+        if (cv.kind == .string) {
+            pct_src = value.as_str(&ev.o, cv);
+            pct_col = if (av.kind == .string)
+                value.as_str(&ev.o, av)
+            else
+                try std.fmt.allocPrint(ev.arena, "pct_{s}", .{pct_src.?});
+        }
+    }
     var rsum_src: ?[]const u8 = null;
     var rsum_col: ?[]const u8 = null;
     if (rs_v.kind == .string) {
@@ -5170,9 +5236,10 @@ fn lib_window(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         part_v,
         order_v,
         lim_n,
-        if (rn_v.kind == .string) value.as_str(&ev.o, rn_v) else null,
-        if (rank_v.kind == .string) value.as_str(&ev.o, rank_v) else null,
-        if (pct_v.kind == .string) value.as_str(&ev.o, pct_v) else null,
+        rn_col,
+        rank_col,
+        pct_src,
+        pct_col,
         rsum_src,
         rsum_col,
         .window,
