@@ -363,7 +363,11 @@ test "script summary: the text of the model, else the receipts, else the calls i
             .want = "Read · Script error",
         },
         // The failure of a command, or of a nested value, is not the failure of the check.
-        .{ .code = "check{}\nrun{cmd=c}", .output = "exit 1\ncheck_ok: true", .want = "Run · Check ok" },
+        .{
+            .code = "check{}\nrun{cmd=c}",
+            .output = "exit 1\ncheck_ok: true",
+            .want = "Run · Check ok",
+        },
         .{ .code = "check{}\nrun{cmd=c}", .output = "ok: false", .want = "Run · Check" },
         .{ .code = "check{}", .output = "row:\n  ok: false\nok: true", .want = "Check ok" },
         // The summary reads the two ends of a long output, and does not guess the part between.

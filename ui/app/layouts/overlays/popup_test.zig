@@ -2317,7 +2317,7 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
             if (std.meta.eql(face, cmd.box)) squares += 1;
             if (tip) |box| if (std.meta.eql(box, cmd.box)) {
                 try testing.expectEqual(ctx.options.theme.rgba(.bubble), ink.color);
-                try testing.expectEqual(4 * scale, ink.radius);
+                try testing.expectEqual(ctx.metrics.radius(.group), ink.radius);
                 fills += 1;
             };
         },
@@ -2325,7 +2325,7 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
             if (std.meta.eql(box, cmd.box)) {
                 try testing.expectEqual(ctx.options.theme.rgba(.border_focus), border.color);
                 try testing.expectEqual(@as(u16, @intFromFloat(scale)), border.width.left);
-                try testing.expectEqual(4 * scale, border.radius);
+                try testing.expectEqual(ctx.metrics.radius(.group), border.radius);
                 borders += 1;
             }
         },

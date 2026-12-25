@@ -193,8 +193,9 @@ test "workflow opening: header title, settled counter, status badge, phases and 
     try T.expect(try drawn_in(ctx, "workflow_opening_header", "release-pipeline"));
     try T.expect(try drawn_in(ctx, "workflow_opening_count", "2/4"));
     try T.expect(try drawn_in(ctx, "workflow_opening_status", "Running"));
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
     try T.expectEqual(
-        @as(?Rgba, ctx.options.theme.rgba(.accent_text)),
+        @as(?Rgba, tokens.badge_accent_fg),
         try drawn_color_in(ctx, "workflow_opening_status", "Running"),
     );
 
@@ -246,7 +247,7 @@ test "workflow opening: header title, settled counter, status badge, phases and 
     _ = try t.settle(ctx, &app);
     try T.expect(try drawn_in(ctx, "workflow_opening_status", "Failed"));
     try T.expectEqual(
-        @as(?Rgba, ctx.options.theme.rgba(.danger)),
+        @as(?Rgba, tokens.badge_danger_fg),
         try drawn_color_in(ctx, "workflow_opening_status", "Failed"),
     );
 }

@@ -53,7 +53,7 @@ text 1,10 4x1 role=mono color=text "text" code=function
 text 5,10 1x1 role=mono color=text "("
 text 6,10 6x1 role=mono color=text "\"done\"" code=string
 text 12,10 1x1 role=mono color=text ")"
-text 4,11 1x1 role=ui color=muted "▸"
+text 4,11 1x1 role=ui color=muted "›" icon=chevron_right
 scissor_start 6,11 73x1
 text 6,11 18x1 role=ui color=muted "Executed calls (1)"
 scissor_end 0,0 0x0
@@ -70,8 +70,8 @@ text 5,15 1x1 role=mono color=text "y"
 rectangle 1,16 78x1 color=diff_add radius=none
 text 4,16 1x1 role=mono color=success "+"
 text 5,16 1x1 role=mono color=text "z"
-text 4,17 1x1 role=ui color=muted "▾"
-scissor_start 6,17 50x1
+text 4,17 1x1 role=ui color=muted "▾" icon=chevron_down
+scissor_start 6,17 54x1
 text 6,17 6x1 role=ui color=muted "Output"
 scissor_end 0,0 0x0
 text 4,18 4x1 role=mono color=muted "done"

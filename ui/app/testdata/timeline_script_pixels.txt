@@ -58,9 +58,9 @@ scissor_start 316,108.25 438x16
 text 316,108.25 96x16 role=ui color=muted "Edited a.zig"
 scissor_end 0,0 0x0
 text 758,108.25 16x16 role=ui color=muted "▾" icon=chevron_down
-text 256,139 8x16 role=ui color=muted "▾"
-scissor_start 266,139 371x16
-text 266,139 32x16 role=ui color=muted "Code"
+text 256,141 12x12 role=ui color=muted "▾" icon=chevron_down
+scissor_start 270,139 448x16
+text 270,139 32x16 role=ui color=muted "Code"
 scissor_end 0,0 0x0
 scissor_start 236,163 538x199.5
 rectangle 236,163 538x199.5 color=title_bar radius=card tag=markdown_fence
@@ -96,9 +96,9 @@ text 282,331 8x16 role=mono color=text "("
 text 290,331 48x16 role=mono color=text "\"done\"" code=string
 text 338,331 8x16 role=mono color=text ")"
 scissor_end 0,0 0x0
-text 256,372.5 8x16 role=ui color=muted "▸"
-scissor_start 266,372.5 508x16
-text 266,372.5 144x16 role=ui color=muted "Executed calls (1)"
+text 256,374.5 12x12 role=ui color=muted "›" icon=chevron_right
+scissor_start 270,372.5 504x16
+text 270,372.5 144x16 role=ui color=muted "Executed calls (1)"
 scissor_end 0,0 0x0
 text 256,403.25 16x16 role=ui color=faint "●" icon=dot
 text 276,404.25 42x14 role=small color=muted "Edited"
@@ -116,9 +116,9 @@ rectangle 236,486.5 538x21.5 color=diff_add radius=none
 rectangle 236,486.5 2x21.5 color=success radius=none
 text 256,486.5 8x16 role=mono color=success "+"
 text 272,486.5 8x16 role=mono color=text "z"
-text 256,512 8x16 role=ui color=muted "▾"
-scissor_start 266,512 371x16
-text 266,512 48x16 role=ui color=muted "Output"
+text 256,514 12x12 role=ui color=muted "▾" icon=chevron_down
+scissor_start 270,512 448x16
+text 270,512 48x16 role=ui color=muted "Output"
 scissor_end 0,0 0x0
 scissor_start 236,536 538x43.5
 rectangle 236,536 538x43.5 color=title_bar radius=card tag=tool_output

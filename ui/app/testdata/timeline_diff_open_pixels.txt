@@ -99,7 +99,9 @@ scissor_start 236,396.5 538x43.5
 rectangle 236,396.5 538x43.5 color=title_bar radius=card tag=tool_output
 text 250,408.5 192x16 role=mono color=muted "Edited a.zig (2 changes)"
 scissor_end 0,0 0x0
-text 702,446.25 28x14 role=small color=faint_text "Wrap"
+text 668,447.25 12x12 role=ui color=faint_text "↩" icon=wrap
+text 682,446.25 28x14 role=small color=faint_text "Wrap"
+text 728,447.25 12x12 role=ui color=faint_text "⧉" icon=copy
 text 742,446.25 28x14 role=small color=faint_text "Copy"
 text 240,475.25 16x16 role=ui color=danger "✎" icon=square_pen
 text 264,475.25 112x16 role=ui color=tool "Failed to edit"

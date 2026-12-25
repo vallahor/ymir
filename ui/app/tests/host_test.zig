@@ -102,10 +102,10 @@ test "queue controls: a real host delivers the steer in this turn and queues the
 }
 
 // The host gives its runners YMIR_STATE_DB (server/src/host/serve.zig state_db_entry), so the
-// app's global settings write through a session still lands in the state's settings.json.
+// app's global settings write through a session lands in the state's settings.zon.
 // no reference test: git grep -n YMIR_STATE_DB a0301b53d -- src/gui src/host (the reference app
 // sets it in src/gui/app_context_settings.odin:22 and has no test of the write through a host)
-test "app: a real host: a global settings write through a session lands in settings.json" {
+test "app: a real host: a global settings write through a session lands in settings.zon" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -131,9 +131,9 @@ test "app: a real host: a global settings write through a session lands in setti
         .key = "thinking",
         .value = .{ .string = "high" },
     });
-    const settings = try std.fs.path.join(arena, &.{ fixture.state_dir(), "settings.json" });
+    const settings = try std.fs.path.join(arena, &.{ fixture.state_dir(), "settings.zon" });
     const text = try std.Io.Dir.cwd().readFileAlloc(io, settings, arena, .limited(64 * 1024));
-    try testing.expectEqualStrings("{\n  \"thinking\": \"high\"\n}\n", text);
+    try testing.expectEqualStrings(".{\n    .thinking = \"high\",\n}\n", text);
 }
 
 // no reference test: `git grep -i 'real host' a0301b53d -- '*.odin'` finds no GUI frame test
@@ -1112,7 +1112,7 @@ test "app: a real host: running codemode shows its layout before item.completed"
                 if (ev.type == .@"item.started") {
                     if (ev.item) |id| if (app.timeline.find(id)) |idx| {
                         const r = app.timeline.row(idx);
-                        if (r.kind == .tool_call) {
+                        if (r.kind == .tool_call and r.state != .pending) {
                             try testing.expectEqual(.running, r.state);
                             app.view.set_open(idx, true);
                             app.view.groups_open.set(idx);

@@ -10,6 +10,7 @@ agent {"type":"tool_execution_end","toolCallId":"p","toolName":"codemode","resul
 call end_turn
 click "1 tool"
 click "=Script"
+click "Show script / raw output"
 wait "=match 22"
 move "=match 15"
 expect "=match 07"

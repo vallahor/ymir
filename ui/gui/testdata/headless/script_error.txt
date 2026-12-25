@@ -8,7 +8,7 @@ agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"to
 agent {"type":"tool_execution_start","toolCallId":"lua1","toolName":"codemode","args":{"code":"local p='a'\nlocal ok=edit{path=p, old=[=[x]=]\nlocal d=1\ntext(d)"}}
 agent {"type":"tool_execution_end","toolCallId":"lua1","toolName":"codemode","result":{"content":[{"type":"text","text":"[syntax error: no code ran]\n[string \"codemode\"]:3: unexpected symbol near 'local'\nhint: the { that opens at line 2 (edit{) is not closed before the error: close it with }.\n     2 | local ok=edit{path=p, old=[=[x]=]\n>    3 | local d=1"}],"details":{"calls":0,"error_line":3,"open_line":2}},"isError":true}
 call end_turn
-click "local p='a'"
+click "=Script"
 wait "=text"
 expect ">    3 | local d=1"
 shot build/headless-shots/script_error.png 260 0 900 700
