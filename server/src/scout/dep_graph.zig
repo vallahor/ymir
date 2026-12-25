@@ -119,7 +119,7 @@ pub const IntoCache = struct {
         scope_hash: u64,
         name_filter_hash: u64,
         name_filter: []const []const u8,
-        rows: []const Row,
+        records: []const IntoRecord,
         files_scanned: usize,
         truncated: bool,
         note: []const u8,
@@ -205,7 +205,7 @@ pub const IntoCache = struct {
         scope_hash: u64,
         name_filter_hash: u64,
         name_filter: []const []const u8,
-        rows: []const Row,
+        records: []const IntoRecord,
         files_scanned: usize,
         truncated: bool,
         note: []const u8,
@@ -221,7 +221,7 @@ pub const IntoCache = struct {
         }
         if (self.count >= ENTRIES_MAX) self.clear();
         const alloc = self.arena.allocator();
-        const cloned_rows = try clone_rows(alloc, rows);
+        const cloned_records = try clone_records(alloc, records);
         const cloned_filter = try alloc.alloc([]const u8, name_filter.len);
         for (name_filter, cloned_filter) |n, *slot| slot.* = try alloc.dupe(u8, n);
         var entry: Entry = .{
@@ -230,7 +230,7 @@ pub const IntoCache = struct {
             .scope_hash = scope_hash,
             .name_filter_hash = name_filter_hash,
             .name_filter = cloned_filter,
-            .rows = cloned_rows,
+            .records = cloned_records,
             .files_scanned = files_scanned,
             .truncated = truncated,
             .note = try alloc.dupe(u8, note),
@@ -273,19 +273,28 @@ fn clone_cell(alloc: Allocator, val: CellValue) Allocator.Error!CellValue {
     };
 }
 
-fn clone_rows(alloc: Allocator, rows: []const Row) Allocator.Error![]const Row {
-    const out = try alloc.alloc(Row, rows.len);
-    for (rows, out) |src, *dst| {
-        var row: Row = .empty;
-        try row.ensureTotalCapacity(alloc, src.count());
-        var it = src.iterator();
-        while (it.next()) |entry| {
-            row.putAssumeCapacity(
-                try alloc.dupe(u8, entry.key_ptr.*),
-                try clone_cell(alloc, entry.value_ptr.*),
-            );
+fn clone_records(
+    alloc: Allocator,
+    records: []const IntoRecord,
+) Allocator.Error![]const IntoRecord {
+    const out = try alloc.alloc(IntoRecord, records.len);
+    var source_path: []const u8 = "";
+    var path: []const u8 = "";
+    for (records, out) |src, *dst| {
+        // The records of one file follow each other and hold one path.
+        if (src.path.ptr != source_path.ptr or src.path.len != source_path.len) {
+            source_path = src.path;
+            path = try alloc.dupe(u8, src.path);
         }
-        dst.* = row;
+        dst.* = src;
+        dst.path = path;
+        dst.target = if (src.target) |target| try alloc.dupe(u8, target) else null;
+        dst.name = try alloc.dupe(u8, src.name);
+        dst.enclosing = try alloc.dupe(u8, src.enclosing);
+        dst.enclosing_type = try alloc.dupe(u8, src.enclosing_type);
+        dst.text = try alloc.dupe(u8, src.text);
+        dst.resolved_callee = try alloc.dupe(u8, src.resolved_callee);
+        dst.resolved_path = try alloc.dupe(u8, src.resolved_path);
     }
     return out;
 }
@@ -659,36 +668,15 @@ pub fn execute(
                 canon_name.hash,
                 canon_name.names,
             )) |cached| {
-                const cols: []const []const u8 = switch (req.into_kind) {
-                    .refs => &REFS_INTO_COLUMNS,
-                    .callers => &CALLERS_INTO_COLUMNS,
-                    else => &CALLS_INTO_COLUMNS,
-                };
-                const source_name: []const u8 = switch (req.into_kind) {
-                    .refs => "refs",
-                    .callers => "callers",
-                    else => "calls",
-                };
-                const cached_copy = try arena.dupe(Row, cached.rows);
-                const result = try file_query.run_pipeline(
+                const table: IntoTable = .of(req.into_kind);
+                const result = try into_result(
                     arena,
-                    cached_copy,
-                    cols,
-                    source_name,
+                    cached.records,
+                    table,
+                    try .init(arena, table, req.where),
                     cached.files_scanned,
                     cached.truncated,
-                    .{
-                        .where = req.where,
-                        .select = req.select,
-                        .group = req.group,
-                        .agg = req.agg,
-                        .order = req.order,
-                        .limit = req.limit,
-                        .text_limit = req.text_limit,
-                        .offset = req.offset,
-                        .grouped_output = req.grouped_output orelse (req.group.len == 0),
-                        .raw_tail_col = null,
-                    },
+                    req,
                     disc_bounds,
                 );
                 const wanted_sym = wanted_into_symbol(req);
@@ -990,19 +978,49 @@ pub fn execute(
         },
     }
 }
-const CALLS_INTO_COLUMNS = [_][]const u8{
-    "path",            "line",           "target",     "via",  "callee",
-    "enclosing",       "enclosing_type", "text",       "leaf", "receiver",
-    "resolved_callee", "resolved_path",  "test_block", "dir",  "is_external",
+/// A column of the rows of a call, caller or ref into a folder or file.
+const IntoColumn = enum {
+    path,
+    line,
+    target,
+    via,
+    callee,
+    name,
+    enclosing,
+    enclosing_type,
+    kind,
+    text,
+    leaf,
+    receiver,
+    resolved_callee,
+    resolved_path,
+    test_block,
+    dir,
+    is_external,
 };
-const CALLERS_INTO_COLUMNS = [_][]const u8{
-    "path", "line", "enclosing", "enclosing_type", "callee", "target", "via", "test_block",
-    "text", "dir",
+const CALLS_INTO_COLUMNS = [_]IntoColumn{
+    .path,            .line,           .target,     .via,  .callee,
+    .enclosing,       .enclosing_type, .text,       .leaf, .receiver,
+    .resolved_callee, .resolved_path,  .test_block, .dir,  .is_external,
 };
-const REFS_INTO_COLUMNS = [_][]const u8{
-    "path",       "line", "target", "via", "name", "enclosing", "enclosing_type", "kind", "text",
-    "test_block", "dir",
+const CALLERS_INTO_COLUMNS = [_]IntoColumn{
+    .path, .line, .enclosing, .enclosing_type, .callee, .target, .via, .test_block,
+    .text, .dir,
 };
+const REFS_INTO_COLUMNS = [_]IntoColumn{
+    .path,       .line, .target, .via, .name, .enclosing, .enclosing_type, .kind, .text,
+    .test_block, .dir,
+};
+
+const CALLS_INTO_NAMES = column_names(&CALLS_INTO_COLUMNS);
+const CALLERS_INTO_NAMES = column_names(&CALLERS_INTO_COLUMNS);
+const REFS_INTO_NAMES = column_names(&REFS_INTO_COLUMNS);
+
+fn column_names(comptime columns: []const IntoColumn) [columns.len][]const u8 {
+    var names: [columns.len][]const u8 = undefined;
+    for (columns, &names) |column, *name| name.* = @tagName(column);
+    return names;
+}
 const INTO_ROWS_MAX: usize = 262_144;
 const INTO_NAMES_SHOWN_MAX: usize = 3;
 
@@ -2188,39 +2206,19 @@ fn execute_into(
         );
     }
     truncated = truncated or index.truncated;
-    const cols: []const []const u8 = switch (req.into_kind) {
-        .refs => &REFS_INTO_COLUMNS,
-        .callers => &CALLERS_INTO_COLUMNS,
-        else => &CALLS_INTO_COLUMNS,
-    };
-    const source_name: []const u8 = switch (req.into_kind) {
-        .refs => "refs",
-        .callers => "callers",
-        else => "calls",
-    };
-    const pipe: file_query.PipelineSpec = .{
-        .where = req.where,
-        .select = req.select,
-        .group = req.group,
-        .agg = req.agg,
-        .order = req.order,
-        .limit = req.limit,
-        .text_limit = req.text_limit,
-        .offset = req.offset,
-        .grouped_output = req.grouped_output orelse (req.group.len == 0),
-        .raw_tail_col = null,
-    };
+    const table: IntoTable = .of(req.into_kind);
+    const filter: IntoFilter = try .init(arena, table, req.where);
     if (!truncated and index.inside.count() == 0 and index.reexport_names.count() == 0) {
         // No definition and no re-export under a complete `into`: no row can target it, so
         // the scan of the repository is skipped.
-        const empty = try file_query.run_pipeline(
+        const empty = try into_result(
             arena,
             &.{},
-            cols,
-            source_name,
+            table,
+            filter,
             found.files.len,
             truncated,
-            pipe,
+            req,
             bounds,
         );
         const empty_note = try join_notes(
@@ -2264,8 +2262,12 @@ fn execute_into(
         &.{};
     // Many names: one pass over the words of a file instead of one substring scan per name.
     var needle_words: std.hash_map.String(void) = .empty;
+    var word_len_max: usize = 0;
     if (has_exact_name_filter and !few_names and all_words(canon_name.names)) {
-        for (canon_name.names) |n| try needle_words.put(arena, n, {});
+        for (canon_name.names) |n| {
+            try needle_words.put(arena, n, {});
+            word_len_max = @max(word_len_max, n.len);
+        }
     }
     const files = found.files;
     const extracted = try extract_calls_parallel(
@@ -2276,6 +2278,7 @@ fn execute_into(
         .{
             .substrings = ref_needles,
             .words = if (needle_words.count() > 0) &needle_words else null,
+            .word_len_max = word_len_max,
         },
         .{},
         .{
@@ -2313,11 +2316,11 @@ fn execute_into(
     const base_truncated = truncated;
     var use_precheck = req.into_cache == null;
     var counts: IntoCounts = .{};
-    var rows: std.ArrayList(Row) = .empty;
+    var records: std.ArrayList(IntoRecord) = .empty;
     while (true) {
         truncated = base_truncated;
         counts = .{};
-        rows.clearRetainingCapacity();
+        records.clearRetainingCapacity();
         var hit_row_cap = false;
         scan: for (found.files, resolved_files, extracted) |source_file, file, one| {
             truncated = truncated or one.truncated;
@@ -2327,14 +2330,15 @@ fn execute_into(
             }
             for (one.refs) |ref| {
                 const proof = try join.ref_proof(&file, ref) orelse continue;
-                const row = try ref_into_row(arena, file.path, ref, proof.target, proof.via);
-                if (use_precheck and !file_query.matches_where_precheck(row, req.where)) continue;
-                if (rows.items.len >= INTO_ROWS_MAX) {
+                const record: IntoRecord = .of_ref(file.path, ref, proof);
+                if (use_precheck and
+                    !try filter.keeps(arena, table, &record, req.where)) continue;
+                if (records.items.len >= INTO_ROWS_MAX) {
                     truncated = true;
                     hit_row_cap = true;
                     break :scan;
                 }
-                try rows.append(arena, row);
+                try records.append(arena, record);
             }
             for (one.rows, 0..) |call, at| {
                 if (!file.may_hit(&index, call)) continue;
@@ -2388,17 +2392,15 @@ fn execute_into(
                 {
                     continue;
                 }
-                const row = if (req.into_kind == .callers)
-                    try caller_into_row(arena, file.path, call, target, via)
-                else
-                    try call_into_row(join, file.path, call, target, via);
-                if (use_precheck and !file_query.matches_where_precheck(row, req.where)) continue;
-                if (rows.items.len >= INTO_ROWS_MAX) {
+                const record: IntoRecord = try .of_call(join, file.path, call, target, via);
+                if (use_precheck and
+                    !try filter.keeps(arena, table, &record, req.where)) continue;
+                if (records.items.len >= INTO_ROWS_MAX) {
                     truncated = true;
                     hit_row_cap = true;
                     break :scan;
                 }
-                try rows.append(arena, row);
+                try records.append(arena, record);
                 if (via == .text) try IntoCounts.add(arena, &counts.text, language);
             }
         }
@@ -2408,14 +2410,14 @@ fn execute_into(
         }
         break;
     }
-    const result = try file_query.run_pipeline(
+    const result = try into_result(
         arena,
-        rows.items,
-        cols,
-        source_name,
+        records.items,
+        table,
+        filter,
         found.files.len,
         truncated,
-        pipe,
+        req,
         bounds,
     );
     const zero_hint = if (result.rows.len == 0 and !truncated) blk: {
@@ -2448,7 +2450,7 @@ fn execute_into(
                 compute_into_scope_hash(req),
                 canon_name.hash,
                 canon_name.names,
-                rows.items,
+                records.items,
                 found.files.len,
                 truncated,
                 base_note,
@@ -2508,81 +2510,558 @@ fn join_notes(arena: Allocator, a: []const u8, b: []const u8) Allocator.Error![]
     return arena.print("{s}\n{s}", .{ a, b });
 }
 
-fn ref_into_row(
-    arena: Allocator,
-    path: []const u8,
-    ref: universal.RefRow,
-    target: []const u8,
-    via: Via,
-) Allocator.Error!Row {
-    var row: Row = .empty;
-    try row.put(arena, "path", .{ .string = path });
-    try row.put(arena, "line", .{ .int = ref.line });
-    try row.put(arena, "target", .{ .string = target });
-    try row.put(arena, "via", .{ .string = @tagName(via) });
-    try row.put(arena, "name", .{ .string = try arena.dupe(u8, ref.name) });
-    try row.put(arena, "enclosing", .{ .string = try arena.dupe(u8, ref.enclosing) });
-    try row.put(arena, "enclosing_type", .{ .string = try arena.dupe(u8, ref.enclosing_type) });
-    try row.put(arena, "kind", .{ .string = @tagName(ref.kind) });
-    try row.put(arena, "text", .{ .string = try arena.dupe(u8, ref.text) });
-    try row.put(arena, "test_block", repo_query.block_cell(ref.test_block));
-    try row.put(arena, "dir", .{ .string = repo_query.file_dir(path) });
-    return row;
-}
+/// The columns of an `into` table and the name of its rows.
+const IntoTable = struct {
+    label: []const u8,
+    columns: []const IntoColumn,
+    /// The names of `columns`, in the same order.
+    names: []const []const u8,
 
-fn caller_into_row(
-    arena: Allocator,
+    fn of(kind: IntoKind) IntoTable {
+        return switch (kind) {
+            .refs => .{
+                .label = "refs",
+                .columns = &REFS_INTO_COLUMNS,
+                .names = &REFS_INTO_NAMES,
+            },
+            .callers => .{
+                .label = "callers",
+                .columns = &CALLERS_INTO_COLUMNS,
+                .names = &CALLERS_INTO_NAMES,
+            },
+            .none, .calls, .imports => .{
+                .label = "calls",
+                .columns = &CALLS_INTO_COLUMNS,
+                .names = &CALLS_INTO_NAMES,
+            },
+        };
+    }
+
+    fn column(table: IntoTable, name: []const u8) ?IntoColumn {
+        const found = std.meta.stringToEnum(IntoColumn, name) orelse return null;
+        return if (std.mem.findScalar(IntoColumn, table.columns, found) == null) null else found;
+    }
+};
+
+/// One call or ref into `into`. A `where` and most aggregations read it as it is; only a row
+/// that the query returns becomes a `Row`.
+const IntoRecord = struct {
     path: []const u8,
-    call: universal.CallRow,
+    line: u32,
     target: ?[]const u8,
     via: Via,
-) Allocator.Error!Row {
-    var row: Row = .empty;
-    try row.put(arena, "path", .{ .string = path });
-    try row.put(arena, "line", .{ .int = call.line });
-    try row.put(arena, "enclosing", .{ .string = try arena.dupe(u8, call.enclosing) });
-    try row.put(arena, "enclosing_type", .{ .string = try arena.dupe(u8, call.enclosing_type) });
-    try row.put(arena, "callee", .{ .string = try arena.dupe(u8, call.callee) });
-    try row.put(arena, "target", if (target) |text| .{ .string = text } else .null);
-    try row.put(arena, "via", .{ .string = @tagName(via) });
-    try row.put(arena, "test_block", repo_query.block_cell(call.test_block));
-    try row.put(arena, "text", .{ .string = try arena.dupe(u8, call.text) });
-    try row.put(arena, "dir", .{ .string = repo_query.file_dir(path) });
-    return row;
-}
+    /// The name of a ref; the callee of a call.
+    name: []const u8,
+    enclosing: []const u8,
+    enclosing_type: []const u8,
+    text: []const u8,
+    test_block: ?bool,
+    /// Null for a call.
+    kind: ?universal.RefKind = null,
+    resolved_callee: []const u8 = "",
+    resolved_path: []const u8 = "",
 
-fn call_into_row(
-    join: IntoJoin,
-    path: []const u8,
-    call: universal.CallRow,
-    target: ?[]const u8,
-    via: Via,
-) Allocator.Error!Row {
-    const arena = join.arena;
-    const callee = try arena.dupe(u8, call.callee);
-    const parts = universal.split_callee_parts(callee);
-    const resolved = if (call.resolved_callee.len > 0)
-        try arena.dupe(u8, call.resolved_callee)
+    fn of_ref(path: []const u8, ref: universal.RefRow, proof: RefProof) IntoRecord {
+        return .{
+            .path = path,
+            .line = ref.line,
+            .target = proof.target,
+            .via = proof.via,
+            .name = ref.name,
+            .enclosing = ref.enclosing,
+            .enclosing_type = ref.enclosing_type,
+            .text = ref.text,
+            .test_block = ref.test_block,
+            .kind = ref.kind,
+        };
+    }
+
+    fn of_call(
+        join: IntoJoin,
+        path: []const u8,
+        call: universal.CallRow,
+        target: ?[]const u8,
+        via: Via,
+    ) Allocator.Error!IntoRecord {
+        return .{
+            .path = path,
+            .line = call.line,
+            .target = target,
+            .via = via,
+            .name = call.callee,
+            .enclosing = call.enclosing,
+            .enclosing_type = call.enclosing_type,
+            .text = call.text,
+            .test_block = call.test_block,
+            .resolved_callee = if (call.resolved_callee.len > 0)
+                call.resolved_callee
+            else
+                call.callee,
+            .resolved_path = try join.modules.file_of(join.arena, path, call.resolved_path),
+        };
+    }
+
+    /// The cell of `column`; its text is the text of the record.
+    fn cell(record: *const IntoRecord, column: IntoColumn) CellValue {
+        return switch (column) {
+            .path => .{ .string = record.path },
+            .line => .{ .int = record.line },
+            .target => if (record.target) |target| .{ .string = target } else .null,
+            .via => .{ .string = @tagName(record.via) },
+            .name, .callee => .{ .string = record.name },
+            .enclosing => .{ .string = record.enclosing },
+            .enclosing_type => .{ .string = record.enclosing_type },
+            .kind => if (record.kind) |kind| .{ .string = @tagName(kind) } else .null,
+            .text => .{ .string = record.text },
+            .leaf => .{ .string = universal.split_callee_parts(record.name).leaf },
+            .receiver => .{ .string = universal.split_callee_parts(record.name).receiver },
+            .resolved_callee => .{ .string = record.resolved_callee },
+            .resolved_path => .{ .string = record.resolved_path },
+            .test_block => repo_query.block_cell(record.test_block),
+            .dir => .{ .string = repo_query.file_dir(record.path) },
+            .is_external => .{
+                .boolean = repo_query.is_external_callee(record.resolved_callee),
+            },
+        };
+    }
+
+    /// The row of the record. Its cells outlive the scan, whose workers own the text.
+    fn to_row(
+        record: *const IntoRecord,
+        arena: Allocator,
+        table: IntoTable,
+    ) Allocator.Error!Row {
+        var row: Row = .empty;
+        try row.ensureTotalCapacity(arena, table.columns.len);
+        for (table.columns, table.names) |column, name| {
+            const value = record.cell(column);
+            row.putAssumeCapacity(name, switch (column) {
+                .path, .dir, .target, .via, .kind, .line, .test_block, .is_external => value,
+                else => try clone_cell(arena, value),
+            });
+        }
+        return row;
+    }
+};
+
+/// What a cell must be. A null cell passes no test.
+const CellTest = union(enum) {
+    flag: bool,
+    equal: []const u8,
+    one_of: std.hash_map.String(void),
+    contains: []const []const u8,
+    prefix: []const []const u8,
+    suffix: []const []const u8,
+
+    fn passes(expected: *const CellTest, cell: CellValue) bool {
+        const text = switch (cell) {
+            .string => |text| text,
+            .boolean => |value| return expected.* == .flag and expected.flag == value,
+            .null, .int, .float, .list => return false,
+        };
+        switch (expected.*) {
+            .flag => return false,
+            .equal => |want| return std.mem.eql(u8, text, want),
+            .one_of => |*set| return set.contains(text),
+            .contains => |needles| for (needles) |needle| {
+                if (std.mem.find(u8, text, needle) != null) return true;
+            },
+            .prefix => |needles| for (needles) |needle| {
+                if (std.mem.startsWith(u8, text, needle)) return true;
+            },
+            .suffix => |needles| for (needles) |needle| {
+                if (std.mem.endsWith(u8, text, needle)) return true;
+            },
+        }
+        return false;
+    }
+};
+
+/// The clauses of a `where` that a record answers without a `Row`. Each one gives what
+/// `file_query.run_pipeline` gives for it.
+const IntoFilter = struct {
+    const Clause = struct { column: IntoColumn, is_negated: bool, expected: CellTest };
+
+    clauses: []const Clause = &.{},
+    /// A clause is not in `clauses`, so the general pipeline must read the `where` too.
+    has_rest: bool = false,
+
+    fn init(
+        arena: Allocator,
+        table: IntoTable,
+        where: ?JsonValue,
+    ) Allocator.Error!IntoFilter {
+        const wanted = where orelse return .{};
+        if (wanted != .object) return .{ .has_rest = true };
+        var clauses: std.ArrayList(Clause) = .empty;
+        var has_rest = false;
+        var it = wanted.object.iterator();
+        while (it.next()) |entry| {
+            const column = table.column(entry.key_ptr.*) orelse {
+                has_rest = true;
+                continue;
+            };
+            const value = entry.value_ptr.*;
+            if (value != .object) {
+                const op: file_query.WhereOp = if (value == .array) .one_of else .eq;
+                const clause = try clause_of(arena, column, op, value);
+                if (clause) |one| try clauses.append(arena, one) else has_rest = true;
+                continue;
+            }
+            var ops = value.object.iterator();
+            while (ops.next()) |op_entry| {
+                const op = std.meta.stringToEnum(file_query.WhereOp, op_entry.key_ptr.*);
+                const clause = if (op) |known|
+                    try clause_of(arena, column, known, op_entry.value_ptr.*)
+                else
+                    null;
+                if (clause) |one| try clauses.append(arena, one) else has_rest = true;
+            }
+        }
+        return .{ .clauses = clauses.items, .has_rest = has_rest };
+    }
+
+    fn clause_of(
+        arena: Allocator,
+        column: IntoColumn,
+        op: file_query.WhereOp,
+        value: JsonValue,
+    ) Allocator.Error!?Clause {
+        const is_negated = switch (op) {
+            .ne, .not_in, .not_contains => true,
+            .not_prefix, .not_starts_with, .not_suffix, .not_ends_with => true,
+            else => false,
+        };
+        const expected: CellTest = switch (column) {
+            .line => return null,
+            .test_block, .is_external => switch (op) {
+                .eq, .ne => if (value == .bool) .{ .flag = value.bool } else return null,
+                else => return null,
+            },
+            else => switch (op) {
+                .eq, .ne, .in, .one_of, .any_of, .not_in => switch (value) {
+                    .string => |text| .{ .equal = text },
+                    .array => |list| blk: {
+                        if (op == .eq or op == .ne) return null;
+                        var set: std.hash_map.String(void) = .empty;
+                        for (list.items) |item| {
+                            if (item != .string) return null;
+                            try set.put(arena, item.string, {});
+                        }
+                        break :blk .{ .one_of = set };
+                    },
+                    else => return null,
+                },
+                .contains, .not_contains => .{
+                    .contains = try needles_of(arena, value) orelse return null,
+                },
+                .prefix, .starts_with, .not_prefix, .not_starts_with => .{
+                    .prefix = try needles_of(arena, value) orelse return null,
+                },
+                .suffix, .ends_with, .not_suffix, .not_ends_with => .{
+                    .suffix = try needles_of(arena, value) orelse return null,
+                },
+                else => return null,
+            },
+        };
+        return .{ .column = column, .is_negated = is_negated, .expected = expected };
+    }
+
+    /// One text, or the texts of a list; an empty text in a list matches nothing.
+    fn needles_of(arena: Allocator, value: JsonValue) Allocator.Error!?[]const []const u8 {
+        var needles: std.ArrayList([]const u8) = .empty;
+        switch (value) {
+            .string => |text| try needles.append(arena, text),
+            .array => |list| for (list.items) |item| {
+                if (item == .string and item.string.len > 0) try needles.append(arena, item.string);
+            },
+            else => return null,
+        }
+        return needles.items;
+    }
+
+    fn admits(filter: IntoFilter, record: *const IntoRecord) bool {
+        for (filter.clauses) |*clause| {
+            const passes = clause.expected.passes(record.cell(clause.column));
+            if (passes == clause.is_negated) return false;
+        }
+        return true;
+    }
+
+    /// As `admits`, and reads the clauses that are not in `clauses` from the row of the record.
+    fn keeps(
+        filter: IntoFilter,
+        arena: Allocator,
+        table: IntoTable,
+        record: *const IntoRecord,
+        where: ?JsonValue,
+    ) Allocator.Error!bool {
+        if (!filter.admits(record)) return false;
+        if (!filter.has_rest) return true;
+        return file_query.matches_where_precheck(try record.to_row(arena, table), where);
+    }
+};
+
+/// The groups of an `agg` over records, counted without their rows. Each value is what
+/// `file_query.run_pipeline` gives for the same records.
+const IntoTally = struct {
+    const Op = enum { count, count_if, count_distinct, sum, min, max };
+    const Spec = struct {
+        name: []const u8,
+        op: Op,
+        /// Null counts every record.
+        column: ?IntoColumn,
+        pred: repo_query.CountIfPred = .truthy,
+    };
+    const Sum = struct { total: f64 = 0, int_total: i64 = 0, is_int: bool = true };
+    const State = union(enum) {
+        count: i64,
+        distinct: std.hash_map.String(void),
+        sum: Sum,
+        best: CellValue,
+    };
+    const Group = struct { cells: []const CellValue, states: []State };
+
+    arena: Allocator,
+    group: []const IntoColumn,
+    specs: []const Spec,
+    groups: std.array_hash_map.String(Group) = .empty,
+    key: std.ArrayList(u8) = .empty,
+    files: std.hash_map.String(void) = .empty,
+    count: usize = 0,
+
+    /// Null when a column or an aggregation needs the rows, or is not valid.
+    fn init(
+        arena: Allocator,
+        table: IntoTable,
+        group: []const []const u8,
+        agg: ?JsonValue,
+    ) Allocator.Error!?IntoTally {
+        const columns = try arena.alloc(IntoColumn, group.len);
+        for (group, columns) |name, *column| column.* = table.column(name) orelse return null;
+        var specs: std.ArrayList(Spec) = .empty;
+        if (agg) |wanted| {
+            if (wanted != .object or wanted.object.count() == 0) return null;
+            var it = wanted.object.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.* != .string) return null;
+                const spec = parse_spec(table, entry.key_ptr.*, entry.value_ptr.string);
+                try specs.append(arena, spec orelse return null);
+            }
+        } else {
+            try specs.append(arena, .{ .name = "count", .op = .count, .column = null });
+        }
+        return .{ .arena = arena, .group = columns, .specs = specs.items };
+    }
+
+    /// `count`, `count(*)`, or an operator with a column of the table.
+    fn parse_spec(table: IntoTable, name: []const u8, raw: []const u8) ?Spec {
+        const text = std.mem.trim(u8, raw, " \t");
+        if (std.meta.stringToEnum(Op, text) == .count) {
+            return .{ .name = name, .op = .count, .column = null };
+        }
+        const open = std.mem.findScalar(u8, text, '(') orelse return null;
+        if (text[text.len - 1] != ')') return null;
+        const op = std.meta.stringToEnum(Op, std.mem.trim(u8, text[0..open], " \t")) orelse
+            return null;
+        const field = std.mem.trim(u8, text[open + 1 .. text.len - 1], " \t");
+        if (op == .count and (field.len == 0 or std.mem.eql(u8, field, "*"))) {
+            return .{ .name = name, .op = .count, .column = null };
+        }
+        if (op == .count_if) {
+            const parsed = repo_query.parse_count_if_expr(field) orelse return null;
+            return .{
+                .name = name,
+                .op = op,
+                .column = table.column(parsed.field) orelse return null,
+                .pred = parsed.pred,
+            };
+        }
+        return .{ .name = name, .op = op, .column = table.column(field) orelse return null };
+    }
+
+    fn add(tally: *IntoTally, record: *const IntoRecord) Allocator.Error!void {
+        const arena = tally.arena;
+        tally.count += 1;
+        if (record.path.len > 0) try tally.files.put(arena, record.path, {});
+        tally.key.clearRetainingCapacity();
+        for (tally.group, 0..) |column, index| {
+            if (index > 0) try tally.key.append(arena, 0x1f);
+            try tally.key.appendSlice(arena, try record.cell(column).format_text(arena));
+        }
+        const slot = try tally.groups.getOrPut(arena, tally.key.items);
+        if (!slot.found_existing) {
+            slot.key_ptr.* = try arena.dupe(u8, tally.key.items);
+            const cells = try arena.alloc(CellValue, tally.group.len);
+            for (tally.group, cells) |column, *cell| cell.* = record.cell(column);
+            slot.value_ptr.* = .{ .cells = cells, .states = try tally.start() };
+        }
+        for (tally.specs, slot.value_ptr.states) |spec, *state| {
+            const column = spec.column orelse {
+                state.count += 1;
+                continue;
+            };
+            try update(arena, spec, state, record.cell(column));
+        }
+    }
+
+    fn start(tally: *const IntoTally) Allocator.Error![]State {
+        const states = try tally.arena.alloc(State, tally.specs.len);
+        for (tally.specs, states) |spec, *state| state.* = switch (spec.op) {
+            .count, .count_if => .{ .count = 0 },
+            .count_distinct => .{ .distinct = .empty },
+            .sum => .{ .sum = .{} },
+            .min, .max => .{ .best = .null },
+        };
+        return states;
+    }
+
+    fn update(
+        arena: Allocator,
+        spec: Spec,
+        state: *State,
+        cell: CellValue,
+    ) Allocator.Error!void {
+        switch (spec.op) {
+            .count => state.count += @intFromBool(cell != .null),
+            .count_if => {
+                state.count += @intFromBool(repo_query.eval_count_if_cell(cell, spec.pred));
+            },
+            .count_distinct => if (cell != .null) {
+                try state.distinct.put(arena, try cell.format_text(arena), {});
+            },
+            .sum => {
+                const number = cell.as_number() orelse return;
+                state.sum.total += number;
+                if (cell != .int) {
+                    state.sum.is_int = false;
+                } else if (state.sum.is_int) {
+                    const sum, const overflow = @addWithOverflow(state.sum.int_total, cell.int);
+                    if (overflow != 0) state.sum.is_int = false else state.sum.int_total = sum;
+                }
+            },
+            .min, .max => {
+                if (cell == .null) return;
+                const order = repo_query.compare_cells(cell, state.best);
+                const is_better = order == if (spec.op == .min) std.math.Order.lt else .gt;
+                if (state.best == .null or is_better) state.best = cell;
+            },
+        }
+    }
+
+    /// One row for each group, in the order of the first record of each.
+    fn rows(tally: *IntoTally, group: []const []const u8) Allocator.Error![]Row {
+        const arena = tally.arena;
+        if (tally.groups.count() == 0 and group.len == 0) {
+            try tally.groups.put(arena, "", .{ .cells = &.{}, .states = try tally.start() });
+        }
+        const out = try arena.alloc(Row, tally.groups.count());
+        for (tally.groups.values(), out) |one, *row| {
+            row.* = .empty;
+            for (group, one.cells) |name, cell| {
+                try row.put(arena, name, try clone_cell(arena, cell));
+            }
+            for (tally.specs, one.states) |spec, state| {
+                try row.put(arena, spec.name, switch (state) {
+                    .count => |n| .{ .int = n },
+                    .distinct => |set| .{ .int = set.count() },
+                    .sum => |sum| if (sum.is_int)
+                        .{ .int = sum.int_total }
+                    else
+                        .{ .float = sum.total },
+                    .best => |cell| try clone_cell(arena, cell),
+                });
+            }
+        }
+        return out;
+    }
+};
+
+/// The result of the query of `req` over `records`: the records that `filter` admits are counted
+/// as they are when the aggregation can be, else they go to the general pipeline as rows.
+fn into_result(
+    arena: Allocator,
+    records: []const IntoRecord,
+    table: IntoTable,
+    filter: IntoFilter,
+    files_scanned: usize,
+    truncated: bool,
+    req: QueryRequest,
+    bounds: Bounds,
+) Allocator.Error!QueryResult {
+    const pipe: file_query.PipelineSpec = .{
+        .where = req.where,
+        .select = req.select,
+        .group = req.group,
+        .agg = req.agg,
+        .order = req.order,
+        .limit = req.limit,
+        .text_limit = req.text_limit,
+        .offset = req.offset,
+        .grouped_output = req.grouped_output orelse (req.group.len == 0),
+        .raw_tail_col = null,
+    };
+    const has_groups = req.group.len > 0 or req.agg != null;
+    const tally_or_null: ?IntoTally = if (has_groups and !filter.has_rest)
+        try .init(arena, table, req.group, req.agg)
     else
-        callee;
-    const module = try join.modules.file_of(arena, path, call.resolved_path);
-    var row: Row = .empty;
-    try row.put(arena, "path", .{ .string = path });
-    try row.put(arena, "line", .{ .int = call.line });
-    try row.put(arena, "target", if (target) |text| .{ .string = text } else .null);
-    try row.put(arena, "via", .{ .string = @tagName(via) });
-    try row.put(arena, "callee", .{ .string = callee });
-    try row.put(arena, "enclosing", .{ .string = try arena.dupe(u8, call.enclosing) });
-    try row.put(arena, "enclosing_type", .{ .string = try arena.dupe(u8, call.enclosing_type) });
-    try row.put(arena, "text", .{ .string = try arena.dupe(u8, call.text) });
-    try row.put(arena, "leaf", .{ .string = parts.leaf });
-    try row.put(arena, "receiver", .{ .string = parts.receiver });
-    try row.put(arena, "resolved_callee", .{ .string = resolved });
-    try row.put(arena, "resolved_path", .{ .string = try arena.dupe(u8, module) });
-    try row.put(arena, "test_block", repo_query.block_cell(call.test_block));
-    try row.put(arena, "dir", .{ .string = repo_query.file_dir(path) });
-    try row.put(arena, "is_external", .{ .boolean = repo_query.is_external_callee(resolved) });
-    return row;
+        null;
+    var tally = tally_or_null orelse {
+        var rows: std.ArrayList(Row) = .empty;
+        for (records) |*record| {
+            if (filter.admits(record)) try rows.append(arena, try record.to_row(arena, table));
+        }
+        return file_query.run_pipeline(
+            arena,
+            rows.items,
+            table.names,
+            table.label,
+            files_scanned,
+            truncated,
+            pipe,
+            bounds,
+        );
+    };
+    // The pipeline checks the columns and the operators of the query, also with no rows.
+    const checked = try file_query.run_pipeline(
+        arena,
+        &.{},
+        table.names,
+        table.label,
+        files_scanned,
+        truncated,
+        pipe,
+        bounds,
+    );
+    if (checked.failed) return checked;
+    for (records) |*record| {
+        if (filter.admits(record)) try tally.add(record);
+    }
+    var names: std.ArrayList([]const u8) = .empty;
+    try names.appendSlice(arena, req.group);
+    for (tally.specs) |spec| try names.append(arena, spec.name);
+    var result = try file_query.run_pipeline(
+        arena,
+        try tally.rows(req.group),
+        names.items,
+        table.label,
+        files_scanned,
+        truncated,
+        .{
+            .select = pipe.select,
+            .order = pipe.order,
+            .limit = pipe.limit,
+            .text_limit = pipe.text_limit,
+            .offset = pipe.offset,
+            .grouped_output = pipe.grouped_output and req.group.len == 0,
+            // `order` may name a column of the table that the groups do not have.
+            .optional_columns = table.names,
+        },
+        bounds,
+    );
+    result.totals_rows = tally.count;
+    result.totals_files = tally.files.count();
+    return result;
 }
 
 /// `test_note` and what the rows of an `into` result do not prove or do not hold.
@@ -3356,13 +3835,15 @@ pub const Needles = struct {
     substrings: []const []const u8 = &.{},
     /// Any one of these as a whole word (`all_words` holds for each).
     words: ?*const std.hash_map.String(void) = null,
+    /// No name of `words` is longer.
+    word_len_max: usize = std.math.maxInt(usize),
 
     pub fn admits(needles: Needles, content: []const u8) bool {
         if (needles.substrings.len > 0 and !content_has_any(content, needles.substrings)) {
             return false;
         }
         const words = needles.words orelse return true;
-        return content_has_any_word(content, words);
+        return content_has_any_word(content, words, needles.word_len_max);
     }
 };
 
@@ -3383,7 +3864,11 @@ pub fn all_words(names: []const []const u8) bool {
     return true;
 }
 
-fn content_has_any_word(content: []const u8, words: *const std.hash_map.String(void)) bool {
+fn content_has_any_word(
+    content: []const u8,
+    words: *const std.hash_map.String(void),
+    word_len_max: usize,
+) bool {
     var at: usize = 0;
     while (at < content.len) {
         if (!is_ascii_word_byte(content[at])) {
@@ -3394,15 +3879,13 @@ fn content_has_any_word(content: []const u8, words: *const std.hash_map.String(v
         while (at < content.len and is_ascii_word_byte(content[at])) at += 1;
         if (words.contains(content[start..at])) return true;
         if (!std.ascii.isDigit(content[start])) continue;
-        // A digit-led run (`2x`, `10_ms`) may end in a name in a language where a number
-        // and a name touch: check the run after its digits, then after its underscores.
-        var tail = start;
-        while (tail < at and std.ascii.isDigit(content[tail])) tail += 1;
-        if (tail == at) continue;
-        if (words.contains(content[tail..at])) return true;
-        if (content[tail] != '_') continue;
-        while (tail < at and content[tail] == '_') tail += 1;
-        if (tail < at and words.contains(content[tail..at])) return true;
+        // A digit-led run (`2x`, `10_ms`, `1e3x`) may end in a name in a language where a
+        // number and a name touch: check each end of it that starts as a name does. An end
+        // longer than every name is none of them, which bounds the work on a long number.
+        for (@max(start + 1, at -| word_len_max)..at) |tail| {
+            if (std.ascii.isDigit(content[tail])) continue;
+            if (words.contains(content[tail..at])) return true;
+        }
     }
     return false;
 }
@@ -4707,4 +5190,175 @@ pub fn join_confined_rel(
 fn is_regular_file(io: Io, root_dir: Io.Dir, rel_path: []const u8) bool {
     const st = root_dir.statFile(io, rel_path, .{}) catch return false;
     return st.kind == .file;
+}
+
+test "dep_graph: records filter and count as the general pipeline does with their rows" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base: IntoRecord = .{
+        .path = "app/a.zig",
+        .line = 9,
+        .target = "kit/k.zig",
+        .via = .import,
+        .name = "kit.open",
+        .enclosing = "run",
+        .enclosing_type = "",
+        .text = "kit.open(1)",
+        .test_block = false,
+        .resolved_callee = "kit.open",
+        .resolved_path = "kit/k.zig",
+    };
+    var records: [5]IntoRecord = @splat(base);
+    records[1].line = 100;
+    records[1].test_block = true;
+    records[2].path = "app/b.zig";
+    records[2].name = "close";
+    records[2].resolved_callee = "std.close";
+    records[2].target = null;
+    records[3].path = "z.zig";
+    records[3].enclosing = "12";
+    records[3].enclosing_type = "App";
+    records[3].test_block = null;
+    records[4].path = "app/b.zig";
+    records[4].via = .text;
+    records[4].name = "";
+
+    const table: IntoTable = .of(.calls);
+    const rows = try arena.alloc(Row, records.len);
+    for (&records, rows) |*record, *row| row.* = try record.to_row(arena, table);
+
+    const wheres = [_][]const u8{
+        \\{}
+        ,
+        \\{"leaf":"open"}
+        ,
+        \\{"leaf":["open","close"],"test_block":false}
+        ,
+        \\{"target":{"ne":"kit/k.zig"}}
+        ,
+        \\{"target":{"not_in":["kit/k.zig"]},"path":{"contains":["","b."]}}
+        ,
+        \\{"target":{"not_contains":"kit"}}
+        ,
+        \\{"target":{"contains":"kit"},"path":{"not_prefix":"app/"}}
+        ,
+        \\{"callee":{"prefix":["kit.","clo"]},"path":{"suffix":"b.zig"}}
+        ,
+        \\{"callee":{"not_suffix":["open"]}}
+        ,
+        \\{"test_block":{"ne":true}}
+        ,
+        \\{"is_external":true}
+        ,
+        \\{"line":{"gt":9}}
+        ,
+        \\{"line":9,"leaf":"open"}
+        ,
+        \\{"enclosing":{"match":"^r"}}
+        ,
+        \\{"callee":{"one_of":[]}}
+        ,
+        \\{"leaf":"absent"}
+        ,
+        \\{"no_column":"x"}
+        ,
+        \\{"leaf":{"no_operator":"x"}}
+        ,
+    };
+    const aggs = [_][]const u8{
+        \\{}
+        ,
+        \\{"limit":2,"offset":1,"order":["-line","path"],"select":["path","line"]}
+        ,
+        \\{"group":["leaf"]}
+        ,
+        \\{"group":["target"],"agg":{"n":"count","t":"count(target)"},"order":["-n"]}
+        ,
+        \\{"group":["dir","test_block"],"agg":{"n":"count(*)"},"order":["-n","dir"],"limit":2}
+        ,
+        \\{"agg":{"n":"count","files":"count_distinct(path)","s":"sum(line)"}}
+        ,
+        \\{"agg":{"lo":"min(line)","hi":"max(line)","p":"max(path)","e":"sum(enclosing)"}}
+        ,
+        \\{"group":["path"],"agg":{"t":"count_if(test_block)","o":"count_if(leaf=='open')"}}
+        ,
+        \\{"group":["path"],"agg":{"n":"count"},"select":["n"],"order":["path"],"offset":1}
+        ,
+        \\{"group":["path"],"agg":{"mean":"avg(line)","one":"first(callee)"}}
+        ,
+        \\{"group":["path"],"agg":{"n":"collect_distinct(leaf)"}}
+        ,
+        \\{"group":["no_column"]}
+        ,
+        \\{"agg":{"n":"no_operator(line)"}}
+        ,
+        \\{"agg":{"n":"sum(no_column)"}}
+        ,
+        \\{"group":["path"],"order":["no_column"]}
+        ,
+    };
+    for (wheres) |where_text| for (aggs) |agg_text| {
+        errdefer std.debug.print("where {s}\nquery {s}\n", .{ where_text, agg_text });
+        const where = try std.json.parseFromSliceLeaky(JsonValue, arena, where_text, .{});
+        const query = try std.json.parseFromSliceLeaky(JsonValue, arena, agg_text, .{});
+        const limit: ?u32 = if (query.object.get("limit")) |n| @intCast(n.integer) else null;
+        const offset: u32 = if (query.object.get("offset")) |n| @intCast(n.integer) else 0;
+        const req: QueryRequest = .{
+            .table = .callers,
+            .where = where,
+            .select = try file_query.parse_string_array(arena, query.object.get("select")),
+            .group = try file_query.parse_column_array(arena, query.object.get("group")),
+            .agg = query.object.get("agg"),
+            .order = try file_query.parse_column_array(arena, query.object.get("order")),
+            .limit = limit,
+            .offset = offset,
+        };
+        const filter: IntoFilter = try .init(arena, table, req.where);
+        const got = try into_result(arena, &records, table, filter, 3, false, req, .{});
+        const want = try file_query.run_pipeline(
+            arena,
+            try arena.dupe(Row, rows),
+            table.names,
+            table.label,
+            3,
+            false,
+            .{
+                .where = req.where,
+                .select = req.select,
+                .group = req.group,
+                .agg = req.agg,
+                .order = req.order,
+                .limit = req.limit,
+                .offset = req.offset,
+                .grouped_output = req.group.len == 0,
+            },
+            .{},
+        );
+        try testing.expectEqual(want.failed, got.failed);
+        try testing.expectEqualStrings(want.text, got.text);
+        try testing.expectEqualDeep(want.columns, got.columns);
+        try testing.expectEqual(want.totals_rows, got.totals_rows);
+        try testing.expectEqual(want.totals_files, got.totals_files);
+        try testing.expectEqual(want.rows.len, got.rows.len);
+        for (want.rows, got.rows) |want_row, got_row| {
+            try testing.expectEqualDeep(want_row.keys(), got_row.keys());
+            try testing.expectEqualDeep(want_row.values(), got_row.values());
+        }
+    };
+}
+
+test "dep_graph: a word after digits is found up to the length of the longest name" {
+    const gpa = std.testing.allocator;
+    var words: std.hash_map.String(void) = .empty;
+    defer words.deinit(gpa);
+    try words.put(gpa, "x", {});
+    try words.put(gpa, "abc", {});
+    const needles: Needles = .{ .words = &words, .word_len_max = 3 };
+    try std.testing.expect(needles.admits("1e3x"));
+    try std.testing.expect(needles.admits("0f0abc"));
+    try std.testing.expect(!needles.admits("1e3xy"));
+    try std.testing.expect(!needles.admits("0abcd"));
 }

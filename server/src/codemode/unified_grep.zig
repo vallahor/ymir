@@ -47,8 +47,13 @@ pub const MAX_RESULTS_CAP: u32 = 2000;
 pub const LUA_DEFAULT_ROWS: u32 = 4096;
 /// The longest JSON text of the rows that a scan gives to a script.
 pub const DETAILS_MAX_MIB: u32 = 64;
-/// Maximum results scanned internally when aggregating (`group`/`agg`) or draining `:all()`.
+/// Maximum rows that one scan holds for the steps of a script or for `:all()`. A `tally` holds no
+/// rows and has no such limit.
 pub const AGG_SCAN_CAP: u32 = 50_000;
+/// Files that a `tally` searches before it counts and drops their rows.
+const TALLY_BATCH_FILES: usize = 256;
+/// Most groups and distinct values that one `tally` holds together.
+const TALLY_VALUES_MAX: u32 = 1 << 20;
 /// Maximum `exclude` glob patterns in one request.
 pub const EXCLUDE_MAX: usize = 32;
 /// The matches of one run of the regex engine; a text with more takes more runs.
@@ -255,6 +260,8 @@ pub const GrepRequest = struct {
     scan_max: ?u32 = null,
     /// Optional `.text` display row cap (keeps model-visible `.text` lean while `.rows` holds full Lua data).
     text_max_rows: ?u32 = null,
+    /// Count the rows of a `.content` search in groups and return no rows.
+    tally: ?TallySpec = null,
     /// Resolves the closed `GrepMode` from the request fields.
     pub fn resolve_mode(self: GrepRequest) GrepMode {
         if (self.patterns.len > 0) return if (self.count) .count else .content;
@@ -668,6 +675,9 @@ pub const GrepResult = struct {
     groups: []const PatternGroup = &.{},
     /// The named groups of each pattern.
     names: []const PatternNames = &.{.{}},
+    /// The groups of the `tally` of the request, in the order of the first match of each.
+    /// `truncated` says that a limit left some matches out of them.
+    tally: []const TallyGroup = &.{},
     /// The files with no search: they may hold matches.
     skipped: SkipCounts = .{},
     unentered: Unentered = .{},
@@ -1346,6 +1356,208 @@ pub fn skip_note(arena: Allocator, skipped: SkipCounts) Allocator.Error![]const 
     return arena.print("skipped: {s}\n", .{try std.mem.join(arena, ", ", parts.items)});
 }
 
+/// A column of a content row that a `tally` groups by or counts.
+pub const TallyColumn = enum {
+    path,
+    dir,
+    text,
+    match,
+    symbol,
+    kind,
+    role,
+    enclosing,
+    enclosing_type,
+
+    fn cell(column: TallyColumn, row: *const ContentRow) ?[]const u8 {
+        return switch (column) {
+            .path => row.path,
+            .dir => std.fs.path.dirnamePosix(row.path) orelse ".",
+            .text => row.text,
+            .match => row.match,
+            inline .symbol, .kind, .role, .enclosing, .enclosing_type => |field| //
+            row.field_text(@field(ContentRow.Field, @tagName(field))),
+        };
+    }
+};
+
+/// What a `tally` counts: the rows of each group, and the distinct values of columns in it.
+pub const TallySpec = struct {
+    group: []const TallyColumn = &.{},
+    distinct: []const TallyColumn = &.{},
+};
+
+pub const TallyGroup = struct {
+    /// The value of each `group` column.
+    cells: []const ?[]const u8,
+    count: u64 = 0,
+    /// The values of each `distinct` column; a null cell is none.
+    distinct: []std.hash_map.String(void),
+};
+
+/// Counts rows in groups as a search gives them, so that no row stays.
+const Tally = struct {
+    arena: Allocator,
+    spec: TallySpec,
+    values_max: u32 = TALLY_VALUES_MAX,
+    groups: std.array_hash_map.String(TallyGroup) = .empty,
+    paths: std.array_hash_map.String(void) = .empty,
+    key: std.ArrayList(u8) = .empty,
+    values: u32 = 0,
+    total: u32 = 0,
+    is_cut: bool = false,
+
+    /// Takes the rows of `found`, whose memory the caller then frees.
+    fn take(tally: *Tally, found: *const GrepResult) Allocator.Error!void {
+        tally.total +|= found.total;
+        if (found.rows_truncated) tally.is_cut = true;
+        for (found.unique_paths) |path| {
+            const slot = try tally.paths.getOrPut(tally.arena, path);
+            if (!slot.found_existing) slot.key_ptr.* = try tally.arena.dupe(u8, path);
+        }
+        for (found.rows.content) |*row| try tally.add(row);
+    }
+
+    fn add(tally: *Tally, row: *const ContentRow) Allocator.Error!void {
+        const arena = tally.arena;
+        tally.key.clearRetainingCapacity();
+        for (tally.spec.group) |column| {
+            // The length keeps two cells apart, and a null cell apart from an empty one.
+            const text = column.cell(row);
+            const len: usize = if (text) |known| known.len + 1 else 0;
+            try tally.key.appendSlice(arena, std.mem.asBytes(&len));
+            try tally.key.appendSlice(arena, text orelse "");
+        }
+        const group = tally.groups.getPtr(tally.key.items) orelse try tally.open(row) orelse return;
+        group.count += 1;
+        for (tally.spec.distinct, group.distinct) |column, *set| {
+            const text = column.cell(row) orelse continue;
+            if (set.contains(text)) continue;
+            if (!tally.has_room()) continue;
+            try set.put(arena, try arena.dupe(u8, text), {});
+        }
+    }
+
+    /// The new group of `row`, whose key is in `key`; null at the limit.
+    fn open(tally: *Tally, row: *const ContentRow) Allocator.Error!?*TallyGroup {
+        if (!tally.has_room()) return null;
+        const arena = tally.arena;
+        const cells = try arena.alloc(?[]const u8, tally.spec.group.len);
+        for (tally.spec.group, cells) |column, *cell| {
+            cell.* = if (column.cell(row)) |text| try arena.dupe(u8, text) else null;
+        }
+        const distinct = try arena.alloc(std.hash_map.String(void), tally.spec.distinct.len);
+        @memset(distinct, .empty);
+        const slot = try tally.groups.getOrPutValue(
+            arena,
+            try arena.dupe(u8, tally.key.items),
+            .{ .cells = cells, .distinct = distinct },
+        );
+        return slot.value_ptr;
+    }
+
+    fn has_room(tally: *Tally) bool {
+        if (tally.values >= tally.values_max) {
+            tally.is_cut = true;
+            return false;
+        }
+        tally.values += 1;
+        return true;
+    }
+};
+
+/// Searches the candidates a batch at a time and counts the rows of each batch in the groups of
+/// `spec`. The memory in use is that of one batch and the groups.
+fn run_tally(
+    arena: Allocator,
+    scratch_gpa: Allocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    candidates: []const CandidateFile,
+    req: GrepRequest,
+    spec: TallySpec,
+    regex_cache: *regex.Cache,
+    out_budget: usize,
+) GrepError!GrepResult {
+    const rows_max = std.math.maxInt(u32);
+    var tally: Tally = .{ .arena = arena, .spec = spec };
+    var batch_state: std.heap.ArenaAllocator = .init(scratch_gpa);
+    defer batch_state.deinit();
+    const batch_arena = batch_state.allocator();
+    const single = [_][]const u8{req.pattern orelse ""};
+    for (if (req.patterns.len > 0) req.patterns else &single) |pattern| {
+        var one_req = req;
+        one_req.pattern = pattern;
+        one_req.patterns = &.{};
+        one_req.context = 0;
+        const ignore_case = resolve_ignore_case(req.case, pattern);
+        const matcher = try matcher_of(arena, pattern, req.regex);
+        const files = if (resolve_multiline(one_req, pattern))
+            candidates
+        else
+            try fff_prefilter(arena, ctx, root_dir, candidates, matcher, ignore_case);
+        var at: usize = 0;
+        while (at < files.len) {
+            defer _ = batch_state.reset(.retain_capacity);
+            const batch = files[at..][0..@min(files.len - at, TALLY_BATCH_FILES)];
+            at += batch.len;
+            const found = try run_content_mode(
+                batch_arena,
+                scratch_gpa,
+                ctx,
+                root_dir,
+                batch,
+                one_req,
+                matcher,
+                ignore_case,
+                regex_cache,
+                rows_max,
+                0,
+                out_budget,
+            );
+            try tally.take(&found);
+        }
+        defer _ = batch_state.reset(.retain_capacity);
+        var left_out: GrepResult = .{
+            .mode = .content,
+            .rows = .{ .content = &.{} },
+            .unique_paths = &.{},
+            .total = 0,
+            .truncated = false,
+            .text = "",
+        };
+        try add_left_out(
+            batch_arena,
+            scratch_gpa,
+            ctx,
+            root_dir,
+            one_req,
+            pattern,
+            matcher,
+            ignore_case,
+            regex_cache,
+            rows_max,
+            0,
+            out_budget,
+            &left_out,
+        );
+        try tally.take(&left_out);
+    }
+    return .{
+        .mode = .content,
+        .rows = .{ .content = &.{} },
+        .unique_paths = tally.paths.keys(),
+        .total = tally.total,
+        .truncated = tally.is_cut,
+        .rows_truncated = tally.is_cut,
+        .tally = tally.groups.values(),
+        .text = try arena.print("summary: {d} occurrences in {d} files, {d} groups\n", .{
+            tally.total,
+            tally.paths.count(),
+            tally.groups.count(),
+        }),
+    };
+}
+
 /// Executes a unified `grep{}` request over `ctx` using in-process search (zero subprocesses).
 pub fn execute(
     arena: Allocator,
@@ -1465,7 +1677,20 @@ pub fn execute(
             effective_req,
             &unentered,
         ));
-    var result: GrepResult = if (effective_req.patterns.len > 0)
+    const tally: ?TallySpec = if (mode == .content) effective_req.tally else null;
+    var result: GrepResult = if (tally) |spec|
+        try run_tally(
+            arena,
+            scratch_gpa,
+            ctx,
+            root_dir,
+            candidates,
+            effective_req,
+            spec,
+            &regex_cache,
+            out_budget,
+        )
+    else if (effective_req.patterns.len > 0)
         try run_multi_pattern(
             arena,
             scratch_gpa,
@@ -1573,7 +1798,17 @@ pub fn execute(
             var alt_req = effective_req;
             alt_req.pattern = null;
             alt_req.patterns = alternatives;
-            var alt_result = try run_multi_pattern(
+            var alt_result = if (tally) |spec| try run_tally(
+                arena,
+                scratch_gpa,
+                ctx,
+                root_dir,
+                candidates,
+                alt_req,
+                spec,
+                &regex_cache,
+                out_budget,
+            ) else try run_multi_pattern(
                 arena,
                 scratch_gpa,
                 ctx,
@@ -8554,6 +8789,81 @@ test "unified_grep: text_max_rows caps rendered text while scan_max keeps full L
     try testing.expect(res.truncated);
     try testing.expect(std.mem.find(u8, res.text, "shown: 5 of 25 matches") != null);
 }
+test "unified_grep: a tally counts the rows past the cap of a row scan" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var noise: std.ArrayList(u8) = .empty;
+    var line: [100]u8 = @splat(' ');
+    for (0..50) |i| line[2 * i] = 'a';
+    line[99] = '\n';
+    for (0..AGG_SCAN_CAP / 50) |_| try noise.appendSlice(arena, &line);
+    try fx.write("a/noise.txt", noise.items);
+    try fx.write("b/last.txt", "slugify a\nslugify b\n");
+    const ctx = fx.ctx();
+
+    const request: GrepRequest = .{ .pattern = "\\w+", .extract = true, .scan_max = AGG_SCAN_CAP };
+    const cut = try execute(arena, &ctx, request);
+    try testing.expect(cut.rows_truncated);
+    for (cut.rows.content) |row| try testing.expect(!std.mem.eql(u8, row.match, "slugify"));
+
+    var counted = request;
+    counted.tally = .{ .group = &.{.match}, .distinct = &.{ .path, .dir } };
+    const res = try execute(arena, &ctx, counted);
+    try testing.expect(!res.rows_truncated);
+    try testing.expectEqual(@as(usize, 0), res.rows.content.len);
+    try testing.expectEqual(cut.total, res.total);
+    try testing.expectEqual(AGG_SCAN_CAP + 4, res.total);
+    try testing.expectEqual(@as(usize, 2), res.unique_paths.len);
+    try testing.expectEqual(@as(usize, 3), res.tally.len);
+    for (res.tally, [_]struct { []const u8, u64, u32 }{
+        .{ "a", AGG_SCAN_CAP + 1, 2 },
+        .{ "slugify", 2, 1 },
+        .{ "b", 1, 1 },
+    }) |group, want| {
+        const match, const count, const files = want;
+        try testing.expectEqualStrings(match, group.cells[0].?);
+        try testing.expectEqual(count, group.count);
+        for (group.distinct) |set| try testing.expectEqual(files, set.count());
+    }
+
+    // Two patterns share the groups; without a group column all rows are in one.
+    const both = try execute(arena, &ctx, .{
+        .patterns = &.{ "slugify", "last|slugify b" },
+        .tally = .{},
+    });
+    try testing.expectEqual(@as(usize, 1), both.tally.len);
+    try testing.expectEqual(@as(u64, both.total), both.tally[0].count);
+    try testing.expectEqual(@as(u32, 3), both.total);
+}
+
+test "unified_grep: a tally at its limit of values says that it is cut" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var tally: Tally = .{
+        .arena = arena_state.allocator(),
+        .spec = .{ .group = &.{.symbol} },
+        .values_max = 2,
+    };
+    var row: ContentRow = .{ .path = "a", .line = 1, .col = 1, .text = "", .role = .ref };
+    // A null cell and an empty cell are two groups.
+    for ([_]?[]const u8{ null, "", null, "" }) |symbol| {
+        row.symbol = symbol;
+        try tally.add(&row);
+    }
+    try testing.expectEqual(@as(usize, 2), tally.groups.count());
+    try testing.expect(!tally.is_cut);
+    row.symbol = "third";
+    try tally.add(&row);
+    try testing.expect(tally.is_cut);
+    try testing.expectEqual(@as(usize, 2), tally.groups.count());
+    for (tally.groups.values()) |group| try testing.expectEqual(@as(u64, 2), group.count);
+}
+
 test "unified_grep: icase=true parses insensitive mode and matches literal multi-pattern" {
     var fx: TestFixture = undefined;
     try fx.init();
