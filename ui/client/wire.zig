@@ -1506,6 +1506,288 @@ pub const XWorktreeCreateResult = struct {
     created_branch: bool = false,
 };
 
+/// The place that holds a workflow file. The first of a name wins: project, user, bundled.
+pub const WorkflowTier = enum { project, user, bundled };
+pub const WorkflowFormat = enum { zon, lua };
+pub const WorkflowStageKind = enum { agent, workflow, check, gate, parallel, script, loop };
+/// `waiting`: the stage is a gate with no answer.
+pub const WorkflowStageState = enum { pending, running, waiting, done, failed, cancelled };
+pub const WorkflowRunState = enum {
+    queued,
+    running,
+    sleeping,
+    paused,
+    done,
+    failed,
+    cancelled,
+    died,
+};
+/// Which end of the `from` stage takes the edge.
+pub const WorkflowEdgeLabel = enum { ok, fail };
+pub const WorkflowControlAction = enum {
+    pause,
+    @"resume",
+    cancel,
+    patch,
+    cleanup,
+    approve_gate,
+    reject_gate,
+};
+/// One fault of a workflow source. `line` and `col` start at 1; `line` 0: no known place.
+pub const WorkflowDiagnostic = struct {
+    line: u32 = 0,
+    col: u32 = 0,
+    field: []const u8 = "",
+    message: []const u8,
+};
+
+pub const WorkflowInput = struct {
+    name: []const u8,
+    description: []const u8 = "",
+    required: bool = false,
+    default: ?[]const u8 = null,
+};
+
+pub const WorkflowStage = struct {
+    id: []const u8,
+    kind: WorkflowStageKind,
+    role: []const u8 = "",
+    task: []const u8 = "",
+    /// The id of the stage whose result a check or a review reads.
+    of: []const u8 = "",
+    workflow: []const u8 = "",
+    question: []const u8 = "",
+    options: []const []const u8 = &.{},
+    /// The ids of the branches of a parallel stage.
+    branches: []const []const u8 = &.{},
+};
+
+/// `to` is a stage id, or one of the ends `done` and `block`.
+pub const WorkflowEdge = struct {
+    from: []const u8,
+    to: []const u8,
+    label: WorkflowEdgeLabel,
+};
+
+pub const WorkflowGraph = struct {
+    entry: []const u8,
+    max_revisions: u32,
+    stages: []const WorkflowStage,
+    edges: []const WorkflowEdge,
+    inputs: []const WorkflowInput = &.{},
+};
+
+pub const WorkflowStageStatus = struct {
+    id: []const u8,
+    kind: WorkflowStageKind,
+    state: WorkflowStageState,
+    role: []const u8 = "",
+    /// The last subagent or nested workflow of the stage.
+    run_id: ?[]const u8 = null,
+    elapsed_ms: ?i64 = null,
+};
+
+pub const WorkflowPendingGate = struct {
+    stage_id: []const u8,
+    question: []const u8,
+    options: []const []const u8 = &.{},
+};
+
+/// The live graph of one workflow run. `stages` is empty when the host has no `.zon` definition
+/// of the run (a Lua workflow).
+pub const WorkflowGraphSnapshot = struct {
+    run_id: []const u8,
+    workflow_name: []const u8 = "",
+    state: WorkflowRunState,
+    /// "" before the first stage and after the end.
+    active_stage: []const u8 = "",
+    /// How many times the run went back to a stage; 0 in the first pass.
+    iteration: u32 = 0,
+    max_revisions: u32 = 0,
+    /// The cost of the run and of its stage runs.
+    cost_usd: f64 = 0,
+    elapsed_ms: i64 = 0,
+    stages: []const WorkflowStageStatus = &.{},
+    edges: []const WorkflowEdge = &.{},
+    pending_gate: ?WorkflowPendingGate = null,
+};
+
+pub const WorkflowCatalogParams = struct {
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const WorkflowCatalogEntry = struct {
+    name: []const u8,
+    tier: WorkflowTier,
+    format: WorkflowFormat = .zon,
+    /// Relative to the root of its tier: the project, the user's home, or the bundled set.
+    path: []const u8,
+    description: []const u8 = "",
+    when: []const u8 = "",
+    tags: []const []const u8 = &.{},
+    inputs: []const WorkflowInput = &.{},
+    /// `id (kind)` of each stage, in the order of the file.
+    stages_summary: []const u8 = "",
+    /// Why the file cannot start; null: it can.
+    parse_error: ?[]const u8 = null,
+};
+
+pub const WorkflowCatalogResult = struct {
+    workflows: []const WorkflowCatalogEntry = &.{},
+};
+
+/// `name` (with `tier`, or the tier that wins), or `run_id` for a run and its snapshot.
+pub const WorkflowGetParams = struct {
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+    name: []const u8 = "",
+    tier: ?WorkflowTier = null,
+    run_id: []const u8 = "",
+};
+
+pub const WorkflowGetResult = struct {
+    name: []const u8 = "",
+    /// Null: a run that started from an inline source.
+    tier: ?WorkflowTier = null,
+    format: WorkflowFormat = .zon,
+    path: []const u8 = "",
+    source: []const u8 = "",
+    /// Null: a Lua workflow, or a source with diagnostics.
+    graph: ?WorkflowGraph = null,
+    diagnostics: []const WorkflowDiagnostic = &.{},
+    snapshot: ?WorkflowGraphSnapshot = null,
+};
+
+/// `tier` is the folder that holds the `callbacks` file of the source.
+pub const WorkflowValidateParams = struct {
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+    source: []const u8,
+    tier: WorkflowTier = .project,
+};
+
+pub const WorkflowValidateResult = struct {
+    ok: bool,
+    diagnostics: []const WorkflowDiagnostic = &.{},
+    graph: ?WorkflowGraph = null,
+};
+
+pub const WorkflowSaveParams = struct {
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+    name: []const u8,
+    tier: WorkflowTier,
+    source: []const u8,
+};
+
+/// `saved` false: `diagnostics` holds the faults and no file changed.
+pub const WorkflowSaveResult = struct {
+    saved: bool,
+    path: []const u8 = "",
+    diagnostics: []const WorkflowDiagnostic = &.{},
+};
+
+/// Data that each agent of the workflow gets: the text of a project file (`path`) or a `value`.
+pub const WorkflowContextRef = struct {
+    key: []const u8,
+    path: []const u8 = "",
+    value: ?Value = null,
+};
+
+/// Exactly one of `name` and `source` (an inline `.zon`).
+pub const WorkflowStartParams = struct {
+    /// The session that owns the run and gets its mail.
+    session: []const u8,
+    name: []const u8 = "",
+    tier: ?WorkflowTier = null,
+    source: []const u8 = "",
+    /// An object with the inputs of the workflow.
+    args: ?Value = null,
+    model: []const u8 = "",
+    effort: ?SubagentEffort = null,
+    context: []const WorkflowContextRef = &.{},
+};
+
+pub const WorkflowStartResult = struct {
+    run_id: []const u8,
+};
+
+pub const WorkflowControlParams = struct {
+    run_id: []const u8,
+    action: WorkflowControlAction,
+    /// The answer text of a gate; "": the default answer of the action.
+    note: []const u8 = "",
+    /// The new source of `patch`.
+    code: []const u8 = "",
+    format: WorkflowFormat = .zon,
+};
+
+pub const WorkflowControlResult = struct {
+    run_id: []const u8,
+    action: WorkflowControlAction,
+    /// The pause takes effect at the end of the turn, or a hold keeps the resumed run.
+    held: bool = false,
+};
+/// The workflow methods. They are not tags of `Method`: a consumer that switches over each
+/// `Method` does not know them.
+pub const WorkflowMethod = enum {
+    @"workflow/catalog",
+    @"workflow/get",
+    @"workflow/validate",
+    @"workflow/save",
+    @"workflow/start",
+    @"workflow/control",
+};
+
+pub fn WorkflowParams(comptime method: WorkflowMethod) type {
+    return switch (method) {
+        .@"workflow/catalog" => WorkflowCatalogParams,
+        .@"workflow/get" => WorkflowGetParams,
+        .@"workflow/validate" => WorkflowValidateParams,
+        .@"workflow/save" => WorkflowSaveParams,
+        .@"workflow/start" => WorkflowStartParams,
+        .@"workflow/control" => WorkflowControlParams,
+    };
+}
+
+pub fn WorkflowResult(comptime method: WorkflowMethod) type {
+    return switch (method) {
+        .@"workflow/catalog" => WorkflowCatalogResult,
+        .@"workflow/get" => WorkflowGetResult,
+        .@"workflow/validate" => WorkflowValidateResult,
+        .@"workflow/save" => WorkflowSaveResult,
+        .@"workflow/start" => WorkflowStartResult,
+        .@"workflow/control" => WorkflowControlResult,
+    };
+}
+
+/// Writes the JSON-RPC request of one workflow method, with no line end.
+pub fn write_workflow_request(
+    w: *std.Io.Writer,
+    comptime method: WorkflowMethod,
+    id: i64,
+    params: WorkflowParams(method),
+) std.Io.Writer.Error!void {
+    try std.json.Stringify.value(.{
+        .jsonrpc = "2.0",
+        .id = id,
+        .method = @tagName(method),
+        .params = params,
+    }, .{ .emit_null_optional_fields = false }, w);
+}
+
+/// Decodes the `result` member of a reply; strings can point into `result`.
+pub fn read_workflow_result(
+    arena: std.mem.Allocator,
+    comptime method: WorkflowMethod,
+    result: []const u8,
+) std.json.ParseError(std.json.Scanner)!WorkflowResult(method) {
+    return std.json.parseFromSliceLeaky(WorkflowResult(method), arena, result, .{
+        .ignore_unknown_fields = true,
+    });
+}
+
 pub const XWorktreeListParams = struct {
     project: ?[]const u8 = null,
     root: ?[]const u8 = null,
@@ -2219,6 +2501,7 @@ pub const SubagentWorkflow = struct {
     verb: []const u8 = "",
     state: []const u8 = "",
     reason: []const u8 = "",
+    graph: ?WorkflowGraphSnapshot = null,
 };
 
 /// One subagent of `subagents/list`, `subagent.updated`, or a snapshot: its session (the run id)
@@ -3032,4 +3315,137 @@ test "wire: worktree lifecycle params and results decode cleanly" {
         .project = "p_1",
     };
     try testing.expectEqualStrings("origin/main", create_params.base_ref.?);
+}
+
+test "wire workflow: each method writes its request and reads its result" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+
+    try write_workflow_request(&out.writer, .@"workflow/catalog", 1, .{ .project = "p_1" });
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"workflow/catalog\"," ++
+            "\"params\":{\"project\":\"p_1\"}}",
+        out.written(),
+    );
+    const catalog = try read_workflow_result(arena, .@"workflow/catalog",
+        \\{"workflows":[{"name":"ship","tier":"project","format":"zon",
+        \\"path":".ymir/workflows/ship.zon","inputs":[{"name":"task","required":true}],
+        \\"stages_summary":"ask (gate)","later":1},
+        \\{"name":"bad","tier":"user","format":"lua","path":"bad.lua","parse_error":"no"}]}
+    );
+    try testing.expectEqual(.project, catalog.workflows[0].tier);
+    try testing.expect(catalog.workflows[0].inputs[0].required);
+    try testing.expectEqual(null, catalog.workflows[0].parse_error);
+    try testing.expectEqualStrings("no", catalog.workflows[1].parse_error.?);
+
+    out.clearRetainingCapacity();
+    try write_workflow_request(&out.writer, .@"workflow/get", 2, .{
+        .name = "ship",
+        .tier = .bundled,
+    });
+    try testing.expect(std.mem.find(u8, out.written(), "\"tier\":\"bundled\"") != null);
+    const got = try read_workflow_result(arena, .@"workflow/get",
+        \\{"name":"ship","tier":"bundled","format":"zon","path":"ship.zon","source":".{}",
+        \\"graph":{"entry":"ask","max_revisions":2,
+        \\"stages":[{"id":"ask","kind":"gate","options":["yes","no"]}],
+        \\"edges":[{"from":"ask","to":"done","label":"ok"}]},"diagnostics":[]}
+    );
+    try testing.expectEqual(.gate, got.graph.?.stages[0].kind);
+    try testing.expectEqual(.ok, got.graph.?.edges[0].label);
+
+    out.clearRetainingCapacity();
+    try write_workflow_request(&out.writer, .@"workflow/validate", 3, .{ .source = ".{\n}" });
+    try testing.expect(std.mem.find(u8, out.written(), "\"source\":\".{\\n}\"") != null);
+    const checked = try read_workflow_result(arena, .@"workflow/validate",
+        \\{"ok":false,"diagnostics":[{"line":2,"col":5,"field":"stages","message":"bad"}]}
+    );
+    try testing.expect(!checked.ok);
+    try testing.expectEqual(2, checked.diagnostics[0].line);
+    try testing.expectEqualStrings("stages", checked.diagnostics[0].field);
+
+    out.clearRetainingCapacity();
+    try write_workflow_request(&out.writer, .@"workflow/save", 4, .{
+        .name = "ship",
+        .tier = .user,
+        .source = ".{}",
+    });
+    try testing.expect(std.mem.find(u8, out.written(), "\"tier\":\"user\"") != null);
+    const saved = try read_workflow_result(arena, .@"workflow/save",
+        \\{"saved":true,"path":"~/.ymir/workflows/ship.zon","diagnostics":[]}
+    );
+    try testing.expect(saved.saved);
+
+    out.clearRetainingCapacity();
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"task\":\"x\"}", .{});
+    try write_workflow_request(&out.writer, .@"workflow/start", 5, .{
+        .session = "s_1",
+        .name = "ship",
+        .args = args,
+        .effort = .high,
+        .context = &.{.{ .key = "spec", .path = "docs/spec.md" }},
+    });
+    for ([_][]const u8{
+        "\"args\":{\"task\":\"x\"}",
+        "\"effort\":\"high\"",
+        "\"path\":\"docs/spec.md\"",
+    }) |part| try testing.expect(std.mem.find(u8, out.written(), part) != null);
+    const started = try read_workflow_result(arena, .@"workflow/start", "{\"run_id\":\"yw_1\"}");
+    try testing.expectEqualStrings("yw_1", started.run_id);
+
+    out.clearRetainingCapacity();
+    try write_workflow_request(&out.writer, .@"workflow/control", 6, .{
+        .run_id = "yw_1",
+        .action = .reject_gate,
+        .note = "stop",
+    });
+    try testing.expect(std.mem.find(u8, out.written(), "\"action\":\"reject_gate\"") != null);
+    const controlled = try read_workflow_result(arena, .@"workflow/control",
+        \\{"run_id":"yw_1","action":"pause","held":true}
+    );
+    try testing.expectEqual(.pause, controlled.action);
+    try testing.expect(controlled.held);
+    const unknown = "{\"run_id\":\"yw_1\",\"action\":\"explode\",\"held\":true}";
+    try testing.expectError(
+        error.InvalidEnumTag,
+        read_workflow_result(arena, .@"workflow/control", unknown),
+    );
+}
+
+test "wire workflow: a run has its graph beside the old progress fields" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const decode: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const old = try std.json.parseFromSliceLeaky(
+        SubagentWorkflow,
+        arena,
+        "{\"name\":\"ship\",\"step\":2,\"verb\":\"check\",\"state\":\"running\"}",
+        decode,
+    );
+    try testing.expectEqual(2, old.step);
+    try testing.expect(old.graph == null);
+
+    const live: SubagentWorkflow = .{ .name = "ship", .graph = .{
+        .run_id = "yw_1",
+        .workflow_name = "ship",
+        .state = .sleeping,
+        .active_stage = "ask",
+        .iteration = 1,
+        .max_revisions = 3,
+        .cost_usd = 0.5,
+        .elapsed_ms = 1200,
+        .stages = &.{
+            .{ .id = "code", .kind = .agent, .state = .done, .role = "code", .run_id = "yw_2" },
+            .{ .id = "ask", .kind = .gate, .state = .waiting, .elapsed_ms = 200 },
+        },
+        .edges = &.{.{ .from = "code", .to = "ask", .label = .ok }},
+        .pending_gate = .{ .stage_id = "ask", .question = "Ship?", .options = &.{ "yes", "no" } },
+    } };
+    const text = try std.json.Stringify.valueAlloc(arena, live, .{});
+    const back = try std.json.parseFromSliceLeaky(SubagentWorkflow, arena, text, decode);
+    try testing.expectEqualDeep(live, back);
 }

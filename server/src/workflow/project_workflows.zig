@@ -628,104 +628,14 @@ pub fn read_and_validate_workflow(
             if (try zon_workflow.peek_callbacks_path(gpa, code)) |cb_rel| {
                 defer gpa.free(cb_rel);
                 const dir_name = std.fs.path.dirname(target_path) orelse ".";
-                const cb_joined = try std.fs.path.join(gpa, &.{ dir_name, cb_rel });
-                defer gpa.free(cb_joined);
-                if (is_symlink_or_loop(cwd, io, cb_joined)) {
-                    gpa.free(code);
-                    owned_code = null;
-                    return make_refused(
-                        gpa,
-                        .symlink_escape,
-                        try gpa.print("callbacks file \"{s}\" must not be a symlink", .{cb_rel}),
-                    );
+                switch (try read_callbacks(gpa, io, dir_name, cb_rel)) {
+                    .ok => |bytes| cb_lua = bytes,
+                    .refused => |refusal| {
+                        gpa.free(code);
+                        owned_code = null;
+                        return .{ .refused = refusal };
+                    },
                 }
-                const real_dir = cwd.realPathFileAlloc(io, dir_name, gpa) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {
-                        gpa.free(code);
-                        owned_code = null;
-                        return make_refused(
-                            gpa,
-                            .io_error,
-                            try gpa.print("cannot resolve callbacks dir for \"{s}\"", .{cb_rel}),
-                        );
-                    },
-                };
-                defer gpa.free(real_dir);
-                const real_cb = cwd.realPathFileAlloc(io, cb_joined, gpa) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.FileNotFound => {
-                        gpa.free(code);
-                        owned_code = null;
-                        return make_refused(
-                            gpa,
-                            .io_error,
-                            try gpa.print("callbacks file \"{s}\" not found", .{cb_rel}),
-                        );
-                    },
-                    else => {
-                        gpa.free(code);
-                        owned_code = null;
-                        return make_refused(
-                            gpa,
-                            .io_error,
-                            try gpa.print(
-                                "cannot resolve callbacks \"{s}\": {s}",
-                                .{ cb_rel, @errorName(err) },
-                            ),
-                        );
-                    },
-                };
-                defer gpa.free(real_cb);
-                if (!is_strictly_inside(real_cb, real_dir)) {
-                    gpa.free(code);
-                    owned_code = null;
-                    return make_refused(
-                        gpa,
-                        .symlink_escape,
-                        try gpa.print("callbacks \"{s}\" escapes workflows dir", .{cb_rel}),
-                    );
-                }
-                const cb_bytes = cwd.readFileAlloc(
-                    io,
-                    real_cb,
-                    gpa,
-                    .limited(run_module.WORKFLOW_CODE_MAX + 1),
-                ) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.StreamTooLong => {
-                        gpa.free(code);
-                        owned_code = null;
-                        return make_refused(
-                            gpa,
-                            .too_large,
-                            try gpa.print("callbacks file \"{s}\" exceeds byte limit", .{cb_rel}),
-                        );
-                    },
-                    else => {
-                        gpa.free(code);
-                        owned_code = null;
-                        return make_refused(
-                            gpa,
-                            .io_error,
-                            try gpa.print(
-                                "cannot read callbacks \"{s}\": {s}",
-                                .{ cb_rel, @errorName(err) },
-                            ),
-                        );
-                    },
-                };
-                if (cb_bytes.len > run_module.WORKFLOW_CODE_MAX) {
-                    gpa.free(cb_bytes);
-                    gpa.free(code);
-                    owned_code = null;
-                    return make_refused(
-                        gpa,
-                        .too_large,
-                        try gpa.print("callbacks file \"{s}\" exceeds byte limit", .{cb_rel}),
-                    );
-                }
-                cb_lua = cb_bytes;
             }
             const compiled = try zon_workflow.parse_and_compile_with_callbacks(
                 gpa,
@@ -771,6 +681,74 @@ pub fn read_and_validate_workflow(
         .format = format,
         .zon_source = zon_source,
     } };
+}
+
+pub const CallbacksResult = union(enum) { ok: []u8, refused: Refusal };
+
+/// Reads the callbacks file `name` of a workflow in `dir_name`; the file must be in that folder.
+pub fn read_callbacks(
+    gpa: Allocator,
+    io: std.Io,
+    dir_name: []const u8,
+    name: []const u8,
+) error{OutOfMemory}!CallbacksResult {
+    const cwd = std.Io.Dir.cwd();
+    const joined = try std.fs.path.join(gpa, &.{ dir_name, name });
+    defer gpa.free(joined);
+    if (is_symlink_or_loop(cwd, io, joined)) return .{ .refused = .{
+        .kind = .symlink_escape,
+        .detail = try gpa.print("callbacks file \"{s}\" must not be a symlink", .{name}),
+    } };
+    const real_dir = cwd.realPathFileAlloc(io, dir_name, gpa) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .refused = .{
+            .kind = .io_error,
+            .detail = try gpa.print("cannot resolve callbacks dir for \"{s}\"", .{name}),
+        } },
+    };
+    defer gpa.free(real_dir);
+    const real_path = cwd.realPathFileAlloc(io, joined, gpa) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => return .{ .refused = .{
+            .kind = .io_error,
+            .detail = try gpa.print("callbacks file \"{s}\" not found", .{name}),
+        } },
+        else => return .{ .refused = .{
+            .kind = .io_error,
+            .detail = try gpa.print(
+                "cannot resolve callbacks \"{s}\": {s}",
+                .{ name, @errorName(err) },
+            ),
+        } },
+    };
+    defer gpa.free(real_path);
+    if (!is_strictly_inside(real_path, real_dir)) return .{ .refused = .{
+        .kind = .symlink_escape,
+        .detail = try gpa.print("callbacks \"{s}\" escapes workflows dir", .{name}),
+    } };
+    const limit: std.Io.Limit = .limited(run_module.WORKFLOW_CODE_MAX + 1);
+    const bytes = cwd.readFileAlloc(io, real_path, gpa, limit) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => return .{ .refused = .{
+            .kind = .too_large,
+            .detail = try gpa.print("callbacks file \"{s}\" exceeds byte limit", .{name}),
+        } },
+        else => return .{ .refused = .{
+            .kind = .io_error,
+            .detail = try gpa.print(
+                "cannot read callbacks \"{s}\": {s}",
+                .{ name, @errorName(err) },
+            ),
+        } },
+    };
+    if (bytes.len > run_module.WORKFLOW_CODE_MAX) {
+        gpa.free(bytes);
+        return .{ .refused = .{
+            .kind = .too_large,
+            .detail = try gpa.print("callbacks file \"{s}\" exceeds byte limit", .{name}),
+        } };
+    }
+    return .{ .ok = bytes };
 }
 
 /// Loads and validates `<workspace>/.ymir/workflows/<name>.lua`.
@@ -1253,7 +1231,7 @@ fn is_symlink_or_loop(cwd: std.Io.Dir, io: std.Io, path: []const u8) bool {
     return st.kind == .sym_link;
 }
 
-fn is_strictly_inside(path: []const u8, folder: []const u8) bool {
+pub fn is_strictly_inside(path: []const u8, folder: []const u8) bool {
     if (path.len == 0 or folder.len == 0) return false;
     return paths.is_inside(.native, path, folder) and !paths.equal(.native, path, folder);
 }
@@ -1264,7 +1242,7 @@ fn make_refused(gpa: Allocator, kind: RefusalKind, detail: []u8) LoadResult {
     return .{ .refused = .{ .kind = kind, .detail = detail } };
 }
 
-fn name_refusal_detail(
+pub fn name_refusal_detail(
     gpa: Allocator,
     kind: RefusalKind,
     name: []const u8,

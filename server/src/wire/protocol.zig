@@ -602,6 +602,7 @@ pub const SubagentWorkflow = struct {
     verb: []const u8 = "",
     state: []const u8 = "",
     reason: []const u8 = "",
+    graph: ?WorkflowGraphSnapshot = null,
     pub const omit_empty = .{ "name", "step", "verb", "state", "reason" };
 };
 
@@ -2701,6 +2702,248 @@ pub const XWorktreeCreateResult = struct {
     pub const omit_empty = .{"created_branch"};
 };
 
+/// The methods that serve workflows.
+pub const WorkflowMethod = enum {
+    @"workflow/catalog",
+    @"workflow/get",
+    @"workflow/validate",
+    @"workflow/save",
+    @"workflow/start",
+    @"workflow/control",
+};
+
+/// The place that holds a workflow file. The first of a name wins: project, user, bundled.
+pub const WorkflowTier = enum { project, user, bundled };
+pub const WorkflowFormat = enum { zon, lua };
+pub const WorkflowStageKind = enum { agent, workflow, check, gate, parallel, script, loop };
+/// `waiting`: the stage is a gate with no answer.
+pub const WorkflowStageState = enum { pending, running, waiting, done, failed, cancelled };
+pub const WorkflowRunState = enum {
+    queued,
+    running,
+    sleeping,
+    paused,
+    done,
+    failed,
+    cancelled,
+    died,
+};
+/// Which end of the `from` stage takes the edge.
+pub const WorkflowEdgeLabel = enum { ok, fail };
+pub const WorkflowControlAction = enum {
+    pause,
+    @"resume",
+    cancel,
+    patch,
+    cleanup,
+    approve_gate,
+    reject_gate,
+};
+/// One fault of a workflow source. `line` and `col` start at 1; `line` 0: no known place.
+pub const WorkflowDiagnostic = struct {
+    line: u32 = 0,
+    col: u32 = 0,
+    field: []const u8 = "",
+    message: []const u8,
+};
+
+pub const WorkflowInput = struct {
+    name: []const u8,
+    description: []const u8 = "",
+    required: bool = false,
+    default: ?[]const u8 = null,
+    pub const omit_empty = .{ "description", "required" };
+};
+
+pub const WorkflowStage = struct {
+    id: []const u8,
+    kind: WorkflowStageKind,
+    role: []const u8 = "",
+    task: []const u8 = "",
+    /// The id of the stage whose result a check or a review reads.
+    of: []const u8 = "",
+    workflow: []const u8 = "",
+    question: []const u8 = "",
+    options: []const []const u8 = &.{},
+    /// The ids of the branches of a parallel stage.
+    branches: []const []const u8 = &.{},
+    pub const omit_empty = .{ "role", "task", "of", "workflow", "question", "options", "branches" };
+};
+
+/// `to` is a stage id, or one of the ends `done` and `block`.
+pub const WorkflowEdge = struct {
+    from: []const u8,
+    to: []const u8,
+    label: WorkflowEdgeLabel,
+};
+
+pub const WorkflowGraph = struct {
+    entry: []const u8,
+    max_revisions: u32,
+    stages: []const WorkflowStage,
+    edges: []const WorkflowEdge,
+    inputs: []const WorkflowInput = &.{},
+};
+
+pub const WorkflowStageStatus = struct {
+    id: []const u8,
+    kind: WorkflowStageKind,
+    state: WorkflowStageState,
+    role: []const u8 = "",
+    /// The last subagent or nested workflow of the stage.
+    run_id: ?[]const u8 = null,
+    elapsed_ms: ?i64 = null,
+    pub const omit_empty = .{"role"};
+};
+
+pub const WorkflowPendingGate = struct {
+    stage_id: []const u8,
+    question: []const u8,
+    options: []const []const u8 = &.{},
+};
+
+/// The live graph of one workflow run. `stages` is empty when the host has no `.zon` definition
+/// of the run (a Lua workflow).
+pub const WorkflowGraphSnapshot = struct {
+    run_id: []const u8,
+    workflow_name: []const u8 = "",
+    state: WorkflowRunState,
+    /// "" before the first stage and after the end.
+    active_stage: []const u8 = "",
+    /// How many times the run went back to a stage; 0 in the first pass.
+    iteration: u32 = 0,
+    max_revisions: u32 = 0,
+    /// The cost of the run and of its stage runs.
+    cost_usd: f64 = 0,
+    elapsed_ms: i64 = 0,
+    stages: []const WorkflowStageStatus = &.{},
+    edges: []const WorkflowEdge = &.{},
+    pending_gate: ?WorkflowPendingGate = null,
+};
+
+pub const WorkflowCatalogParams = struct {
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const WorkflowCatalogEntry = struct {
+    name: []const u8,
+    tier: WorkflowTier,
+    format: WorkflowFormat = .zon,
+    /// Relative to the root of its tier: the project, the user's home, or the bundled set.
+    path: []const u8,
+    description: []const u8 = "",
+    when: []const u8 = "",
+    tags: []const []const u8 = &.{},
+    inputs: []const WorkflowInput = &.{},
+    /// `id (kind)` of each stage, in the order of the file.
+    stages_summary: []const u8 = "",
+    /// Why the file cannot start; null: it can.
+    parse_error: ?[]const u8 = null,
+    pub const omit_empty = .{ "description", "when", "tags", "inputs", "stages_summary" };
+};
+
+pub const WorkflowCatalogResult = struct {
+    workflows: []const WorkflowCatalogEntry = &.{},
+};
+
+/// `name` (with `tier`, or the tier that wins), or `run_id` for a run and its snapshot.
+pub const WorkflowGetParams = struct {
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+    name: []const u8 = "",
+    tier: ?WorkflowTier = null,
+    run_id: []const u8 = "",
+    pub const omit_empty = .{ "name", "run_id" };
+};
+
+pub const WorkflowGetResult = struct {
+    name: []const u8 = "",
+    /// Null: a run that started from an inline source.
+    tier: ?WorkflowTier = null,
+    format: WorkflowFormat = .zon,
+    path: []const u8 = "",
+    source: []const u8 = "",
+    /// Null: a Lua workflow, or a source with diagnostics.
+    graph: ?WorkflowGraph = null,
+    diagnostics: []const WorkflowDiagnostic = &.{},
+    snapshot: ?WorkflowGraphSnapshot = null,
+};
+
+/// `tier` is the folder that holds the `callbacks` file of the source.
+pub const WorkflowValidateParams = struct {
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+    source: []const u8,
+    tier: WorkflowTier = .project,
+};
+
+pub const WorkflowValidateResult = struct {
+    ok: bool,
+    diagnostics: []const WorkflowDiagnostic = &.{},
+    graph: ?WorkflowGraph = null,
+};
+
+pub const WorkflowSaveParams = struct {
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+    name: []const u8,
+    tier: WorkflowTier,
+    source: []const u8,
+};
+
+/// `saved` false: `diagnostics` holds the faults and no file changed.
+pub const WorkflowSaveResult = struct {
+    saved: bool,
+    path: []const u8 = "",
+    diagnostics: []const WorkflowDiagnostic = &.{},
+};
+
+/// Data that each agent of the workflow gets: the text of a project file (`path`) or a `value`.
+pub const WorkflowContextRef = struct {
+    key: []const u8,
+    path: []const u8 = "",
+    value: ?Raw = null,
+    pub const omit_empty = .{"path"};
+};
+
+/// Exactly one of `name` and `source` (an inline `.zon`).
+pub const WorkflowStartParams = struct {
+    /// The session that owns the run and gets its mail.
+    session: []const u8,
+    name: []const u8 = "",
+    tier: ?WorkflowTier = null,
+    source: []const u8 = "",
+    /// An object with the inputs of the workflow.
+    args: ?Raw = null,
+    model: []const u8 = "",
+    effort: ?SubagentEffort = null,
+    context: []const WorkflowContextRef = &.{},
+    pub const omit_empty = .{ "name", "source", "model", "context" };
+};
+
+pub const WorkflowStartResult = struct {
+    run_id: []const u8,
+};
+
+pub const WorkflowControlParams = struct {
+    run_id: []const u8,
+    action: WorkflowControlAction,
+    /// The answer text of a gate; "": the default answer of the action.
+    note: []const u8 = "",
+    /// The new source of `patch`.
+    code: []const u8 = "",
+    format: WorkflowFormat = .zon,
+    pub const omit_empty = .{ "note", "code" };
+};
+
+pub const WorkflowControlResult = struct {
+    run_id: []const u8,
+    action: WorkflowControlAction,
+    /// The pause takes effect at the end of the turn, or a hold keeps the resumed run.
+    held: bool = false,
+};
+
 pub const XWorktreeListParams = struct {
     project: ?[]const u8 = null,
     root: ?[]const u8 = null,
@@ -3025,6 +3268,12 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/host/closing", XHostClosingParams, null),
     types("x-ymir/subagents/cleanup", XSubagentCleanupParams, XSubagentCleanupResult),
     types("x-ymir/subagents/limits", XSubagentLimitsParams, Empty),
+    types("workflow/catalog", WorkflowCatalogParams, WorkflowCatalogResult),
+    types("workflow/get", WorkflowGetParams, WorkflowGetResult),
+    types("workflow/validate", WorkflowValidateParams, WorkflowValidateResult),
+    types("workflow/save", WorkflowSaveParams, WorkflowSaveResult),
+    types("workflow/start", WorkflowStartParams, WorkflowStartResult),
+    types("workflow/control", WorkflowControlParams, WorkflowControlResult),
     types("x-ymir/worktree/create", XWorktreeCreateParams, XWorktreeCreateResult),
     types("x-ymir/worktree/list", XWorktreeListParams, XWorktreeListResult),
     types("x-ymir/worktree/branches", XWorktreeBranchesParams, XWorktreeBranchesResult),

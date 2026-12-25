@@ -11,6 +11,8 @@ pub const specializations = @import("specializations.zig");
 pub const prompt_chips = @import("prompt_chips.zig");
 pub const contract = @import("contract.zig");
 pub const check_hook = @import("check_hook.zig");
+pub const graph = @import("graph.zig");
+pub const library = @import("library.zig");
 
 /// Actions accepted by the `workflow` coordination tool and codemode helpers.
 pub const WorkflowAction = enum { run, start, @"resume", patch, catalog };
@@ -25,6 +27,8 @@ test {
     _ = specializations;
     _ = prompt_chips;
     _ = check_hook;
+    _ = graph;
+    _ = library;
     _ = @import("workflow_test.zig");
     _ = @import("cleanup_test.zig");
 }

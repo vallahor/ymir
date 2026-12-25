@@ -197,6 +197,12 @@ later `initialize` replies.
 | `x-ymir/host/shutdown` | admin | host | `{close_clients?}` | `{ok}` (stops the host cleanly; when `close_clients` is true, sends `x-ymir/host/closing` to other connected clients first) |
 | `x-ymir/subagents/cleanup` | admin | host | `action` (`plan`, `keep`, `retry`, `discard`), `runs`, `project` or `root` | `{ended, failed, plan}` |
 | `x-ymir/subagents/limits` | admin | host | `global`, `session`, `missing` | `{}` |
+| `workflow/catalog` | view | host | `project` or `root` | `{workflows}` |
+| `workflow/get` | view | host | `name`, `tier?`, `project` or `root`; or `run_id` | `{name, tier, format, path, source, graph?, diagnostics, snapshot?}` |
+| `workflow/validate` | view | host | `source`, `tier?`, `project` or `root` | `{ok, diagnostics, graph?}` |
+| `workflow/save` | admin | host | `name`, `tier`, `source`, `project` or `root` | `{saved, path, diagnostics}` |
+| `workflow/start` | admin | host | `session`, `name` (with `tier?`) or `source`, `args?`, `model?`, `effort?`, `context?` | `{run_id}` |
+| `workflow/control` | admin | host | `run_id`, `action`, `note?`, `code?`, `format?` | `{run_id, action, held}` |
 | `x-ymir/worktree/create` | admin | host | `branch`, `base_ref?`, `project` or `root` | `{path, branch, created_branch}` |
 | `x-ymir/worktree/list` | view | host | `project` or `root` | `{worktrees}` |
 | `x-ymir/worktree/branches` | view | host | `project` or `root` | `{current, branches}` |
@@ -333,7 +339,8 @@ Notes on the served methods:
   progress from its last `workflow_step` row in `project.db`: `name`, `step` (the 1-based step
   number `n`), `verb` (the step verb enum name), `state` (`pending`, `running`, `done`, `failed`),
   and `reason`: the failure error text or cause when `state` is `failed`, otherwise one line about the
-  last ended `check` step when it failed or was skipped, else empty.
+  last ended `check` step when it failed or was skipped, else empty. `graph?` is the
+  [WorkflowGraphSnapshot](#workflow-graphs) of the run, only in `subagent.updated`.
 - Tool call items (`item.started`, `item.completed` and snapshot `items`) include `started_ms`, `ended_ms`,
   `duration_ms` and `tool_verb` when known. Compaction items carry `tokens_before`, `tokens_after` and
   `x-ymir/reduction_kind` (`history_summary` or `tool_results`).
@@ -358,6 +365,7 @@ Notes on the served methods:
 - `x-ymir/subagents/limits` sets the runs at once of Settings > Workers (`global`: every tree, `session`: one main
   session's tree; 1 to 64) in every open project and in each project that opens later. With `missing: true` it
   writes only to projects that have no limits yet.
+- `workflow/*` reads, checks, saves, starts and controls workflows: see [Workflow graphs](#workflow-graphs).
 - `x-ymir/worktree/create` creates a sibling Git worktree for `branch` (optionally starting from
   `base_ref` instead of `HEAD`) in a trusted project (`{path, branch, created_branch}`).
 - `x-ymir/worktree/list` returns the repository's Git worktrees with `path`, `branch`, `head`,
@@ -496,6 +504,66 @@ Notes on the served methods:
 
 The method table is tested in `server/src/wire/methods.zig` "methods: table lookups and the advertised list".
 
+### Workflow graphs
+
+A workflow file is in one of three tiers (`tier`): `project` (`.ymir/workflows/` of the project), `user`
+(`~/.ymir/workflows/`) or `bundled`. The first tier that has a name wins, in this order. `format` is `zon` or `lua`.
+
+- `workflow/catalog` gives a row for each workflow: `name`, `tier`, `format`, `path` (relative to the root of its
+  tier), `description`, `when`, `tags`, `inputs` (`name`, `description`, `required`, `default`), `stages_summary`
+  and `parse_error`. A file that cannot start keeps its row, and `parse_error` says why.
+- `workflow/get` gives the source, its graph and its `diagnostics`. Without `tier` it gives the file that wins. With
+  `run_id` in the place of `name` it gives the definition of that run and its `snapshot`: the source that the run
+  started from or that the last `patch` gave, also when the file changed since. `tier` is null for a run of an inline
+  source. A Lua workflow has no `graph`, and a run of one has no `source`.
+- `workflow/validate` checks a `.zon` source and starts nothing. `ok` false gives `diagnostics` (`line` and `col`
+  from 1, `field`, `message`; `line` 0: no known place). `tier` names the folder of the source's `callbacks` file.
+- `workflow/save` checks the source, then writes `NAME.zon` in the `project` or `user` tier. A source with faults
+  gives `saved: false` and `diagnostics`, and no file changes. The `bundled` tier, a name that is not safe (`..`,
+  `/`) and a folder that a link takes out of its tier are refused.
+- `workflow/start` starts a workflow for `session`, which gets its result. `name` or `source` (an inline `.zon`),
+  not both. `args` is an object with the inputs; `model` and `effort` are for its agents. Each `context` item has a
+  `key`, and the `path` of a text file in the project or a JSON `value`: at most 8 items and 128 KiB. A workflow
+  that fails its dry run gives an error and makes no run.
+- `workflow/control` acts on a run:
+
+  | `action` | Effect |
+  |---|---|
+  | `pause` | Pauses the run. `held` true: the pause takes effect at the end of the turn. |
+  | `resume` | Continues a paused or ended run. `held` true: a hold keeps it. |
+  | `cancel` | Ends the run and its stage runs. |
+  | `patch` | Replaces the source by `code` (`format`: `zon` or `lua`) and continues the run. The steps that ran, and the open question, must stay the same. |
+  | `cleanup` | Removes the worktrees of the stage runs of an ended run. An error names each tree that stays. |
+  | `approve_gate`, `reject_gate` | Answers the open gate with an answer that it accepts, or with its first other option. `note` is the text of the answer; a `note` that does the opposite of the action is refused. When the host does not know which answer approves (see the last paragraph of this section), `note` is necessary and goes to the run as it is. |
+
+  An action that the state of the run does not permit gives `conflict` with the reason.
+
+The graph (`graph`) has `entry`, `max_revisions`, `inputs`, `stages` and `edges`. A stage has `id`, `kind` (`agent`,
+`workflow`, `check`, `gate`, `parallel`, `script`, `loop`), and by its kind `role`, `task`, `of`, `workflow`,
+`question`, `options` and `branches`. An edge has `from`, `to` (a stage id, `done` or `block`) and `label` (`ok` or
+`fail`).
+
+WorkflowGraphSnapshot is the live graph of one run. It is `workflow.graph` in the data of `subagent.updated`, and
+`snapshot` in the result of `workflow/get`. The records of `subagents/list` and of a session snapshot do not have it:
+a client that connects reads it with `workflow/get` and the `run_id`.
+
+| Field | Meaning |
+|---|---|
+| `run_id`, `workflow_name` | The run and its workflow. |
+| `state` | `queued`, `running`, `sleeping`, `paused`, `done`, `failed`, `cancelled` or `died`. A run that ends at `block` is `done`, and its last stage is `failed`. |
+| `active_stage` | The id of the stage that runs or waits; empty before the first stage and after the end. |
+| `iteration`, `max_revisions` | How many times the run went back to a stage, and the limit. |
+| `cost_usd`, `elapsed_ms` | The cost with the stage runs, and the time from the start. |
+| `stages` | `id`, `kind`, `state` (`pending`, `running`, `waiting`, `done`, `failed`, `cancelled`), `role`, `run_id?` (its last run), `elapsed_ms?`. |
+| `edges` | `from`, `to`, `label`. |
+| `pending_gate?` | The open question: `stage_id`, `question`, `options`. |
+
+The compiled code of a run holds its `.zon` source, so the graph is that of the run, not that of the file now.
+`stages` and `edges` are empty, and the host does not know which answer approves a gate, when the code has no source:
+a Lua workflow, a run from a version before this one, or a source that together with its code is larger than 64 KiB.
+The host also does not know the answer when a `script` or `loop` asks the question, or when two gates that accept
+different answers can ask it.
+
 ## Events
 
 Every event is the notification `event` with these params, in this order:
@@ -540,7 +608,7 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `x-ymir/grammar.progress` | no | XGrammarProgressData: `id`, `state` (`running`, `installed`, `failed`), `note` (why it failed) of one grammar of an `x-ymir/grammars/install` |
 | `x-ymir/grammars.installed` | no | XGrammarsInstalledData: `installed` (ids), `failed` (`id`, `note` each) at the end of an `x-ymir/grammars/install` |
 
-The `x-ymir/backlog/*` methods, `x-ymir/files/find`, `x-ymir/fs/exists`,
+The `workflow/*` methods, the `x-ymir/backlog/*` methods, `x-ymir/files/find`, `x-ymir/fs/exists`,
 `x-ymir/backlog.changed`, the `x-ymir/grammars/*` methods, `x-ymir/grammar.progress`,
 `x-ymir/grammars.installed`, `x-ymir/session/trash`,
 `x-ymir/session/untrash`, `x-ymir/sessions/find`, `x-ymir/sessions/open`, `x-ymir/host/summary`, `x-ymir/host/shutdown`, `x-ymir/subagents/cleanup` and
