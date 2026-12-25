@@ -2738,7 +2738,8 @@ test "subagents tools: query reads malformed report JSON as null and marks a cut
     try rig.db.exec(
         \\WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 2100)
         \\INSERT INTO run(id,parent,name,state,created,data,session,plan,step)
-        \\ SELECT 'yw_' || n, 'sup:s1', 'build', 'done', n, '{}', 's1', '1', 1 FROM c;
+        \\ SELECT 'yw_' || n, 'sup:s1', CASE WHEN n = 2100 THEN 'rows' ELSE 'build' END,
+        \\   'done', n, CASE WHEN n = 2099 THEN '{not json' ELSE '{}' END, 's1', '1', 1 FROM c;
         \\INSERT INTO run_result(run,at,data) VALUES ('yw_1',9,'{"status":"pass"}'),
         \\ ('yw_2',10,'{not json')
     );
@@ -2754,19 +2755,23 @@ test "subagents tools: query reads malformed report JSON as null and marks a cut
             "local a = db{from='runs'}:rename{id='run'}:left_join(per, {on='run'})" ++
             ":agg({n='count'}) " ++
             "local enc = json.encode(a) " ++
-            "local g = db{from='runs'}:group_by('state') " ++
-            "local g_ok = g.more == nil and " ++
+            "local g = db{from='runs'}:group_by('name') " ++
+            "local g_ok = g.more == nil and g.rows ~= nil and " ++
             "g:entries():every(function(e) return #e.value > 0 end) " ++
+            "local ch = db{from='runs'}:chunk(2) " ++
+            "local ch_ok = ch.more == nil and #ch > 0 and #ch[1] == 2 " ++
             "local r1 = db{from='runs'}:rename{id='run'}:first() " ++
+            "local roles = db{from='runs'}:select{'id','role'}:limit(3) " ++
             "text(a.rows[1].n .. ' ' .. (a.more and 'more' or 'all') .. ' ' .. " ++
             "(#enc > 0 and 'json' or 'bad') .. ' ' .. (g_ok and 'g_ok' or 'g_bad') .. ' ' .. " ++
-            "(r1.more == nil and 'r_ok' or 'r_bad'))",
+            "(ch_ok and 'ch_ok' or 'ch_bad') .. ' ' .. " ++
+            "(r1.more == nil and 'r_ok' or 'r_bad') .. ' ' .. (#roles == 3 and 'rl_ok' or 'bad'))",
     );
     errdefer std.debug.print("{s}\n", .{joined.text});
     try testing.expect(!joined.failed);
-    // The rig reads at most one page of runs: the totals over the cut input say `more`,
-    // json.encode succeeds, group_by maps are unpolluted, and :first() rows stay clean.
-    try testing.expect(std.mem.find(u8, joined.text, " more json g_ok r_ok") != null);
+    // Cut db input wraps row arrays as Collection(more=true) so json.encode succeeds, while
+    // group_by maps (even with key "rows"), chunk arrays, and :first() rows stay unpolluted.
+    try testing.expect(std.mem.find(u8, joined.text, " more json g_ok ch_ok r_ok rl_ok") != null);
 }
 
 /// A query script, the text its result holds, and whether it fails.

@@ -1167,8 +1167,14 @@ const Reference = struct {
         const base = try arena.print("{s}.\"{s}\"", .{
             ref.alias, column.column orelse @tagName(column.name),
         });
-        const value = if (ref.owner == .runs and (column.name == .agent or column.name == .role))
-            try arena.print(
+        const is_run_actor = ref.owner == .runs and
+            (column.name == .agent or column.name == .role);
+        const value = if (is_run_actor) blk: {
+            const safe = try arena.print(
+                "CASE WHEN json_valid({s}) THEN {s} END",
+                .{ base, base },
+            );
+            break :blk try arena.print(
                 "CASE WHEN json_extract({s}, '$.agent') IN ('reviewer', 'consultant') " ++
                     "THEN json_extract({s}, '$.agent') " ++
                     "WHEN COALESCE(json_extract({s}, '$.role'), 'subagent') " ++
@@ -1176,9 +1182,9 @@ const Reference = struct {
                     "AND json_extract({s}, '$.agent') IS NOT NULL THEN " ++
                     "json_extract({s}, '$.agent') " ++
                     "ELSE COALESCE(json_extract({s}, '$.role'), 'subagent') END",
-                .{ base, base, base, base, base, base },
-            )
-        else if (ref.owner == .lessons and column.name == .text)
+                .{ safe, safe, safe, safe, safe, safe },
+            );
+        } else if (ref.owner == .lessons and column.name == .text)
             try arena.print(
                 "(COALESCE({s}.\"topic\", '') || ' ' || COALESCE({s}.\"title\", '') || ' ' || " ++
                     "COALESCE({s}.\"symptom\", '') || ' ' || " ++
@@ -2867,7 +2873,10 @@ fn read(
         return err;
     };
     defer statement.finalize();
-    try bind(statement, builder.args.items);
+    bind(statement, builder.args.items) catch |err| {
+        note_sql_error(builder, db, err);
+        return err;
+    };
     var opts = builder.render_opts;
     if (builder.issues.items.len > 0) {
         opts.partial = true;
@@ -2895,9 +2904,15 @@ fn note_sql_error(builder: *Builder, db: sqlite.Db, err: ReadError) void {
 }
 
 fn read_sql(db: sqlite.Db, builder: *Builder, sql: []const u8, limit: u32) ReadError!Result {
-    var statement = try db.prepare(sql);
+    var statement = db.prepare(sql) catch |err| {
+        note_sql_error(builder, db, err);
+        return err;
+    };
     defer statement.finalize();
-    try bind(statement, builder.args.items);
+    bind(statement, builder.args.items) catch |err| {
+        note_sql_error(builder, db, err);
+        return err;
+    };
     var opts = builder.render_opts;
     if (builder.issues.items.len > 0) {
         opts.partial = true;
@@ -2912,7 +2927,10 @@ fn read_sql(db: sqlite.Db, builder: *Builder, sql: []const u8, limit: u32) ReadE
         builder.from,
         builder.source,
         opts,
-    );
+    ) catch |err| {
+        note_sql_error(builder, db, err);
+        return err;
+    };
 }
 
 fn run_projects(
@@ -4756,7 +4774,9 @@ const GOOD = [_]Good{
     .{
         .request = "{\"from\":\"runs\",\"where\":{\"state\":\"done\",\"plan\":896}," ++
             "\"select\":[\"id\",\"cost\"],\"order\":\"-created\",\"limit\":2}",
-        .sql = "SELECT t.\"id\" AS \"id\", json_extract(t.\"data\", '$.cost') AS \"cost\" " ++
+        .sql = "SELECT t.\"id\" AS \"id\", " ++
+            "json_extract(CASE WHEN json_valid(t.\"data\") THEN t.\"data\" END, '$.cost') " ++
+            "AS \"cost\" " ++
             "FROM main.\"run\" AS t WHERE <scope> AND CAST(t.\"plan\" AS INTEGER) = ? " ++
             "AND t.\"state\" = ? ORDER BY t.\"created\" DESC LIMIT ?",
         .args = &.{ .{ .int = 896 }, .{ .text = "done" }, .{ .int = 3 } },
@@ -4810,7 +4830,8 @@ const GOOD = [_]Good{
         .request = "{\"from\":\"runs\",\"select\":\"id\",\"where\":{\"cost\":{\"gt\":1}}," ++
             "\"order\":\"id\"}",
         .sql = "SELECT t.\"id\" AS \"id\" FROM main.\"run\" AS t WHERE <scope> " ++
-            "AND json_extract(t.\"data\", '$.cost') > ? ORDER BY t.\"id\" LIMIT ?",
+            "AND json_extract(CASE WHEN json_valid(t.\"data\") THEN t.\"data\" END, '$.cost') " ++
+            "> ? ORDER BY t.\"id\" LIMIT ?",
         .args = &.{ .{ .int = 1 }, .{ .int = 21 } },
     },
     // 9. An integer-coded field: its names in and out.

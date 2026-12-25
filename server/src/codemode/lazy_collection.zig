@@ -1591,13 +1591,22 @@ pub const Store = struct {
             target.sink == null and cur.kind == .table and !value.is_soft_error(&ev.o, cur))
         {
             const meta = ev.o.tables.items(.meta)[@backingInt(cur.u.t)];
-            if (meta == .object and value.raw_get_str(&ev.o, cur.u.t, "rows").kind == .table) {
+            if (meta == .text and value.raw_get_str(&ev.o, cur.u.t, "rows").kind == .table) {
                 try value.raw_set_str(&ev.o, ev.arena, cur.u.t, "more", value.TRUE);
             } else if (meta == .array) {
-                const last_method = target.post_steps[target.post_steps.len - 1].method;
+                var is_row_chain = true;
+                for (target.post_steps) |st| switch (st.method) {
+                    .pluck, .chunk, .zip, .group_by, .index_by, .partition, .stats => {
+                        is_row_chain = false;
+                    },
+                    .map, .flat_map => is_row_chain = true,
+                    else => {},
+                };
                 const first_v = value.raw_get(&ev.o, cur.u.t, value.int_value(1));
-                const is_row_list = last_method != .pluck and
-                    (value.raw_len(&ev.o, cur.u.t) == 0 or first_v.kind == .table);
+                const first_is_row = first_v.kind == .table and
+                    ev.o.tables.items(.meta)[@backingInt(first_v.u.t)] != .array;
+                const is_row_list = is_row_chain and
+                    (value.raw_len(&ev.o, cur.u.t) == 0 or first_is_row);
                 if (is_row_list) {
                     cur = try wrap_sql_rows_as_collection(
                         ev,
