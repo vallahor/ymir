@@ -307,7 +307,57 @@ fn compile_at(
     }
 
     const lua_code = try compile_spec(gpa, spec, callbacks_lua);
-    return .{ .ok = lua_code };
+    return .{ .ok = try with_source(gpa, lua_code, source) };
+}
+
+/// Starts the last line of compiled code: a Lua comment with the hash of the code before it and
+/// the `.zon` source as a JSON string.
+const SOURCE_MARK = "-- ymir .zon source: ";
+const HASH_DIGITS = 16;
+
+/// Adds `source` to its compiled `code`, which it takes. A run keeps only the code, so the code
+/// tells the stages of the run also after its file changed. Code that would pass the limit of a
+/// run row stays without a source.
+fn with_source(gpa: Allocator, code: []u8, source: []const u8) error{OutOfMemory}![]u8 {
+    errdefer gpa.free(code);
+    const text = try std.json.Stringify.valueAlloc(gpa, source, .{});
+    defer gpa.free(text);
+    const hash = std.hash.Wyhash.hash(0, code);
+    const out = try gpa.print("{s}" ++ SOURCE_MARK ++ "{x:0>16} {s}\n", .{ code, hash, text });
+    if (out.len > run_module.WORKFLOW_CODE_MAX) {
+        gpa.free(out);
+        return code;
+    }
+    gpa.free(code);
+    return out;
+}
+
+pub const Definition = struct { spec: WorkflowSpec, source: []const u8 };
+
+/// The definition that `code` was compiled from; null: the code has none, or changed after.
+pub fn definition_of(arena: Allocator, code: []const u8) error{OutOfMemory}!?Definition {
+    const body = std.mem.trimEnd(u8, code, "\n");
+    const start = if (std.mem.findScalarLast(u8, body, '\n')) |at| at + 1 else 0;
+    const line = std.mem.cutPrefix(u8, body[start..], SOURCE_MARK) orelse return null;
+    if (line.len <= HASH_DIGITS) return null;
+    const hash = std.fmt.parseInt(u64, line[0..HASH_DIGITS], 16) catch return null;
+    if (hash != std.hash.Wyhash.hash(0, code[0..start])) return null;
+    const source = std.json.parseFromSliceLeaky(
+        []const u8,
+        arena,
+        line[HASH_DIGITS..],
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const spec = switch (try parse_spec(arena, arena, source, "workflow.zon")) {
+        .ok => |spec| spec,
+        .invalid => return null,
+    };
+    var place: Place = .{};
+    if (try validate_spec(arena, spec, &place) != null) return null;
+    return .{ .spec = spec, .source = source };
 }
 
 /// Parses and validates a `.zon` workflow and returns its discovery metadata (no Lua codegen).
@@ -2453,6 +2503,80 @@ test "zon_workflow: parses and compiles code-check-review loop into valid Lua" {
             std.debug.print("unexpected invalid: {s}\n", .{msg});
             return error.TestUnexpectedResult;
         },
+    }
+}
+
+test "zon_workflow: compiled code keeps its source, and changed code has none" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source =
+        \\.{
+        \\    // A comment with "quotes" and ]] stays.
+        \\    .stages = .{.{ .id = "ask", .kind = .gate, .question = "Ship \"it\"?" }},
+        \\}
+        \\
+    ;
+    const code = (try parse_and_compile(arena, source, "ask.zon")).ok;
+    const found = (try definition_of(arena, code)) orelse return error.NoDefinition;
+    try testing.expectEqualStrings(source, found.source);
+    try testing.expectEqualStrings("ask", found.spec.stages[0].id);
+
+    try testing.expectEqual(null, try definition_of(arena, ""));
+    try testing.expectEqual(null, try definition_of(arena, "return 1"));
+    const changed = try arena.print("local x = 1\n{s}", .{code});
+    try testing.expectEqual(null, try definition_of(arena, changed));
+    // A hash that is right does not make a source without stages valid.
+    const empty = try with_source(arena, try arena.dupe(u8, "return 1\n"), ".{ .stages = .{} }");
+    try testing.expectEqual(null, try definition_of(arena, empty));
+
+    const large = try arena.alloc(u8, run_module.WORKFLOW_CODE_MAX);
+    @memset(large, ' ');
+    try testing.expectEqual(large.ptr, (try with_source(arena, large, source)).ptr);
+}
+
+test "zon_workflow: a fault of the validation has the place of its field or of its item" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { source: []const u8, line: u32, col: u32, field: []const u8 };
+    for ([_]Case{
+        // The second stage has the field.
+        .{ .line = 5, .col = 56, .field = "on_ok", .source =
+        \\.{
+        \\    .inputs = .{.{ .name = "on_ok" }},
+        \\    .stages = .{
+        \\        .{ .id = "a", .kind = .gate, .question = "?", .on_ok = "b" },
+        \\        .{ .id = "b", .question = "?", .kind = .gate, .on_ok = "none" },
+        \\    },
+        \\}
+        },
+        // The second stage does not have the field.
+        .{ .line = 4, .col = 10, .field = "question", .source =
+        \\.{
+        \\    .stages = .{
+        \\        .{ .id = "a", .kind = .gate, .question = "?", .options = .{ "x", "y" } },
+        \\        .{ .id = "b", .kind = .gate },
+        \\    },
+        \\}
+        },
+        // The second input, after a list of the same shape.
+        .{ .line = 4, .col = 31, .field = "name", .source =
+        \\.{
+        \\    .stages = .{.{ .id = "name", .kind = .gate, .question = "?" }},
+        \\    .inputs = .{ .{ .name = "ok" },
+        \\        .{ .required = true, .name = "not ok" } },
+        \\}
+        },
+        // A field of the root.
+        .{ .line = 1, .col = 5, .field = "stages", .source = ".{ .stages = .{} }" },
+    }) |case| {
+        const faults = (try check_source(arena, case.source, "bad.zon", null)).invalid;
+        errdefer std.debug.print("{s}: {s}\n", .{ case.field, faults[0].message });
+        try testing.expectEqual(1, faults.len);
+        try testing.expectEqualStrings(case.field, faults[0].field);
+        try testing.expectEqual(case.line, faults[0].line);
+        try testing.expectEqual(case.col, faults[0].col);
     }
 }
 

@@ -1648,7 +1648,7 @@ pub const WorkflowGetParams = struct {
 
 pub const WorkflowGetResult = struct {
     name: []const u8 = "",
-    /// Null: a run whose definition is in no tier now.
+    /// Null: a run that started from an inline source.
     tier: ?WorkflowTier = null,
     format: WorkflowFormat = .zon,
     path: []const u8 = "",
@@ -1697,8 +1697,6 @@ pub const WorkflowContextRef = struct {
 
 /// Exactly one of `name` and `source` (an inline `.zon`).
 pub const WorkflowStartParams = struct {
-    project: ?[]const u8 = null,
-    root: ?[]const u8 = null,
     /// The session that owns the run and gets its mail.
     session: []const u8,
     name: []const u8 = "",

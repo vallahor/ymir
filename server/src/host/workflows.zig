@@ -21,6 +21,7 @@ const Scheduler = @import("../subagent/scheduler.zig");
 const subagent_name = @import("../subagent/subagent_name.zig");
 const subagents = @import("subagents.zig");
 const workflow_context = @import("../subagent/workflow_context.zig");
+const zon_workflow = @import("../workflow/zon_workflow.zig");
 
 const Host = host.Host;
 const Run = run_module.Run;
@@ -32,6 +33,56 @@ const Refusal = struct {
 };
 
 const Failure = subagents.StartError || journal.Error || db_module.Error;
+
+/// The parsed definitions of the runs that changed last, so that an update of a run does not parse
+/// its source again. The key is the code of the run: a patch gives another key.
+pub const Definitions = struct {
+    slots: [SLOTS]Slot = @splat(.{}),
+    /// The slot that the next new code replaces.
+    next: u32 = 0,
+
+    const SLOTS = 8;
+    const Slot = struct {
+        /// Null: the slot is free.
+        memory: ?std.heap.ArenaAllocator = null,
+        code_len: u32 = 0,
+        code_hash: u64 = 0,
+        definition: ?zon_workflow.Definition = null,
+    };
+
+    /// The definition of `code`; null: it has none. It is good until the next call.
+    fn of(
+        definitions: *Definitions,
+        gpa: Allocator,
+        code: []const u8,
+    ) error{OutOfMemory}!?*const zon_workflow.Definition {
+        const hash = std.hash.Wyhash.hash(0, code);
+        const slot = for (&definitions.slots) |*slot| {
+            if (slot.memory != null and slot.code_len == code.len and slot.code_hash == hash)
+                break slot;
+        } else new: {
+            var memory: std.heap.ArenaAllocator = .init(gpa);
+            errdefer memory.deinit();
+            const definition = try zon_workflow.definition_of(memory.allocator(), code);
+            const slot = &definitions.slots[definitions.next];
+            definitions.next = (definitions.next + 1) % SLOTS;
+            if (slot.memory) |*old| old.deinit();
+            slot.* = .{
+                .memory = memory,
+                .code_len = @intCast(code.len),
+                .code_hash = hash,
+                .definition = definition,
+            };
+            break :new slot;
+        };
+        return if (slot.definition) |*definition| definition else null;
+    }
+
+    pub fn deinit(definitions: *Definitions) void {
+        for (&definitions.slots) |*slot| if (slot.memory) |*memory| memory.deinit();
+        definitions.* = undefined;
+    }
+};
 
 /// Answers one `workflow/*` request.
 pub fn serve(
@@ -50,9 +101,12 @@ pub fn serve(
         .@"workflow/start" => serve_start(h, ref, id, raw),
         .@"workflow/control" => serve_control(h, ref, id, raw),
     };
-    const refused = done catch |err| {
-        std.log.warn("workflows: {t} failed: {t}", .{ method, err });
-        return host.reply_error(h, ref, id, .internal, "the workflow request failed");
+    const refused = done catch |err| switch (err) {
+        error.CleanupBusy => Refusal{ .text = Scheduler.CLEANUP_BUSY },
+        else => {
+            std.log.warn("workflows: {t} failed: {t}", .{ method, err });
+            return host.reply_error(h, ref, id, .internal, "the workflow request failed");
+        },
     };
     if (refused) |why| host.reply_error(h, ref, id, why.kind, why.text);
 }
@@ -104,12 +158,20 @@ fn serve_get(
         const project = &h.subagents[found.project];
         const run = project.scheduler.actor.get(found.index);
         if (run.role != .workflow) return NOT_A_WORKFLOW;
-        const definition = try library.definition_of(arena, h.io, h.config.home, run);
-        var result: protocol.WorkflowGetResult = if (definition) |*source|
-            try get_result(arena, source)
-        else
-            .{ .name = run.workflow_name, .path = run.workflow_path };
-        result.snapshot = try snapshot_with(arena, project, run, definition);
+        const definition = try project.definitions.of(h.gpa, run.workflow_code);
+        const snapshot = try snapshot_with(arena, project, run, definition);
+        var result: protocol.WorkflowGetResult = .{
+            .name = snapshot.workflow_name,
+            .snapshot = snapshot,
+        };
+        if (library.Place.of(run.workflow_path)) |place| {
+            result.tier = place.tier;
+            result.path = place.path;
+        }
+        if (definition) |found_definition| {
+            result.source = found_definition.source;
+            result.graph = try graph.graph_of(arena, &found_definition.spec);
+        }
         gui_ops.reply_json(protocol.WorkflowGetResult, h, ref, id, result);
         return null;
     }
@@ -200,12 +262,15 @@ fn serve_start(h: *Host, ref: host.Ref, id: []const u8, raw: []const u8) Failure
     const roots: library.Roots = .{ .project = root, .home = h.config.home };
 
     const tier = params.tier orelse .project;
-    const source: library.Source = if (params.source.len > 0) .{
-        .name = "",
-        .tier = tier,
-        .path = "",
-        .text = params.source,
-        .checked = try library.check(arena, h.io, roots, tier, .zon, params.source),
+    const source: library.Source = if (params.source.len > 0) inline_source: {
+        const checked = try library.check(arena, h.io, roots, tier, .zon, params.source);
+        break :inline_source .{
+            .name = if (checked == .zon) checked.zon.spec.name orelse "" else "",
+            .tier = tier,
+            .path = "",
+            .text = params.source,
+            .checked = checked,
+        };
     } else switch (try library.read(arena, h.io, roots, params.name, params.tier)) {
         .ok => |source| source,
         .not_found => return NO_WORKFLOW,
@@ -244,6 +309,7 @@ fn serve_start(h: *Host, ref: host.Ref, id: []const u8, raw: []const u8) Failure
         .task = if (task.len > 0) task else "workflow",
         .workflow_code = code,
         .workflow_path = if (source.path.len > 0) try source.run_path(arena) else "",
+        .workflow_name = source.name,
         .workflow_args = args_json,
         .workflow_context = context,
     };
@@ -403,10 +469,7 @@ fn serve_control(h: *Host, ref: host.Ref, id: []const u8, raw: []const u8) Failu
             break :paused if (why) |text| .{ .text = text } else null;
         },
         .@"resume" => resumed: {
-            const why = subagents.act(project, found.index, .@"resume") catch |err| switch (err) {
-                error.CleanupBusy => break :resumed .{ .text = Scheduler.CLEANUP_BUSY },
-                else => |failure| return failure,
-            };
+            const why = try subagents.act(project, found.index, .@"resume");
             held = scheduler.resume_waits(found.index);
             break :resumed if (why) |text| .{ .text = text } else null;
         },
@@ -516,28 +579,32 @@ fn answer_gate(
     const arena = h.arena.allocator();
     const run = project.scheduler.actor.get(index);
     if (!run.state.live()) return .{ .text = "the workflow ended" };
-    const steps = try journal_of(arena, project.db, run.id);
+    const steps = try journal_of(arena, project, run.id);
     const gate = (try graph.open_gate(arena, steps)) orelse
         return .{ .text = "no gate waits for an answer" };
     if (try db_module.answer_of(project.db, gate.call_id) != null)
         return .{ .text = "the gate has an answer" };
-    const definition = try library.definition_of(arena, h.io, h.config.home, run);
-    const stage = if (definition) |*source|
-        try graph.active_stage(arena, &source.checked.zon.spec, steps)
+    const definition = try project.definitions.of(h.gpa, run.workflow_code);
+    const asked: ?zon_workflow.StageSpec = if (definition) |found|
+        try graph.gate_stage(arena, &found.spec, steps, &gate)
     else
         null;
-    const accepted = graph.gate_answer(.approve, stage, gate.options);
-    // Without the definition, the text that the gate accepts is not known: the note decides.
-    if (stage != null and note.len > 0) switch (answer) {
-        .approve => if (!std.mem.eql(u8, note, accepted)) return invalid(
-            try arena.print("note: this gate accepts only \"{s}\"", .{accepted}),
-        ),
-        .reject => if (std.mem.eql(u8, note, accepted)) return invalid(
-            try arena.print("note: \"{s}\" approves this gate", .{accepted}),
-        ),
-    };
-    const text = if (note.len > 0) note else graph.gate_answer(answer, stage, gate.options);
-    assert(text.len > 0);
+    const text = if (asked) |*stage| known: {
+        const accepted = graph.gate_answer(.approve, stage);
+        if (note.len > 0 and graph.approves(stage, note) != (answer == .approve))
+            return invalid(switch (answer) {
+                .approve => try arena.print(
+                    "note: this gate accepts only \"{s}\"",
+                    .{accepted},
+                ),
+                .reject => try arena.print("note: \"{s}\" approves this gate", .{note}),
+            });
+        break :known if (note.len > 0) note else graph.gate_answer(answer, stage);
+    } else note;
+    // Which answer approves is not known, or it is the empty text, which no reply can have.
+    if (text.len == 0) return invalid(
+        "note: give the answer as the note; the workflow does not tell which answer this is",
+    );
     _ = try db_module.mail_send(project.db, .{
         .event_kind = .reply,
         .sender = run.parent,
@@ -551,10 +618,17 @@ fn answer_gate(
     return null;
 }
 
-/// The steps of a run; none before the first workflow of the project makes the table.
-fn journal_of(arena: Allocator, db: db_module.Db, run_id: []const u8) Failure![]journal.Step {
-    try journal.ensure(db);
-    return journal.journal_load(db, arena, run_id);
+/// The steps of a run. The first read of an open project makes the tables.
+fn journal_of(
+    arena: Allocator,
+    project: *subagents.Project,
+    run_id: []const u8,
+) Failure![]journal.Step {
+    if (!project.journal_ready) {
+        try journal.ensure(project.db);
+        project.journal_ready = true;
+    }
+    return journal.journal_read(project.db, arena, run_id);
 }
 
 /// The live graph of a workflow run; its texts live in `arena` or in `run`.
@@ -563,8 +637,7 @@ pub fn snapshot_of(
     project: *subagents.Project,
     run: *const Run,
 ) Failure!protocol.WorkflowGraphSnapshot {
-    const h = project.h;
-    const definition = try library.definition_of(arena, h.io, h.config.home, run);
+    const definition = try project.definitions.of(project.h.gpa, run.workflow_code);
     return snapshot_with(arena, project, run, definition);
 }
 
@@ -572,10 +645,10 @@ fn snapshot_with(
     arena: Allocator,
     project: *subagents.Project,
     run: *const Run,
-    definition: ?library.Source,
+    definition: ?*const zon_workflow.Definition,
 ) Failure!protocol.WorkflowGraphSnapshot {
     assert(run.role == .workflow);
-    const steps = try journal_of(arena, project.db, run.id);
+    const steps = try journal_of(arena, project, run.id);
     const usage: run_module.Usage = if (project.scheduler.actor.find(run.id)) |index|
         project.scheduler.actor.subtree_usage(index)
     else
@@ -584,13 +657,44 @@ fn snapshot_with(
     const cost = @max(usage.cost, usage.cost_estimate orelse 0);
     var snapshot = try graph.snapshot(
         arena,
-        if (definition) |*source| &source.checked.zon.spec else null,
+        if (definition) |found| &found.spec else null,
         run,
         steps,
         cost,
         project.scheduler.clock.wall_ms(),
     );
-    if (snapshot.workflow_name.len == 0)
-        snapshot.workflow_name = if (definition) |source| source.name else run.name;
+    if (snapshot.workflow_name.len == 0) snapshot.workflow_name = run.name;
     return snapshot;
+}
+
+test "workflow definitions: the same code is parsed once, and old code gives its slot back" {
+    const testing = std.testing;
+    var definitions: Definitions = .{};
+    defer definitions.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var codes: [Definitions.SLOTS + 1][]const u8 = undefined;
+    for (&codes, 0..) |*code, i| {
+        const source = try arena.print(
+            ".{{ .stages = .{{.{{ .id = \"s{d}\", .kind = .gate, .question = \"?\" }}}} }}",
+            .{i},
+        );
+        code.* = (try zon_workflow.parse_and_compile(arena, source, "ask.zon")).ok;
+    }
+    const first = (try definitions.of(testing.allocator, codes[0])) orelse
+        return error.NoDefinition;
+    try testing.expectEqual(first, try definitions.of(testing.allocator, codes[0]));
+    for (codes, 0..) |code, i| {
+        const found = (try definitions.of(testing.allocator, code)) orelse
+            return error.NoDefinition;
+        try testing.expectEqualStrings(
+            try arena.print("s{d}", .{i}),
+            found.spec.stages[0].id,
+        );
+    }
+    const again = (try definitions.of(testing.allocator, codes[0])) orelse
+        return error.NoDefinition;
+    try testing.expectEqualStrings("s0", again.spec.stages[0].id);
+    try testing.expectEqual(null, try definitions.of(testing.allocator, "return 1"));
 }

@@ -143,6 +143,9 @@ pub const Project = struct {
     /// Global ymir.db opened read-only for `db_pricer`; null when absent.
     ymir_db: ?db_module.Db = null,
     db_pricer: prices.DbPricer = undefined,
+    /// The workflow journal has its tables in `db`.
+    journal_ready: bool = false,
+    definitions: workflows.Definitions = .{},
     /// The held mail of its sessions, as the clients that listed them know it.
     held: inbox.Counts = .empty,
     /// Asynchronous remote target dispatcher for workflow stages (`WorkflowHooks.dispatch_remote`).
@@ -508,6 +511,7 @@ fn close(h: *Host, project: *Project) void {
     project.prep.deinit();
     project.cleaner.deinit();
     inbox.clear(h.gpa, &project.held);
+    project.definitions.deinit();
     project.db.close();
     project.* = .{};
 }
@@ -987,7 +991,7 @@ fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) voi
     else
         null;
     if (run.role == .workflow) {
-        if (workflow == null) workflow = .{};
+        if (workflow == null) workflow = .{ .name = run.name };
         workflow.?.graph = workflows.snapshot_of(arena, project, run) catch |err| none: {
             std.log.warn("subagents: the graph of {s} was not read: {t}", .{ run.id, err });
             break :none null;

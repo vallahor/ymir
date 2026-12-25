@@ -340,7 +340,7 @@ Notes on the served methods:
   number `n`), `verb` (the step verb enum name), `state` (`pending`, `running`, `done`, `failed`),
   and `reason`: the failure error text or cause when `state` is `failed`, otherwise one line about the
   last ended `check` step when it failed or was skipped, else empty. `graph?` is the
-  [WorkflowGraphSnapshot](#workflow-graphs) of the run.
+  [WorkflowGraphSnapshot](#workflow-graphs) of the run, only in `subagent.updated`.
 - Tool call items (`item.started`, `item.completed` and snapshot `items`) include `started_ms`, `ended_ms`,
   `duration_ms` and `tool_verb` when known. Compaction items carry `tokens_before`, `tokens_after` and
   `x-ymir/reduction_kind` (`history_summary` or `tool_results`).
@@ -513,8 +513,9 @@ A workflow file is in one of three tiers (`tier`): `project` (`.ymir/workflows/`
   tier), `description`, `when`, `tags`, `inputs` (`name`, `description`, `required`, `default`), `stages_summary`
   and `parse_error`. A file that cannot start keeps its row, and `parse_error` says why.
 - `workflow/get` gives the source, its graph and its `diagnostics`. Without `tier` it gives the file that wins. With
-  `run_id` in the place of `name` it gives the definition of that run and its `snapshot`. A Lua workflow has no
-  `graph`; a run whose definition is in no tier now has no `source`, and `tier` is null.
+  `run_id` in the place of `name` it gives the definition of that run and its `snapshot`: the source that the run
+  started from or that the last `patch` gave, also when the file changed since. `tier` is null for a run of an inline
+  source. A Lua workflow has no `graph`, and a run of one has no `source`.
 - `workflow/validate` checks a `.zon` source and starts nothing. `ok` false gives `diagnostics` (`line` and `col`
   from 1, `field`, `message`; `line` 0: no known place). `tier` names the folder of the source's `callbacks` file.
 - `workflow/save` checks the source, then writes `NAME.zon` in the `project` or `user` tier. A source with faults
@@ -531,9 +532,9 @@ A workflow file is in one of three tiers (`tier`): `project` (`.ymir/workflows/`
   | `pause` | Pauses the run. `held` true: the pause takes effect at the end of the turn. |
   | `resume` | Continues a paused or ended run. `held` true: a hold keeps it. |
   | `cancel` | Ends the run and its stage runs. |
-  | `patch` | Replaces the source by `code` (`format`: `zon` or `lua`) and continues the run. |
+  | `patch` | Replaces the source by `code` (`format`: `zon` or `lua`) and continues the run. The steps that ran, and the open question, must stay the same. |
   | `cleanup` | Removes the worktrees of the stage runs of an ended run. An error names each tree that stays. |
-  | `approve_gate`, `reject_gate` | Answers the open gate. `note` is the text; without it, the approve option of the gate, or its first other option. |
+  | `approve_gate`, `reject_gate` | Answers the open gate with an answer that it accepts, or with its first other option. `note` is the text of the answer; a `note` that does the opposite of the action is refused. When the host does not know which answer approves (see the last paragraph of this section), `note` is necessary and goes to the run as it is. |
 
   An action that the state of the run does not permit gives `conflict` with the reason.
 
@@ -542,8 +543,9 @@ The graph (`graph`) has `entry`, `max_revisions`, `inputs`, `stages` and `edges`
 `question`, `options` and `branches`. An edge has `from`, `to` (a stage id, `done` or `block`) and `label` (`ok` or
 `fail`).
 
-WorkflowGraphSnapshot is the live graph of one run. It is `workflow.graph` in the records of `subagents/list`, of
-`subagent.updated` and of a snapshot, and `snapshot` in the result of `workflow/get`:
+WorkflowGraphSnapshot is the live graph of one run. It is `workflow.graph` in the data of `subagent.updated`, and
+`snapshot` in the result of `workflow/get`. The records of `subagents/list` and of a session snapshot do not have it:
+a client that connects reads it with `workflow/get` and the `run_id`.
 
 | Field | Meaning |
 |---|---|
@@ -556,7 +558,11 @@ WorkflowGraphSnapshot is the live graph of one run. It is `workflow.graph` in th
 | `edges` | `from`, `to`, `label`. |
 | `pending_gate?` | The open question: `stage_id`, `question`, `options`. |
 
-`stages` and `edges` are empty for a Lua workflow and for an inline `.zon`: the host has no definition of them.
+The compiled code of a run holds its `.zon` source, so the graph is that of the run, not that of the file now.
+`stages` and `edges` are empty, and the host does not know which answer approves a gate, when the code has no source:
+a Lua workflow, a run from a version before this one, or a source that together with its code is larger than 64 KiB.
+The host also does not know the answer when a `script` or `loop` asks the question, or when two gates that accept
+different answers can ask it.
 
 ## Events
 

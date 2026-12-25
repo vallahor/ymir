@@ -13,9 +13,9 @@ const zon_workflow = @import("zon_workflow.zig");
 const StageSpec = zon_workflow.StageSpec;
 const WorkflowSpec = zon_workflow.WorkflowSpec;
 
-/// The answer that a gate without `approve` and `options` accepts.
-const APPROVE_DEFAULT = "approve";
-const REJECT_DEFAULT = "reject";
+/// The answers that a gate without `approve` and `options` accepts.
+const APPROVE_DEFAULTS = [_][]const u8{ "approve", "yes", "ok" };
+const REJECT_DEFAULTS = [_][]const u8{ "reject", "no" };
 
 /// The graph of a valid spec; its texts point into `spec`.
 pub fn graph_of(
@@ -130,23 +130,32 @@ pub fn open_gate(arena: Allocator, steps: []const journal.Step) error{OutOfMemor
 
 pub const GateAnswer = enum { approve, reject };
 
-/// The exact text that approves `stage`, or a text that rejects it. `stage` null: the run has
-/// no definition, and only the options of the question tell the answers.
-pub fn gate_answer(
-    answer: GateAnswer,
-    stage: ?StageSpec,
-    options: []const []const u8,
-) []const u8 {
-    const approve = approve: {
-        if (stage) |spec| if (spec.approve) |text| break :approve text;
-        break :approve if (options.len > 0) options[0] else APPROVE_DEFAULT;
-    };
-    return switch (answer) {
-        .approve => approve,
-        .reject => for (options) |option| {
-            if (!std.mem.eql(u8, option, approve)) break option;
-        } else REJECT_DEFAULT,
-    };
+/// True when the compiled gate of `stage` goes to its `on_ok` with the answer `text`.
+pub fn approves(stage: *const StageSpec, text: []const u8) bool {
+    assert(stage.kind == .gate);
+    if (accepted_text(stage)) |accepted| return std.mem.eql(u8, text, accepted);
+    return for (APPROVE_DEFAULTS) |word| {
+        if (std.mem.eql(u8, text, word)) break true;
+    } else false;
+}
+
+/// The one text that approves the gate `stage`; null: each of `APPROVE_DEFAULTS` does.
+fn accepted_text(stage: *const StageSpec) ?[]const u8 {
+    if (stage.approve) |approve| return approve;
+    return if (stage.options.len > 0) stage.options[0] else null;
+}
+
+/// A text that gives `answer` at the gate `stage`.
+pub fn gate_answer(answer: GateAnswer, stage: *const StageSpec) []const u8 {
+    switch (answer) {
+        .approve => return accepted_text(stage) orelse APPROVE_DEFAULTS[0],
+        .reject => {
+            for (stage.options) |option| if (!approves(stage, option)) return option;
+            // One gate accepts at most one of these words.
+            for (REJECT_DEFAULTS) |word| if (!approves(stage, word)) return word;
+            unreachable;
+        },
+    }
 }
 
 const Track = struct {
@@ -221,7 +230,7 @@ const Walk = struct {
 fn starts(stage: StageSpec, verb: journal.Verb, input: StepInput) bool {
     switch (stage.kind) {
         .check => return verb == .check,
-        .gate => return verb == .decide,
+        .gate => return verb == .decide and asks(&stage, input.question, input.options),
         .script => return false,
         .agent, .workflow, .loop => {
             if (stage.workflow) |name|
@@ -234,6 +243,19 @@ fn starts(stage: StageSpec, verb: journal.Verb, input: StepInput) bool {
             } else if (verb != .workflow and names_stage(input.name, branch.id)) return true;
         } else return false,
     }
+}
+
+/// True: the gate `stage` can ask this question. A template is compared up to its first `{`.
+fn asks(stage: *const StageSpec, question: []const u8, options: []const []const u8) bool {
+    assert(stage.kind == .gate);
+    const template = stage.question orelse return false;
+    if (std.mem.findScalar(u8, template, '{')) |end| {
+        if (!std.mem.startsWith(u8, question, template[0..end])) return false;
+    } else if (!std.mem.eql(u8, question, template)) return false;
+    if (stage.options.len != options.len) return false;
+    return for (stage.options, options) |option, asked| {
+        if (!std.mem.eql(u8, option, asked)) break false;
+    } else true;
 }
 
 /// The compiled code names a run `ID`, `ID · LABEL`, or `ID-N` in a loop.
@@ -309,14 +331,25 @@ pub fn snapshot(
     return out;
 }
 
-/// The stage that the run is in now; null: before the first stage.
-pub fn active_stage(
+/// The stage that asks `gate`, the open question of `steps`. Null: another part of the workflow
+/// asks it, or two gates that accept different answers can ask it, so which answer approves is not
+/// known.
+pub fn gate_stage(
     arena: Allocator,
     spec: *const WorkflowSpec,
     steps: []const journal.Step,
+    gate: *const OpenGate,
 ) error{OutOfMemory}!?StageSpec {
     const walk = try walk_of(arena, spec, steps);
-    return if (walk.active) |at| walk.stages[at] else null;
+    const stage = walk.stages[walk.active orelse return null];
+    if (stage.kind != .gate or !asks(&stage, gate.question, gate.options)) return null;
+    const accepted = accepted_text(&stage);
+    for (spec.stages) |*other| {
+        if (other.kind != .gate or !asks(other, gate.question, gate.options)) continue;
+        const text = accepted_text(other) orelse if (accepted == null) continue else return null;
+        if (!std.mem.eql(u8, text, accepted orelse return null)) return null;
+    }
+    return stage;
 }
 
 fn walk_of(
@@ -491,15 +524,59 @@ test "workflow snapshot follows a revision to the gate that waits" {
 }
 
 test "workflow gate answers are the texts that the compiled gate compares" {
-    const gate = TEST_SPEC.stages[2];
-    try testing.expectEqualStrings("ship", gate_answer(.approve, gate, gate.options));
-    try testing.expectEqualStrings("stop", gate_answer(.reject, gate, gate.options));
-    var named = gate;
-    named.approve = "stop";
-    try testing.expectEqualStrings("stop", gate_answer(.approve, named, gate.options));
-    try testing.expectEqualStrings("ship", gate_answer(.reject, named, gate.options));
-    try testing.expectEqualStrings("approve", gate_answer(.approve, null, &.{}));
-    try testing.expectEqualStrings("reject", gate_answer(.reject, null, &.{}));
+    var gate = TEST_SPEC.stages[2];
+    try testing.expectEqualStrings("ship", gate_answer(.approve, &gate));
+    try testing.expectEqualStrings("stop", gate_answer(.reject, &gate));
+    gate.approve = "stop";
+    try testing.expectEqualStrings("stop", gate_answer(.approve, &gate));
+    try testing.expectEqualStrings("ship", gate_answer(.reject, &gate));
+    gate.options = &.{};
+    gate.approve = "reject";
+    try testing.expectEqualStrings("no", gate_answer(.reject, &gate));
+    gate.approve = null;
+    try testing.expectEqualStrings("approve", gate_answer(.approve, &gate));
+    try testing.expectEqualStrings("reject", gate_answer(.reject, &gate));
+    try testing.expect(approves(&gate, "yes") and !approves(&gate, "Yes"));
+}
+
+test "workflow gate_stage names the gate by its question, and none when two gates differ" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const options: []const []const u8 = &.{ "yes", "no" };
+    var stages = [_]StageSpec{
+        .{ .id = "a", .kind = .gate, .question = "Go?", .options = options, .on_ok = "b" },
+        .{ .id = "b", .kind = .gate, .question = "Keep {task}?", .options = options },
+        .{
+            .id = "c",
+            .kind = .gate,
+            .question = "Drop {task}?",
+            .options = options,
+            .approve = "no",
+        },
+    };
+    stages[0].on_fail = "c";
+    const spec: WorkflowSpec = .{ .stages = &stages };
+    const first = "{\"question\":\"Go?\",\"options\":[\"yes\",\"no\"]}";
+    const drop = "{\"question\":\"Drop it?\",\"options\":[\"yes\",\"no\"]}";
+    const steps = [_]journal.Step{
+        test_step(1, .decide, .done, first, "41"),
+        test_step(2, .decide, .running, drop, "42"),
+    };
+    const gate = (try open_gate(arena, &steps)) orelse return error.NoGate;
+    const stage = (try gate_stage(arena, &spec, &steps, &gate)) orelse return error.NoStage;
+    try testing.expectEqualStrings("c", stage.id);
+    try testing.expectEqualStrings("yes", gate_answer(.reject, &stage));
+
+    // Both can ask it now, and they accept different answers.
+    stages[1].question = "{task}?";
+    try testing.expectEqual(null, try gate_stage(arena, &spec, &steps, &gate));
+    stages[1].approve = "no";
+    try testing.expect(try gate_stage(arena, &spec, &steps, &gate) != null);
+    // No gate of the definition asks it.
+    stages[1].question = "Keep?";
+    stages[2].question = "Drop?";
+    try testing.expectEqual(null, try gate_stage(arena, &spec, &steps, &gate));
 }
 
 test "workflow run names give the stage id" {

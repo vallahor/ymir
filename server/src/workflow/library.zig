@@ -20,6 +20,7 @@ const Tier = protocol.WorkflowTier;
 
 /// The start of the path of a bundled workflow in a run row.
 const BUNDLED_PREFIX = "bundled:";
+const HOME_PREFIX = "~/";
 const USER_PREFIX = project_workflows.USER_WORKFLOWS_DISPLAY_DIR ++ "/";
 const PROJECT_PREFIX = project_workflows.WORKFLOWS_REL_DIR ++ "/";
 const SOURCE_TOO_LARGE = std.fmt.comptimePrint(
@@ -61,7 +62,7 @@ pub const Source = struct {
     pub fn run_path(source: Source, arena: Allocator) error{OutOfMemory}![]const u8 {
         return switch (source.tier) {
             .project => source.path,
-            .user => arena.print("~/{s}", .{source.path}),
+            .user => arena.print(HOME_PREFIX ++ "{s}", .{source.path}),
             .bundled => arena.print(BUNDLED_PREFIX ++ "{s}", .{source.path}),
         };
     }
@@ -327,33 +328,22 @@ fn write_file(
     try write_target.write_atomic_in(io, dir, leaf, text);
 }
 
-/// The definition that `run` started from; null: the run is inline or Lua, or its file changed.
-pub fn definition_of(
-    arena: Allocator,
-    io: std.Io,
-    home: []const u8,
-    run: *const run_module.Run,
-) error{OutOfMemory}!?Source {
-    const path = run.workflow_path;
-    const tier: Tier, const file = if (std.mem.cutPrefix(u8, path, BUNDLED_PREFIX)) |file|
-        .{ .bundled, file }
-    else if (std.mem.cutPrefix(u8, path, USER_PREFIX)) |file|
-        .{ .user, file }
-    else if (std.mem.cutPrefix(u8, path, PROJECT_PREFIX)) |file|
-        .{ .project, file }
-    else
+/// The tier of the file that a run started from, and its path in that tier.
+pub const Place = struct {
+    tier: Tier,
+    path: []const u8,
+
+    /// Reads what `Source.run_path` wrote; null: the run started from an inline source.
+    pub fn of(run_path: []const u8) ?Place {
+        if (std.mem.cutPrefix(u8, run_path, BUNDLED_PREFIX)) |file|
+            return .{ .tier = .bundled, .path = file };
+        if (std.mem.startsWith(u8, run_path, USER_PREFIX))
+            return .{ .tier = .user, .path = run_path[HOME_PREFIX.len..] };
+        if (std.mem.startsWith(u8, run_path, PROJECT_PREFIX))
+            return .{ .tier = .project, .path = run_path };
         return null;
-    const name = std.mem.cutSuffix(u8, file, project_workflows.WORKFLOW_ZON_EXT) orelse return null;
-    const roots: Roots = .{ .project = run.cwd, .home = home };
-    const source = switch (try read(arena, io, roots, name, tier)) {
-        .ok => |source| source,
-        .not_found, .refused => return null,
-    };
-    return switch (source.checked) {
-        .zon => |zon| if (std.mem.eql(u8, zon.code, run.workflow_code)) source else null,
-        .lua, .faults => null,
-    };
-}
+    }
+};
 
 /// One line for each fault: `LINE:COL FIELD: MESSAGE`, with no empty part.
 pub fn faults_text(arena: Allocator, faults: []const Diagnostic) error{OutOfMemory}![]const u8 {
@@ -462,6 +452,25 @@ test "workflow library: save writes a file that read and the catalog give back" 
         try testing.expectEqual(null, entry.parse_error);
         break;
     } else return error.NotListed;
+}
+
+test "workflow library: the path of a run row gives the tier and the path back" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const path = PROJECT_PREFIX ++ "ship.zon";
+    for (std.enums.values(Tier)) |tier| {
+        const source: Source = .{
+            .name = "ship",
+            .tier = tier,
+            .path = path,
+            .checked = .{ .lua = "" },
+        };
+        const place = Place.of(try source.run_path(arena_state.allocator())) orelse
+            return error.NoPlace;
+        try testing.expectEqual(tier, place.tier);
+        try testing.expectEqualStrings(path, place.path);
+    }
+    try testing.expectEqual(null, Place.of(""));
 }
 
 test "workflow library: save refuses the bundled tier, unsafe names and a broken source" {

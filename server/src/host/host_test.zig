@@ -6061,6 +6061,31 @@ const WORKFLOW_SOURCE =
     \\
 ;
 
+/// Its gates accept an answer that is not their first option.
+const WORKFLOW_APPROVE_LAST =
+    \\.{
+    \\    .inputs = .{.{ .name = "task", .required = true }},
+    \\    .stages = .{
+    \\        .{
+    \\            .id = "first",
+    \\            .kind = .gate,
+    \\            .question = "Ship it now?",
+    \\            .options = .{ "stop", "ship" },
+    \\            .approve = "ship",
+    \\            .on_ok = "second",
+    \\        },
+    \\        .{
+    \\            .id = "second",
+    \\            .kind = .gate,
+    \\            .question = "Tell the users?",
+    \\            .options = .{ "no", "yes" },
+    \\            .approve = "yes",
+    \\        },
+    \\    },
+    \\}
+    \\
+;
+
 /// One client of a host that serves the `workflow/*` methods.
 const WorkflowClient = struct {
     line: LineIn,
@@ -6114,6 +6139,41 @@ const WorkflowClient = struct {
                 "{{\"run_id\":\"{s}\",\"action\":\"{t}\"}}",
                 .{ run_id, action },
             ),
+        );
+    }
+
+    /// Reads the snapshot of a run until it asks `question`.
+    fn wait_question(
+        client: *WorkflowClient,
+        run_id: []const u8,
+        question: []const u8,
+    ) !protocol.WorkflowGraphSnapshot {
+        const reads_max = 500;
+        for (0..reads_max) |_| {
+            const snapshot = try client.wait_state(run_id, .sleeping);
+            if (snapshot.pending_gate) |gate| {
+                if (std.mem.eql(u8, gate.question, question)) return snapshot;
+            }
+            try testing.io.sleep(.fromMilliseconds(10), .awake);
+        }
+        return error.OtherQuestion;
+    }
+
+    fn patch(
+        client: *WorkflowClient,
+        run_id: []const u8,
+        format: protocol.WorkflowFormat,
+        code: []const u8,
+    ) !void {
+        _ = try client.ok(
+            protocol.WorkflowControlResult,
+            .@"workflow/control",
+            try std.json.Stringify.valueAlloc(client.arena, .{
+                .run_id = run_id,
+                .action = "patch",
+                .format = @tagName(format),
+                .code = code,
+            }, .{}),
         );
     }
 
@@ -6364,7 +6424,94 @@ test "host workflow: the six methods list, check, save, start and control a work
     const blocked = try client.wait_state(rejected.run_id, .done);
     try testing.expectEqual(.failed, blocked.stages[0].state);
 
-    // An inline source starts too; cancel ends its run.
+    // An inline source has its stages, and the action decides on the answer, not the order of
+    // the options.
+    const approve_last = try std.json.Stringify.valueAlloc(arena, WORKFLOW_APPROVE_LAST, .{});
+    const stopped = try client.ok(
+        protocol.WorkflowStartResult,
+        .@"workflow/start",
+        try arena.print(
+            "{{\"session\":\"s_1\",\"source\":{s},\"args\":{{\"task\":\"wait\"}}}}",
+            .{approve_last},
+        ),
+    );
+    const first = try client.wait_question(stopped.run_id, "Ship it now?");
+    try testing.expectEqual(2, first.stages.len);
+    try testing.expectEqualStrings("first", first.pending_gate.?.stage_id);
+    _ = try client.control(stopped.run_id, .reject_gate);
+    const stop = try client.wait_state(stopped.run_id, .done);
+    try testing.expectEqual(.failed, stop.stages[0].state);
+    try testing.expectEqual(.pending, stop.stages[1].state);
+
+    // A run keeps its definition when its file changes, and gets a new one from a patch.
+    const ship_path = try paths.join(arena, .native, &.{ project_files, "ship.zon" });
+    try cwd.writeFile(io, .{ .sub_path = ship_path, .data = WORKFLOW_APPROVE_LAST });
+    const kept = (try client.ok(
+        protocol.WorkflowStartResult,
+        .@"workflow/start",
+        "{\"session\":\"s_1\",\"name\":\"ship\",\"args\":{\"task\":\"keep\"}}",
+    )).run_id;
+    _ = try client.wait_question(kept, "Ship it now?");
+    // The fields of the older clients have the name of the workflow.
+    const list = try result_of(try send_request(
+        &client.line,
+        &line,
+        2,
+        "subagents/list",
+        "{\"session\":\"s_1\"}",
+    ));
+    errdefer std.debug.print("{s}\n", .{list});
+    try testing.expect(std.mem.find(u8, list, "\"workflow\":{\"name\":\"ship\"") != null);
+    try cwd.writeFile(io, .{ .sub_path = ship_path, .data = WORKFLOW_SOURCE });
+    const run_params = try arena.print("{{\"run_id\":\"{s}\"}}", .{kept});
+    const before = try client.ok(protocol.WorkflowGetResult, .@"workflow/get", run_params);
+    try testing.expectEqualStrings(WORKFLOW_APPROVE_LAST, before.source);
+    try testing.expectEqual(.project, before.tier.?);
+    try testing.expectEqual(2, before.snapshot.?.stages.len);
+    // The question that the run asked stays; the patch adds a stage at the end.
+    try client.patch(kept, .zon, try std.mem.replaceOwned(
+        u8,
+        arena,
+        WORKFLOW_APPROVE_LAST,
+        ".approve = \"yes\",",
+        ".approve = \"yes\", .on_ok = \"third\" }, " ++
+            ".{ .id = \"third\", .kind = .gate, .question = \"Close it?\",",
+    ));
+    const patched = try client.wait_question(kept, "Ship it now?");
+    try testing.expectEqual(3, patched.stages.len);
+    try testing.expectEqualStrings("third", patched.stages[2].id);
+    try testing.expectEqualStrings("first", patched.active_stage);
+    _ = try client.control(kept, .approve_gate);
+    const second = try client.wait_question(kept, "Tell the users?");
+    try testing.expectEqual(.done, second.stages[0].state);
+    try testing.expectEqualStrings("second", second.active_stage);
+
+    // A Lua workflow does not tell which answer approves: only a note answers its question.
+    try client.patch(
+        kept,
+        .lua,
+        "decide{ question = \"Ship it now?\", options = { \"stop\", \"ship\" } }\n" ++
+            "return decide{ question = \"Tell the users?\", options = { \"no\", \"yes\" } }",
+    );
+    const lua = try client.wait_question(kept, "Tell the users?");
+    try testing.expectEqual(0, lua.stages.len);
+    for ([_]protocol.WorkflowControlAction{ .approve_gate, .reject_gate }) |action| {
+        try client.refused(.@"workflow/control", try arena.print(
+            "{{\"run_id\":\"{s}\",\"action\":\"{t}\"}}",
+            .{ kept, action },
+        ), "give the answer as the note");
+    }
+    _ = try client.ok(
+        protocol.WorkflowControlResult,
+        .@"workflow/control",
+        try arena.print(
+            "{{\"run_id\":\"{s}\",\"action\":\"approve_gate\",\"note\":\"yes\"}}",
+            .{kept},
+        ),
+    );
+    _ = try client.wait_state(kept, .done);
+
+    // Cancel ends a run that waits.
     const inline_run = try client.ok(
         protocol.WorkflowStartResult,
         .@"workflow/start",
@@ -6382,6 +6529,7 @@ test "host workflow: the six methods list, check, save, start and control a work
         "no such workflow run",
     );
 }
+
 test "host: session/create always starts on ymir and ignores driver and backend" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;

@@ -785,6 +785,11 @@ fn journal_mark_running_once(db: Db, ref: StepRef) Error!void {
 
 pub fn journal_load(db: Db, arena: Allocator, owner: []const u8) Error![]Step {
     try ensure(db);
+    return journal_read(db, arena, owner);
+}
+
+/// Reads the steps of `owner` as `journal_load` does, from a `db` whose tables `ensure` made.
+pub fn journal_read(db: Db, arena: Allocator, owner: []const u8) Error![]Step {
     var stmt = try db.prepare(
         "SELECT s.run, s.n, s.verb, s.args_hash, s.input, s.state, s.child, s.result, " ++
             "s.cause, s.log, s.attempt, s.created, s.ended, " ++
