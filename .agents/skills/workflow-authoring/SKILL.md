@@ -3,156 +3,85 @@ name: workflow-authoring
 description: Author, validate, discover, and convert agent-orchestrator skills (.md), natural-language prompts, YAML/JSON pipelines, or external workflows into declarative Ymir .zon workflows + deterministic Lua callbacks/scripts.
 ---
 
-# Declarative `.zon` Workflow Authoring & Conversion Guide
+# `.zon` Workflow Authoring & Conversion Skill
 
-Ymir compiles declarative `.zon` blueprints into deterministic, journal-replayed Lua 5.4 inside
-`ymir-server` (`std.zon.parse.fromSlice`, `ignore_unknown_fields = false`). **No Zig compiler is
-needed on target machines.**
+Ymir parses `.zon` workflows natively (`std.zon.parse.fromSlice`, `ignore_unknown_fields = false`)
+and compiles them to deterministic, journal-replayed Lua 5.4 inside `ymir-server` (no Zig compiler
+needed on target hosts).
 
-**Core rule:** Skills (`.md`) teach domain knowledge and rules; Workflows (`.zon` + `.lua`) execute
-deterministic control flow and agent orchestration. Whenever you receive an agent-orchestrator
-skill, a multi-step prompt, or a YAML/JSON pipeline, convert the control flow into `.zon` + `.lua`.
+**Core rule:** Skills (`.md`) hold domain knowledge; Workflows (`.zon` + `.lua`) execute control
+flow and agent orchestration. Full reference: `docs/workflows.md`. Worked examples (Markdown skill,
+prompt, YAML CI matrix, JSON filter + early exit): `references/conversion-playbook.md`.
 
-For complete worked conversion examples (Markdown orchestrator skill -> `.zon`+`.lua`, prompt ->
-`.zon`, YAML/JSON -> `.zon`), read `references/conversion-playbook.md` and `docs/workflows.md`.
-
-## 1. Discover before writing (3-tier precedence)
+## 1. Discover first (`workflow.catalog{}`)
 
 ```lua
-return {
-  catalog = workflow.catalog{},
-  review_wfs = workflow.catalog{tag = "review"},
-  lane = workflow.catalog{match = "lane"},
-}
+return { catalog = workflow.catalog{}, lane = workflow.catalog{match = "lane"} }
 ```
+Precedence: `<workspace>/.ymir/workflows/` > `~/.ymir/workflows/` > 15 bundled defaults (`adversarial`,
+`debate`, `design`, `docs`, `fanout`, `investigate`, `issue_factory`, `judge`, `lane`, `pipeline`,
+`race`, `review`, `review_panel`, `solo`, `tdd`). Run via `workflow.start{name=..., args={...},
+models={<stage_or_branch_id>="..."}, context={...}}`.
 
-Precedence (first match wins; syntax errors fail closed):
-1. **Project:** `<workspace>/.ymir/workflows/<name>.{zon,lua}`
-2. **User:** `~/.ymir/workflows/<name>.{zon,lua}`
-3. **Bundled Tier-3 `.zon` defaults (15):** `adversarial`, `debate`, `design`, `docs`, `fanout`,
-   `investigate`, `issue_factory`, `judge`, `lane`, `pipeline`, `race`, `review`, `review_panel`,
-   `solo`, `tdd`.
-
-Run & manage workflows via `workflow.*` (no global `subagent` in codemode):
-```lua
-local w = workflow.start{
-  name = "lane",
-  args = { task = "Implement feature X" },
-  models = { implement = "antigravity/claude-opus-5-5", review = "antigravity/claude-opus-5-5" },
-  context = { src = read{path = "src/foo.zig", lines = {1, 80}} },
-}
--- workflow.wait{ids={w.run}}, .status{id=w.run}, .cancel{id=w.run}, .handoff{id=w.run},
--- workflow.list{}, .cleanup{}, .resume{ref=w.run}, .patch{run=w.run, code="..."}
-```
-
-## 2. Closed-world `.zon` schema (`server/src/workflow/zon_workflow.zig`)
-
-Unknown fields are rejected at load time.
-
-### Root fields (`WorkflowSpec`)
-- `name`: optional identifier (`[A-Za-z0-9_-]`)
-- `description`: human/model summary shown by `workflow.catalog{}`
-- `when`: trigger hint telling models when to route a task to this workflow
-- `tags`: discovery tags (`.{ "code", "review" }`, max `16`)
-- `inputs`: declared args `.{ .{ .name = "task", .description = "...", .required = true, .default = "...", .example = "..." } }` (max `16`)
-  - **Never declare `model`, `effort`, or `models` in `.inputs`** (reserved `ChoiceKey` overrides).
-  - **`accept` input auto-coercion:** a declared `accept` string is converted to `{ args.accept }` before `.before` runs — check `type(args.accept)` before string concat!
-- `agent_defaults`: workflow-wide defaults inherited by `.agent` stages and `.parallel` branches (`.model`, `.effort`, `.worktree`, `.specialization`, `.instructions`, `.commands`, `.skills`; `.prompt_mode` belongs on stages/branches, not `agent_defaults`).
-- `callbacks`: optional relative `.lua` filename in the same workflows folder (no `/`, `..`, or symlinks). Its returned table is bound as `cb` in all callbacks and `.script` stages.
-- `target`: default execution target (`"local"` or target name from `targets.zon`).
-- `@"inline"`: `true` to run stages inline in the caller session (default `false`).
-- `max_revisions`: max re-visits to any stage (`0..10`, default `2`).
-- `entry`: starting stage id (defaults to `stages[0].id`).
-- `stages`: non-empty list of stages (max `32`; max `128` execution steps).
-
-### Stage kinds (`StageKind`)
-1. **`.agent`** — isolated agent (must conclude with `done{}`):
-   - Required: `id`, `kind = .agent`, `role` (`.code`|`.fix`|`.review`|`.investigate`|`.design`|`.docs`|`.integrate`|`.eval`|`.summarize`), `task`
-   - Optional: `of` (stage id to review/continue), `model`, `effort` (`.low`|`.medium`|`.high`|`.xhigh`), `worktree`, `target`, `specialization`, `instructions`, `prompt_mode` (`.append`|`.replace`), `commands`, `skills`, `timeout_ms`, `before`, `validate`, `next`, `on_ok` (`"done"`), `on_fail` (`"block"`)
-   - Rework: edges back to `.code`/`.fix`/`.design`/`.docs` resume the earlier run on the same branch with `{feedback}` (or start from that branch); `.review`/`.eval` always start a fresh run.
-2. **`.workflow`** — nested workflow (depth cap `8`):
-   - Required: `id`, `kind = .workflow`, `workflow = "<name>"`
-   - Optional: `args` (Lua expr returning table, e.g. `"{ task = ctx.item }"`), `target`, `before`, `validate`, `next`, `on_ok`, `on_fail`
-3. **`.check`** — deterministic host `check{}` -> `{ ok, status, summary, exit? }`:
-   - `status`: `"passed"` (`on_ok`), `"failed"` (`on_fail`), `"skipped"` (`ok=false`, takes `on_ok` by default).
-   - Never write `.validate = "result.ok"` if skipped checks should pass; omit `.validate` or write `.validate = "result.ok or result.status == 'skipped'"`.
-   - Optional: `of`, `before`, `validate`, `next`, `on_ok`, `on_fail`
-4. **`.gate`** — human decision via `decide{}`:
-   - Required: `id`, `kind = .gate`, `question`
-   - Optional: `options` (max `8`), `approve` (default `options[0]` or `"approve"|"yes"|"ok"`), `before`, `validate`, `next`, `on_ok`, `on_fail`
-5. **`.parallel`** — fan-out branches awaited together:
-   - Required: `id`, `kind = .parallel`, `branches` (max `16`; each has `id` + either `role`+`task` OR `workflow`+`args`, plus optional `model`, `effort`, `worktree`, `target`, `specialization`, `instructions`, `prompt_mode`, `commands`, `skills`)
-   - Optional: `policy` (`.all_ok` default | `.any_ok`), `cancel_losers` (`bool`), `timeout_ms`, `target`, `before`, `validate`, `next`, `on_ok`, `on_fail`
-6. **`.script`** — deterministic pure Lua stage (zero LLM tokens):
-   - Required: `id`, `kind = .script`, `script` (Lua expr or block with `ctx`, `args`, `cb`, `json`, `re`, table helpers `:where`/`:map`/`:order_by`/`:limit`/`:agg`/`:entries`, and standard Lua `string.gmatch`/`string.match`/`string.find` — NOT codemode `:split`/`:trim`/`:contains` on strings)
-   - Return boolean, `{ ok = bool, output = "..." }`, or any value (`nil` counts as ok).
-   - Optional: `before`, `validate`, `next`, `on_ok`, `on_fail`
-7. **`.loop`** — bounded loop (`max_iterations` default `10`, max `64`):
-   - Mode A: `foreach = "<Lua expr returning list>"` (sets `ctx.item`, `ctx.index`, `ctx.iteration`)
-   - Mode B: `while_expr` (pre-check) and/or `until_expr` (post-check)
-   - Body (pick 1): `workflow` (+ optional `args`), OR `role` + `task`, OR `script`
-   - Optional: `max_iterations`, `target`, `before`, `validate`, `next`, `on_ok`, `on_fail`
-
-### Templates & Deterministic Lua Callbacks
-- Placeholders in `task` and `question`: `{task}`, `{prev}`, `{feedback}`, `{item}`, `{index}`, `{stage.<id>}`.
-- `ctx` fields: `task`, `prev`, `feedback`, `last_run`, `runs`, `outputs`, `stage`, `revisions`, `item`, `index`, `iteration` (plus custom keys you set on `ctx`).
-- Callback signatures (syntax-checked at load time by native Lua 5.4; convert numbers/booleans with `"" .. n` and tables with `json.encode(t)`):
-  - `before(ctx, args, cb)` — mutate `ctx` or return a string to override `_task`
-  - `validate(ctx, result, ok, cb)` — return boolean overriding `_stage_ok`
-  - `next(ctx, result, ok, cb)` — return next stage id (`"done"`, `"block"`, or `<stage_id>`)
-- External module `.callbacks = "checks.lua"` in `.ymir/workflows/checks.lua`:
-  ```lua
-  return {
-    approve_or_rework = function(ctx, result, ok)
-      if ok then return "done" end
-      if ctx.revisions >= 2 then return "block" end
-      return "implement"
-    end,
-  }
-  ```
-  Reference in `.zon`: `.callbacks = "checks.lua"`, `.next = "cb.approve_or_rework(ctx, result, ok)"`.
-
-## 3. Converting orchestrator skills, prompts, or YAML/JSON -> `.zon` + `.lua`
-
-Always follow these 4 steps:
-
-1. **Split control flow from knowledge:**
-   - Extract phases, parallel fan-outs, evaluator/reviewer loops, retries, input validation, and human gates into `.ymir/workflows/<name>.zon` + optional `<name>_cb.lua`.
-   - Keep domain rules, style guides, and checklists in Markdown (`SKILL.md` referenced via `.skills = .{ "..." }` or concise stage `.instructions`).
-2. **Map the source format:**
-   - **Markdown orchestrator skill / playbook:** phases -> `.agent` / `.workflow`; "run N models/reviewers in parallel" -> `.parallel`; "iterate up to N times until pass" -> `.next` loop + `max_revisions` or `.loop`; parameter checks & JSON routing -> `init` `.script` + `.callbacks = "<name>_cb.lua"`.
-   - **Natural-language prompt:** check `workflow.catalog{}` first (reuse `solo`/`lane`/`tdd`/`debate`/`race`/`fanout`/`issue_factory` when it fits); otherwise author `.inputs` + `init` `.script` validator + stages with explicit `done{}` instructions and overridable `models={}`.
-   - **GitHub Actions / GitLab CI YAML:** `jobs`+`needs` -> stages+`on_ok`; parallel jobs -> `.parallel`; `matrix` -> `.loop` (`foreach`); `if:` -> `.validate`/`.next` Lua expr; `inputs` -> `.inputs` + `init` `.script`.
-   - **LangGraph / CrewAI / JSON DAG:** nodes -> stages; state dict -> `ctx`; conditional edges -> `.next` (`cb.*`); subgraphs -> `.workflow`; human interrupt -> `.gate`.
-   - **Warp / Oz / Ralph loops:** triggers/params -> `when`/`tags`/`inputs`; autonomous loop -> `.loop` (`until_expr`/`foreach`, `max_iterations`) + nested `lane`.
-3. **Keep Lua 100% deterministic:**
-   - Put input validation, mode parsing, list normalization, and routing logic in `.script` / `.callbacks` (0 LLM tokens).
-   - Never rely on wall-clock time or external I/O inside workflow Lua callbacks (`math.random` is owner-seeded; `debug`/`load`/`store` are stripped).
-   - Guard `args.accept` with `type(args.accept) == "string"` if inspecting it in Lua.
-4. **Validate before running:**
-   - `zig fmt --check .ymir/workflows/<name>.zon`
-   - `workflow.catalog{match = "<name>"}` (proves native `.zon` schema + Lua 5.4 callback syntax)
-   - Smoke-test with `workflow.start{name = "<name>", args = {...}}` (runs deterministic dry-run first and catches Lua type bugs before spawning any agent).
-
-## 4. Remote & Cloud Target Registry (`targets.zon`)
-
-Non-local `.target = "<name>"` stages resolve from `~/.ymir/targets.zon` < `<workspace>/.ymir/targets.zon`.
-Closed transports: `.local`, `.ssh`, `.http`, `.unix` (unknown targets/transports or unset `auth_env` fail closed).
+## 2. Normative `.zon` schema (closed-world)
 
 ```zig
 .{
-    .targets = .{
-        .{
-            .name = "build-box",
-            .kind = .ssh,
-            .host = "build.internal",
-            .user = "builder",
-            .port = 22,
-            .workdir = "/srv/work",
-            .command = .{ "ymir-runner" },
-            .timeout_ms = 600_000,
-            .tags = .{ "linux", "build" },
-        },
+    .name = "my_wf",             // optional [A-Za-z0-9_-]
+    .description = "...",        // shown in workflow.catalog{}
+    .when = "...",               // routing trigger hint
+    .tags = .{ "review" },       // max 16
+    .callbacks = "my_wf_cb.lua", // optional sibling .lua returning `cb` table (no / or ..)
+    .target = "local",           // optional ("local" or targets.zon name)
+    .@"inline" = false,          // optional bool
+    .max_revisions = 2,          // 0..10 PER-STAGE revisits (raise >= max rework rounds!)
+    .entry = "init",             // optional (default: stages[0].id)
+    .agent_defaults = .{         // optional; inherited by .agent, .parallel branches, .loop .role
+        .model = null, .effort = null, .worktree = null, .specialization = null,
+        .instructions = null, .commands = .{}, .skills = .{}, // NO .prompt_mode here!
     },
+    .inputs = .{                 // max 16; NEVER declare "model", "effort", or "models"
+        .{ .name = "task", .description = "...", .required = true, .default = null, .example = null },
+    },
+    .stages = .{ /* 1..32 StageSpec; NEVER use "done" or "block" as stage .id */ },
 }
 ```
+
+### 7 `StageKind`s & exact `result` shapes
+
+| Kind | Required fields | Key optional fields | `result` in `.validate`/`.next` & `{stage.<id>}` |
+|---|---|---|---|
+| `.agent` | `id`, `role`, `task` | `of`, `model`, `effort`, `worktree`, `target`, `specialization`, `instructions`, `prompt_mode` (`.append`/`.replace`), `commands`, `skills`, `timeout_ms` | `result`=run table; `{stage.<id>}`=summary. Roles: `.code`/`.fix`/`.review`/`.investigate`/`.design`/`.docs`/`.integrate`/`.eval`/`.summarize`. Rework resumes `.code`/`.fix`/`.design`/`.docs` branch; `.review`/`.eval` start fresh. |
+| `.workflow` | `id`, `workflow` | `args` (Lua expr returning table), `target` | `result`=child run table; `{stage.<id>}`=child output. Depth cap 8. |
+| `.check` | `id` | `of` (stage ID to check; default `_last_run`) | `result`=`{ok, status, summary, exit?}`. **`ok` param is ALREADY `true` when `status=="skipped"`** (even though `result.ok==false`); omit `.validate` to let skipped pass. |
+| `.gate` | `id`, `question` | `options` (max 8), `approve` (default `options[0]` or `approve`/`yes`/`ok`) | `result`=chosen answer; `{stage.<id>}`=answer text. |
+| `.parallel` | `id`, `branches` (max 16) | `policy` (`.all_ok` default / `.any_ok`), `cancel_losers`, `timeout_ms`, `target` | `result`=`{[branch_id]=run}`; sets `{stage.<parallel_id>}` AND `{stage.<branch_id>}`. Branch: `id` + (`role`+`task` OR `workflow`+`args`). Keep branch IDs globally unique for `models={}`. |
+| `.script` | `id`, `script` | `before`, `validate`, `next`, `on_ok`, `on_fail` | Return `bool`, `{ok=bool, output="..."}`, or value (`nil`->ok). `output` sets `{stage.<id>}`/`{prev}` AND final workflow `output` when routing to `"done"`. |
+| `.loop` | `id` + (`foreach` OR `while_expr`/`until_expr`) + body (`workflow` OR `role`+`task` OR `script`) | `max_iterations` (default 10, max 64), `args`, `model`, `effort`, `worktree`, `skills`, `instructions`, `target` | 1-based `ctx.index`/`ctx.iteration`; empty `foreach`->`ok=true`; list > `max_iterations` truncates cleanly; `{stage.<id>}`=joined outputs. `.validate` runs per iteration; `.next` runs once at end with `result`=list. |
+
+All stages accept optional `.before`, `.validate`, `.next`, `.on_ok` (default `"done"`), `.on_fail` (default `"block"`).
+Templates in `.task`/`.question`: `{task}`, `{prev}`, `{feedback}`, `{item}` (tables auto-JSON-encoded), `{index}`, `{stage.<id>}`, `{input.<name>}`.
+
+## 3. Execution order & deterministic Lua rules
+
+- **Transition precedence:** per-stage revision check -> `.before(ctx, args, cb)` -> stage body -> `.validate(ctx, result, ok, cb)` (`ok = (val == true)`) -> `.next(ctx, result, ok, cb)` (non-empty string wins; `nil`/`""` falls back to `on_ok`/`on_fail`).
+- **Expression vs. block:** every inline Lua snippet is parsed as an expression first (auto-wrapped in `return (...)`), else as a statement block (must `return`).
+- **`ctx` fields:** `task`, `prev`, `feedback`, `last_run`, `runs`, `outputs`, `stage`, `revisions`, `item`, `index`, `iteration` (plus custom keys persisted across stages).
+- **Workflow VM globals:** `args`, `ctx`, `cb`, `json`, `re`, `type`, `tonumber`, `pcall`, `xpcall`, `pairs`, `ipairs`, `table.*`, `math.*` (seeded `math.random`), `string.*` (`gmatch`, `match`, `find`, `gsub`, `sub`), table methods (`:where`, `:map`, `:order_by`, `:limit`, `:entries`, `:or_else`).
+- **Critical traps:**
+  - **No codemode string methods in workflow VM:** `:split`/`:trim`/`:contains` are NOT on strings — use `string.gmatch(s, "[^,]+")`, `string.match(s, "^%s*(.-)%s*$")`, `string.find(s, pat, 1, true)`.
+  - **`args.accept` auto-coercion:** declared `accept` strings become `{ args.accept }` before `.before` runs; guard with `type(args.accept)`.
+  - **Boolean/number formatting:** use `"" .. n`, `(b and "true" or "false")`, or `json.encode(t)` (never call Lua's string-conversion global).
+  - **ZON syntax:** put `,` on its own line after multiline `\\` strings; escape Lua newlines in `"..."` strings as `"\\n"`.
+
+## 4. Four-step conversion algorithm (Skills / Prompts / YAML / JSON -> `.zon` + `.lua`)
+
+1. **Split:** extract phases, fan-out, loops, retries, checks, gates, and input validation into `.ymir/workflows/<name>.zon` + `<name>_cb.lua`; keep domain rubrics in a slim `SKILL.md` via `.skills = .{ "..." }`.
+2. **Map:**
+   - **Orchestrator `.md` skill:** phases->`.agent`/`.workflow`; multi-model fan-out->`.parallel`; retry loop->`.next` + `.max_revisions >= rounds` (or `.loop`); parsing/guards->`init` `.script` + `_cb.lua`.
+   - **Prompt:** reuse a bundled workflow if it fits; else declare `.inputs` + `init` `.script` + stages ending with `done{}`.
+   - **YAML/JSON (GHA/GitLab/LangGraph/CrewAI/Warp/Ralph):** `jobs`/`needs`->`on_ok`; `matrix`->`.loop` `foreach`; `if:`->`.next`/`.validate`; state dict->`ctx`; subgraphs->`.workflow`; human interrupt->`.gate`; remote runner->`.target` (`targets.zon`).
+3. **Determinize:** put input validation, JSON decoding (`pcall(json.decode, ...)`), filtering, and routing in 0-LLM `.script` / `_cb.lua` (if 0 items match, route directly to `"done"` with `{ ok = true, output = "..." }`).
+4. **Pre-flight check & validate:**
+   - No reserved `model`/`effort`/`models` in `.inputs`; no `"done"`/`"block"` as stage `.id`; `.max_revisions >=` max loop rounds; every `.agent` calls `done{}`; no `:split`/`:trim`/`:contains` on strings in workflow Lua.
+   - Run `zig fmt --check .ymir/workflows/<name>.zon`, `workflow.catalog{match="<name>"}`, and a 0-LLM invalid-input dry-run via `workflow.run{name="<name>", args={...}, inline=true}`.
