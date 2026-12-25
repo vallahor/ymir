@@ -1423,8 +1423,8 @@ fn fork_write_oracle(job: *ForkJob, interrupt: *const sqlite.Interrupt) ForkErro
     try db.commit();
 }
 
-/// Copies the parent session's `settings.json` (model, thinking, access mode, tools mode) into
-/// the fork's folder when present.
+/// Copies the parent session's `settings.zon` and `settings.json` (model, thinking, access mode,
+/// tools mode) into the fork's folder when present.
 fn copy_parent_settings(job: *const ForkJob) ForkError!void {
     const from_dir = std.fs.path.dirname(job.from) orelse return;
     const cwd = std.Io.Dir.cwd();
@@ -1432,11 +1432,13 @@ fn copy_parent_settings(job: *const ForkJob) ForkError!void {
     defer src.close(job.io);
     var dst = cwd.openDir(job.io, job.dir, .{}) catch return error.SettingsCopyFailed;
     defer dst.close(job.io);
-    const name = paths.SETTINGS_FILE;
-    src.copyFile(name, dst, name, job.io, .{}) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return error.SettingsCopyFailed,
-    };
+    const names = [_][]const u8{ "settings.zon", paths.SETTINGS_FILE };
+    for (names) |name| {
+        src.copyFile(name, dst, name, job.io, .{}) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return error.SettingsCopyFailed,
+        };
+    }
 }
 
 // Shutdown.
