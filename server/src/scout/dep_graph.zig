@@ -2210,9 +2210,9 @@ fn execute_into(
         .grouped_output = req.grouped_output orelse (req.group.len == 0),
         .raw_tail_col = null,
     };
-    if (index.inside.count() == 0 and index.reexport_names.count() == 0) {
-        // No definition and no re-export under `into`: no row can target it, so the scan of
-        // the repository is skipped.
+    if (!truncated and index.inside.count() == 0 and index.reexport_names.count() == 0) {
+        // No definition and no re-export under a complete `into`: no row can target it, so
+        // the scan of the repository is skipped.
         const empty = try file_query.run_pipeline(
             arena,
             &.{},
@@ -2225,8 +2225,8 @@ fn execute_into(
         );
         const empty_note = try join_notes(
             arena,
-            try empty_into_note(arena, into, found.files),
-            test_note,
+            try join_notes(arena, try empty_into_note(arena, into, found.files), test_note),
+            try import_cfg.fault_note(arena),
         );
         return append_notes(arena, empty, 0, .none, empty_note);
     }
@@ -3351,13 +3351,13 @@ const INTO_HINT_DIRS_MAX: usize = 3;
 const PATH_DEPTH_MAX: usize = 64;
 
 /// The text a file must hold for a name filter to match in it.
-const Needles = struct {
+pub const Needles = struct {
     /// Any one of these as a substring.
     substrings: []const []const u8 = &.{},
     /// Any one of these as a whole word (`all_words` holds for each).
     words: ?*const std.hash_map.String(void) = null,
 
-    fn admits(needles: Needles, content: []const u8) bool {
+    pub fn admits(needles: Needles, content: []const u8) bool {
         if (needles.substrings.len > 0 and !content_has_any(content, needles.substrings)) {
             return false;
         }
@@ -3366,17 +3366,18 @@ const Needles = struct {
     }
 };
 
-fn is_word_byte(byte: u8) bool {
-    // A byte over 0x7f is a part of a word: a UTF-8 name never splits.
-    return std.ascii.isAlphanumeric(byte) or byte == '_' or byte >= 0x80;
+fn is_ascii_word_byte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_';
 }
 
-/// True when every name is one whole word, so a file that holds it holds it as a word.
-fn all_words(names: []const []const u8) bool {
+/// True when every name is one ASCII word that starts with a letter or `_`, so a file that
+/// holds it holds it as a word. A non-ASCII or digit-led name turns the word prefilter off.
+pub fn all_words(names: []const []const u8) bool {
     for (names) |name| {
         if (name.len == 0) return false;
+        if (!std.ascii.isAlphabetic(name[0]) and name[0] != '_') return false;
         for (name) |byte| {
-            if (!is_word_byte(byte)) return false;
+            if (!is_ascii_word_byte(byte)) return false;
         }
     }
     return true;
@@ -3385,13 +3386,23 @@ fn all_words(names: []const []const u8) bool {
 fn content_has_any_word(content: []const u8, words: *const std.hash_map.String(void)) bool {
     var at: usize = 0;
     while (at < content.len) {
-        if (!is_word_byte(content[at])) {
+        if (!is_ascii_word_byte(content[at])) {
             at += 1;
             continue;
         }
         const start = at;
-        while (at < content.len and is_word_byte(content[at])) at += 1;
+        while (at < content.len and is_ascii_word_byte(content[at])) at += 1;
         if (words.contains(content[start..at])) return true;
+        if (!std.ascii.isDigit(content[start])) continue;
+        // A digit-led run (`2x`, `10_ms`) may end in a name in a language where a number
+        // and a name touch: check the run after its digits, then after its underscores.
+        var tail = start;
+        while (tail < at and std.ascii.isDigit(content[tail])) tail += 1;
+        if (tail == at) continue;
+        if (words.contains(content[tail..at])) return true;
+        if (content[tail] != '_') continue;
+        while (tail < at and content[tail] == '_') tail += 1;
+        if (tail < at and words.contains(content[tail..at])) return true;
     }
     return false;
 }

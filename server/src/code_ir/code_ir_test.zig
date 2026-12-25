@@ -1091,6 +1091,53 @@ fn repo_cache_round(
     return .{ .prewarm = prewarm_stats, .cache = store.ast_cache.stats(testing.io) };
 }
 
+test "code_ir: repo_query CodeIrBackgroundWarm warms a checkout and stops with no leak" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/main.zig", .data = REPO_MAIN });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/kit.zig", .data = REPO_KIT });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "notes.txt", .data = "plain text\n" });
+    const root_path = try tmp.dir.realPathFileAlloc(testing.io, ".", arena_state.allocator());
+    var disk: tree_module.DiskTree = .{ .io = testing.io, .root = tmp.dir };
+    var tree_finder: TreeFinder = .{ .io = testing.io };
+    defer tree_finder.deinit();
+    var store = Store.init(gpa, "ci".*);
+    defer store.deinit();
+    store.root = root_path;
+    store.ast_cache.code_ir_mode = .on;
+    const cache = try DiskCache.open_checkout(gpa, testing.io, tmp.dir, .{});
+    defer cache.close();
+    store.disk_cache = cache;
+    defer store.disk_cache = null;
+    var tree = disk.tree();
+    tree.checkout = root_path;
+    var scout: Scout = .{
+        .io = testing.io,
+        .tree = tree,
+        .finder = tree_finder.finder(),
+        .store = &store,
+        .session = "sess-ci",
+    };
+    // A stop right after the start cancels the listing or the workers cleanly.
+    const quick = (try repo_query.CodeIrBackgroundWarm.start(gpa, &scout)) orelse
+        return error.TestExpectedWarm;
+    quick.stop();
+    const warm = (try repo_query.CodeIrBackgroundWarm.start(gpa, &scout)) orelse
+        return error.TestExpectedWarm;
+    var polls: u32 = 0;
+    while (polls < 1000 and cache.stats().records < 2) : (polls += 1) {
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+        cache.flush();
+    }
+    warm.stop();
+    cache.flush();
+    try testing.expectEqual(2, cache.stats().records);
+}
+
 test "code_ir: repo_query restart reads CodeIr from the disk cache with no parse" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1257,11 +1304,46 @@ test "code_ir: disk cache waits for room so a bulk enqueue drops no record" {
     const buffer = try build_sample(arena, SAMPLE_CONTENTS[0]);
     const count = 3 * DiskCache.QUEUE_MAX;
     for (0..count) |index| {
-        const put: DiskCache.Put = .{ .path_hash = 5000 + index, .buffer = buffer };
+        const put: DiskCache.Put = .{
+            .path_hash = 5000 + index,
+            .buffer = buffer,
+            .mode = .wait_for_room,
+        };
         try testing.expectEqual(DiskCache.Enqueued.queued, cache.enqueue(put));
     }
     cache.flush();
     try testing.expectEqual(count, cache.stats().records);
+}
+
+test "code_ir: disk cache drop_if_full and a canceled wait never block and count each record" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cache = try open_test_cache(tmp.dir);
+    defer cache.close();
+    const buffer = try build_sample(arena, SAMPLE_CONTENTS[0]);
+    var canceled: std.atomic.Value(bool) = .init(true);
+    const count = 3 * DiskCache.QUEUE_MAX;
+    var dropped: u32 = 0;
+    for (0..2 * count) |index| {
+        const put: DiskCache.Put = .{
+            .path_hash = 9000 + index,
+            .buffer = buffer,
+            .mode = if (index < count) .drop_if_full else .wait_for_room,
+            .canceled = if (index < count) null else &canceled,
+        };
+        switch (cache.enqueue(put)) {
+            .queued => {},
+            .dropped => dropped += 1,
+            .read_only => return error.TestUnexpectedReadOnly,
+        }
+    }
+    cache.flush();
+    const stats = cache.stats();
+    try testing.expectEqual(dropped, stats.dropped);
+    try testing.expectEqual(2 * count, stats.records + dropped);
 }
 test "code_ir: disk cache names lock file after options.name and starts with zero compactions" {
     var tmp = testing.tmpDir(.{});

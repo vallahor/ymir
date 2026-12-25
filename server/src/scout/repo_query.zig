@@ -3284,6 +3284,9 @@ const CodeIrPlan = struct {
     custom_keys: [CUSTOM_IDENTITIES_MAX]u64 = @splat(0),
     custom_identities: [CUSTOM_IDENTITIES_MAX]Identity = undefined,
     custom_count: u32 = 0,
+    /// How a lowering queues its disk record: a foreground query drops on a full queue, a
+    /// background pre-warm waits for room.
+    enqueue_mode: code_ir.disk_cache.DiskCache.Put.EnqueueMode = .drop_if_full,
 
     const CUSTOM_IDENTITIES_MAX = 32;
     const Identity = struct { grammar_hash: u64, schema_hash: u64 };
@@ -3647,7 +3650,7 @@ fn code_ir_fetch_buffer(
     } }, true);
     if (store.disk_cache) |cache| {
         const DiskCache = code_ir.disk_cache.DiskCache;
-        // A full queue waits for the writer (bounded); a dropped record is lowered again later.
+        // `plan.enqueue_mode` picks drop or a bounded wait; a dropped record is lowered later.
         const stamp_hash = if (src.stamp) |stamp|
             DiskCache.pack_stamp(stamp)
         else
@@ -3656,6 +3659,8 @@ fn code_ir_fetch_buffer(
             .path_hash = file_hash.path_hash,
             .stamp_hash = stamp_hash,
             .buffer = owned,
+            .mode = plan.enqueue_mode,
+            .canceled = stop.flag,
         });
     }
     const buffer = try arena.alignedAlloc(u8, .@"8", owned.len);
@@ -3680,6 +3685,8 @@ pub const CodeIrWarmer = struct {
     /// Null: CodeIr is `.off` or the scout has no store; nothing to warm.
     pub fn init(scout: *Scout, arena: Allocator) Allocator.Error!?CodeIrWarmer {
         const plan = (try code_ir_plan(scout, arena, null)) orelse return null;
+        // A background lowering waits for room in the disk queue, so it loses no record.
+        plan.enqueue_mode = .wait_for_room;
         return .{ .scout = scout, .plan = plan };
     }
 
@@ -3747,7 +3754,7 @@ pub const CodeIrBackgroundWarm = struct {
     lister: std.Thread = undefined,
 
     /// Pre-warm workers: lowering is CPU bound, and a query still finds free cores.
-    pub const WORKERS: u32 = 4;
+    pub const WORKERS: u32 = 2;
     /// Folder entries the listing walks at most.
     pub const ENTRIES_MAX: u32 = 400_000;
 
