@@ -83,6 +83,8 @@ test "Windows review: PowerShell hard locks precede command approval" {
         .{ "Get-Content ~/.aws", "cat ~/.aws" },
         .{ "Get-Content ~/.ymir/rules/floor", "cat ~/.ymir/rules/floor" },
         .{ "Set-Content .ymir/settings.json x", "echo x > .ymir/settings.json" },
+        .{ "Set-Content .ymir/settings.zon x", "echo x > .ymir/settings.zon" },
+        .{ "'x' > .ymir/local/settings.zon", "echo x > .ymir/local/settings.zon" },
         .{
             "Set-Content .ymir/local/sessions/s/settings.json x",
             "echo x > .ymir/local/sessions/s/settings.json",
@@ -167,6 +169,7 @@ test "Windows review: PowerShell hard locks precede command approval" {
     for ([_][]const u8{
         "Get-Content 'C:/PROJECT/.YMIR'",
         "Get-Content '/private state/settings.json'",
+        "Get-Content '/private state/settings.zon'",
         "Get-Content $env:YMIR_STATE_DIR",
         "Get-ChildItem ${env:USERPROFILE}",
     }) |command| {
@@ -581,6 +584,30 @@ test "one check: a floor path deny names the path in the hard-lock text, the row
             .tool = "write",
             .arg = ".ymir/local/sessions/s1/settings.json",
             .text = "writes to a session's settings file",
+            .rule = state_write,
+        },
+        .{
+            .tool = "write",
+            .arg = ".ymir/settings.zon",
+            .text = "writes to the project's shared settings file (.ymir/settings.zon)",
+            .rule = state_write,
+        },
+        .{
+            .tool = "write",
+            .arg = ".ymir/local/settings.zon",
+            .text = "writes to the project's settings file (.ymir/local/settings.zon)",
+            .rule = state_write,
+        },
+        .{
+            .tool = "write",
+            .arg = ".ymir/local/sessions/s1/settings.zon",
+            .text = "writes to a session's settings file",
+            .rule = state_write,
+        },
+        .{
+            .tool = "bash",
+            .arg = "echo x > .ymir/local/settings.zon",
+            .text = "writes to the project's settings file (.ymir/local/settings.zon)",
             .rule = state_write,
         },
         .{ .tool = "write", .arg = ".git/config", .text = "writes to .git/", .rule = "hard lock" },
@@ -1256,6 +1283,11 @@ test "one check: no tool writes a settings file; the shared and the project's st
         "/w/proj/.ymir/local/settings.json",
         ".ymir/local/sessions/s1/settings.json",
         ".ymir/settings.json.123.1.tmp",
+        ".ymir/settings.zon",
+        "/w/proj/.ymir/local/settings.zon",
+        ".ymir/local/sessions/s1/settings.zon",
+        ".ymir/settings.zon.123.1.tmp",
+        ".ymir/local/Settings.ZON",
     };
     try lock_mismatches(a, &policy, "write", &files, true, &out);
     try lock_mismatches(a, &policy, "edit", &files, true, &out);
@@ -1264,15 +1296,23 @@ test "one check: no tool writes a settings file; the shared and the project's st
             try std.mem.concat(a, u8, &.{ "echo x > ", file }),
             try std.mem.concat(a, u8, &.{ "cp x ", file }),
             try std.mem.concat(a, u8, &.{ "echo x >> ", file }),
+            try std.mem.concat(a, u8, &.{ "touch ", file }),
         }, true, &out);
     }
-    const project = [_][]const u8{ ".ymir/settings.json", ".ymir/local/settings.json" };
+    const project = [_][]const u8{
+        ".ymir/settings.json", ".ymir/local/settings.json",
+        ".ymir/settings.zon",  ".ymir/local/settings.zon",
+    };
     try lock_mismatches(a, &policy, "read", &project, false, &out);
-    const global = [_][]const u8{ "~/.ymir/settings.json", "~/.ymir/settings.json.42.1.tmp" };
+    const global = [_][]const u8{
+        "~/.ymir/settings.json", "~/.ymir/settings.json.42.1.tmp",
+        "~/.ymir/settings.zon",  "~/.ymir/settings.zon.42.1.tmp",
+    };
     try lock_mismatches(a, &policy, "read", &global, true, &out);
     try lock_mismatches(a, &policy, "write", &global, true, &out);
     try lock_mismatches(a, &policy, "write", &.{
         "docs/settings.json",
+        "docs/settings.zon",
         ".ymir/local/runs/x/settings.json",
         "src/.ymir/x/settings.json",
     }, false, &out);

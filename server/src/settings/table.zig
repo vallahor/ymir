@@ -14,7 +14,8 @@ const strategy = @import("../subagent/strategy.zig");
 pub const Layer = enum(u8) {
     /// The table's defaults.
     default,
-    /// The user's file: `~/.ymir/settings.json` (or `<state>/settings.json`).
+    /// The user's file: `~/.ymir/settings.json` (or `<state>/settings.json`). In each layer a
+    /// `settings.zon` next to the named file comes first.
     global,
     /// The repository's file, `<root>/.ymir/settings.json`.
     project_shared,

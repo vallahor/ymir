@@ -233,6 +233,18 @@ test "policy_floor: nothing overrides the floor, full mode keeps it" {
         policy_module.Decision.deny,
         decide(&policy, .file_write, "/p/.ymir/local/runs/yw_1/settings.json").decision,
     );
+    // The floor paths alone lock the ZON form of each layer, as the sandbox reads them.
+    for ([_][]const u8{
+        "/p/.ymir/settings.zon",
+        "/p/.ymir/local/settings.zon",
+        "/p/.ymir/local/sessions/s_1/settings.zon",
+        "/p/.ymir/local/runs/yw_1/settings.zon",
+    }) |path| {
+        const native = decide(&policy, .file_write, path);
+        try testing.expectEqual(policy_module.Decision.deny, native.decision);
+        try testing.expectEqual(policy_module.Layer.floor, native.layer);
+        try testing.expectEqualStrings("deny file.write @ymir_state", native.rule);
+    }
     try testing.expectEqual(
         policy_module.Decision.deny,
         decide(&policy, .exec, "sudo rm -rf /").decision,

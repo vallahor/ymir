@@ -12,7 +12,8 @@ strings are allowed. `Infinity` and `NaN` are refused. ymir writes plain JSON.
 
 ### `settings.zon`
 
-The global layer is also read from `~/.ymir/settings.zon`, in Zig's own data format:
+Each of the four files (global, project shared, project local and session) can also be a
+`settings.zon` in the same folder, in Zig's own data format:
 
 ```zig
 .{
@@ -32,11 +33,8 @@ The global layer is also read from `~/.ymir/settings.zon`, in Zig's own data for
   setting. ymir does not write a value that would not read back, such as an empty array in a key
   that it does not know: a new file is then `settings.json`, and an existing `settings.zon` stays
   as it is with an error that names the key.
-- Only a `settings.zon` in a folder named `.ymir` is read. A state folder of another name
-  (`--state DIR`) has `settings.json` only.
-- The other layers are `settings.json` only, because the policy guards protect those files by
-  name. ymir refuses `<root>/.ymir/settings.zon` with an error, and does not read a
-  `settings.zon` in `.ymir/local/` or in a session's folder.
+- The policy guards protect the two names alike in every layer: no tool of a run writes a
+  settings file.
 
 ## Layers
 
@@ -44,14 +42,15 @@ A setting comes from the most specific layer that sets it, in this order (the la
 
 1. **default**: the value in the table below.
 2. **global**: `~/.ymir/settings.zon`, else `~/.ymir/settings.json`. On Windows: `%USERPROFILE%\.ymir\settings.json`. With
-   `--state DIR` or `YMIR_STATE_DIR`: `DIR/settings.json`. A session writes this file only
+   `--state DIR` or `YMIR_STATE_DIR`: the same two names in `DIR`. A session writes this file only
    when its environment has `YMIR_STATE_DB` (`{"db":"<state>/ymir.db"}`), which the host gives
    each runner and worker; else `settings/write` refuses the global scope with "no global
    settings here: the runner knows no ymir.db (YMIR_STATE_DB)".
-3. **project shared**: `<root>/.ymir/settings.json`, committed with the repository. It may not
-   set `env`, `secrets`, `secret_grants`, `policy_grants` or `roots_file`.
-4. **project local**: `<root>/.ymir/local/settings.json`, ignored by git.
-5. **session**: `settings.json` in the session's folder.
+3. **project shared**: `<root>/.ymir/settings.zon`, else `<root>/.ymir/settings.json`, committed
+   with the repository. It may not set `env`, `secrets`, `secret_grants`, `policy_grants` or `roots_file`.
+4. **project local**: `<root>/.ymir/local/settings.zon`, else `<root>/.ymir/local/settings.json`,
+   ignored by git.
+5. **session**: `settings.zon`, else `settings.json`, in the session's folder.
 
 The project root is the first folder at or above the working folder that has a `.git` entry (a
 folder, or a file in a worktree). Without one, the working folder is the root.

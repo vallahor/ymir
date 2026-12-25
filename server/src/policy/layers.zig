@@ -1050,14 +1050,18 @@ pub fn floor_paths(
     if (project.len > 0) {
         for ([_][]const u8{
             "/.ymir/settings.json",
+            "/.ymir/settings.zon",
             "/.ymir/*.db*",
             "/.ymir/local/settings.json",
+            "/.ymir/local/settings.zon",
             "/.ymir/local/*.db*",
             // A session's own settings (mode, sandbox), Claude settings and session db:
             // only ymir writes them.
             "/.ymir/local/sessions/*/settings.json",
+            "/.ymir/local/sessions/*/settings.zon",
             "/.ymir/local/sessions/*/claude-settings.json",
             "/.ymir/local/runs/*/settings.json",
+            "/.ymir/local/runs/*/settings.zon",
             "/.ymir/local/runs/*/claude-settings.json",
             "/.ymir/local/runs/*/session.db*",
         }) |suffix| {

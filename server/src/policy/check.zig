@@ -1518,13 +1518,20 @@ fn secret_under(
 /// Null: none. `low` is lower case.
 fn settings_name(low: []const u8) ?[]const u8 {
     const at = std.mem.findLast(u8, low, "/.ymir/") orelse return null;
-    if (!std.mem.startsWith(u8, bash.basename(low), "settings.json")) return null;
+    const name = bash.basename(low);
+    // A name with more after it is a temporary file of the same settings.
+    const native = std.mem.startsWith(u8, name, "settings.zon");
+    if (!native and !std.mem.startsWith(u8, name, "settings.json")) return null;
     const rest = low[at + "/.ymir/".len ..];
     const parts = std.mem.count(u8, rest, "/") + 1;
-    if (parts == 1) return "the project's shared settings file (.ymir/settings.json)";
-    if (parts == 2 and std.mem.startsWith(u8, rest, "local/")) {
-        return "the project's settings file (.ymir/local/settings.json)";
-    }
+    if (parts == 1) return if (native)
+        "the project's shared settings file (.ymir/settings.zon)"
+    else
+        "the project's shared settings file (.ymir/settings.json)";
+    if (parts == 2 and std.mem.startsWith(u8, rest, "local/")) return if (native)
+        "the project's settings file (.ymir/local/settings.zon)"
+    else
+        "the project's settings file (.ymir/local/settings.json)";
     if (parts == 4 and std.mem.startsWith(u8, rest, "local/sessions/")) {
         return "a session's settings file";
     }

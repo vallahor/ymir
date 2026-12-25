@@ -3,10 +3,10 @@
 //! keeps every other key (unknown ones too) and their order. Every call takes the folder that
 //! relative paths start from, so tests pass a temporary folder.
 //!
-//! A layer is named by the path of its `settings.json`. When `settings.zon` is next to the global
-//! one, that file is the layer and `settings.json` is not read. A write keeps the format of the
-//! file that is there; a new global file is `settings.zon`. The other layers are JSON only: the
-//! policy guards protect their `settings.json` by name, so a run could write a ZON file there.
+//! A layer is named by the path of its `settings.json`. When `settings.zon` is next to it, that
+//! file is the layer and `settings.json` is not read. A write keeps the format of the file that
+//! is there; a new file is `settings.zon`. The policy guards protect the two names alike
+//! (`policy/check.zig`, `policy/layers.zig`): a name that is read here must be locked there.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -33,13 +33,10 @@ pub const Format = enum { json, zon };
 /// The ZON file of a layer, next to its `settings.json`.
 pub const ZON_FILE = "settings.zon";
 
-/// The path of the ZON file next to `path`, in `buffer`; null: `path` is not the `settings.json`
-/// of a `.ymir` folder (the local and session files, and a state folder of another name, are
-/// not), or it does not fit.
+/// The path of the ZON file next to `path`, in `buffer`; null: `path` is not a `settings.json`,
+/// or it does not fit.
 fn zon_path(buffer: []u8, path: []const u8) ?[]const u8 {
     if (!std.mem.eql(u8, std.fs.path.basename(path), paths.SETTINGS_FILE)) return null;
-    const state = std.fs.path.dirname(path) orelse return null;
-    if (!std.mem.eql(u8, std.fs.path.basename(state), paths.STATE_FOLDER)) return null;
     const folder = path[0 .. path.len - paths.SETTINGS_FILE.len];
     return std.mem.print(buffer, "{s}" ++ ZON_FILE, .{folder}) catch null;
 }
@@ -478,24 +475,10 @@ pub fn read_all(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, files: Fi
     for ([_]Layer{ .global, .project_shared, .project, .session }) |layer| {
         const path = files.of(layer) orelse continue;
         const read = try read_layer(arena, io, dir, path);
-        if (read.format == .zon and !is_global(files, path)) {
-            // Refused, not skipped: rules that the user wrote there must not be lost in silence.
-            raw.failures.set(layer, try arena.print(
-                "{s}: only the global layer reads " ++ ZON_FILE ++ "; use " ++
-                    paths.SETTINGS_FILE ++ " here",
-                .{try path_in(arena, path, .zon)},
-            ));
-            continue;
-        }
         raw.failures.set(layer, read.failure);
         raw.values.set(layer, read.values);
     }
     return raw;
-}
-
-/// Whether `path` is the global file: in the home folder the project's shared file is that file.
-fn is_global(files: Files, path: []const u8) bool {
-    return if (files.global) |global| std.mem.eql(u8, global, path) else false;
 }
 
 /// Reads every layer's file in merge order: global, project_shared, project, session.
@@ -609,9 +592,7 @@ pub fn write(
         } else null;
         try compact_pairs.append(arena, .{ .key = pair.key, .value = value });
     }
-    const new_file: Format = if (layer == .global) .zon else .json;
-    const items = compact_pairs.items;
-    return switch (try write_as(arena, io, dir, json_path, items, null, new_file)) {
+    return switch (try write_checked(arena, io, dir, json_path, compact_pairs.items, null)) {
         .refused => |text| text,
         .unchanged, .written => null,
     };
@@ -637,20 +618,6 @@ pub fn write_checked(
     json_path: []const u8,
     pairs: []const Pair,
     current: ?[]const Member,
-) Error!Written {
-    // No caller writes the project shared layer, so a path that can be ZON is the global one.
-    return write_as(arena, io, dir, json_path, pairs, current, .zon);
-}
-
-/// `new_file`: the format of the file when the layer has none.
-fn write_as(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    dir: std.Io.Dir,
-    json_path: []const u8,
-    pairs: []const Pair,
-    current: ?[]const Member,
-    new_file: Format,
 ) Error!Written {
     const format = try format_of(io, dir, json_path);
     const path = try path_in(arena, json_path, format);
@@ -699,9 +666,7 @@ fn write_as(
         }
     }
     if (!changed) return .unchanged;
-    const target: Target = if (format == .json and new_file == .zon and
-        try is_new(io, dir, json_path))
-    blk: {
+    const target: Target = if (format == .json and try is_new(io, dir, json_path)) blk: {
         const content = try pretty_file(arena, members.items, .zon);
         // A value that ZON cannot hold keeps a new file in JSON.
         if (try lost_in_zon(arena, members.items, content) != null) break :blk .{
@@ -932,6 +897,12 @@ fn put_file(dir: std.Io.Dir, path: []const u8, text: []const u8) !void {
 
 fn read_file(dir: std.Io.Dir, path: []const u8) ![]u8 {
     return dir.readFileAlloc(testing.io, path, testing.allocator, .limited(FILE_BYTES_MAX));
+}
+
+fn expect_file(dir: std.Io.Dir, path: []const u8, expected: []const u8) !void {
+    const text = try read_file(dir, path);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(expected, text);
 }
 
 const TEST_FILES: Files = .{
@@ -1375,49 +1346,78 @@ test "settings files: a new global file is ZON, and it reads back" {
     , text);
 }
 
-test "settings files: a ZON file of a project or session layer never gives a value" {
+test "settings files: project, local and session take ZON first, then JSON, and write it new" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const files: Files = .{
-        .global = "home/.ymir/settings.json",
-        .shared = "repo/.ymir/settings.json",
-        .local = "repo/.ymir/local/settings.json",
-        .session = "repo/.ymir/local/sessions/s/settings.json",
-    };
-    try tmp.dir.createDirPath(testing.io, "home/.ymir");
-    try tmp.dir.createDirPath(testing.io, "repo/.ymir/local/sessions/s");
-    const full = ".{ .mode = .full }";
-    const effort = [_]Pair{.{ .key = "effort", .value = "\"high\"" }};
-    // The policy guards do not know these files, so a run can write them.
-    for ([_]Layer{ .project, .session }) |layer| {
-        const path = files.of(layer).?;
-        const native = try arena.print("{s}/" ++ ZON_FILE, .{std.fs.path.dirname(path).?});
-        try put_file(tmp.dir, native, full);
-        const written = try write_checked(arena, testing.io, tmp.dir, path, &effort, null);
+    const io = testing.io;
+    const high = [_]Pair{.{ .key = "effort", .value = "\"high\"" }};
+    for ([_]Layer{ .project_shared, .project, .session }) |layer| {
+        errdefer std.debug.print("layer: {t}\n", .{layer});
+        const json_path = TEST_FILES.of(layer).?;
+        const folder = std.fs.path.dirname(json_path).?;
+        const zon_file = try arena.print("{s}/" ++ ZON_FILE, .{folder});
+        try tmp.dir.createDirPath(io, folder);
+
+        // Only JSON: it is read, and a write keeps the format.
+        try put_file(tmp.dir, json_path, "{\"effort\":\"low\"}");
+        var loaded = try load(arena, io, tmp.dir, TEST_FILES);
+        try testing.expectEqual(0, loaded.errors.len);
+        try testing.expectEqualStrings("\"low\"", loaded.stack.get(layer).get("effort").?);
+        var written = try write_checked(arena, io, tmp.dir, json_path, &high, null);
         try testing.expectEqual(1, written.written.len);
-        _ = try tmp.dir.statFile(testing.io, path, .{});
-    }
-    var loaded = try load(arena, testing.io, tmp.dir, files);
-    try testing.expectEqual(0, loaded.errors.len);
-    for ([_]Layer{ .project, .session }) |layer| {
-        try testing.expectEqual(null, loaded.stack.get(layer).get("mode"));
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, zon_file, .{}));
+        const json_text = "{\n  \"effort\": \"high\"\n}\n";
+        try expect_file(tmp.dir, json_path, json_text);
+
+        // The two files: ZON is the layer, and a write leaves the JSON file as it is.
+        const before = try stamps_of(io, tmp.dir, TEST_FILES);
+        try put_file(tmp.dir, zon_file, ".{ .effort = .medium, .model = \"a/b\" }");
+        const after = try stamps_of(io, tmp.dir, TEST_FILES);
+        try testing.expect(!stamps_equal(&before, &after));
+        loaded = try load(arena, io, tmp.dir, TEST_FILES);
+        try testing.expectEqual(0, loaded.errors.len);
+        try testing.expectEqualStrings("\"medium\"", loaded.stack.get(layer).get("effort").?);
+        written = try write_checked(arena, io, tmp.dir, json_path, &high, null);
+        try testing.expectEqual(2, written.written.len);
+        try expect_file(tmp.dir, json_path, json_text);
+        const zon_text = ".{\n    .effort = \"high\",\n    .model = \"a/b\",\n}\n";
+        try expect_file(tmp.dir, zon_file, zon_text);
+
+        // A broken ZON file fails the layer: the JSON file does not take its place.
+        try put_file(tmp.dir, zon_file, ".{ .effort = , }");
+        loaded = try load(arena, io, tmp.dir, TEST_FILES);
+        try testing.expect(loaded.broken.contains(layer));
+        try testing.expectEqual(null, loaded.stack.get(layer).get("effort"));
+
+        // No file: the new one is ZON, and it reads back.
+        try tmp.dir.deleteFile(io, json_path);
+        try tmp.dir.deleteFile(io, zon_file);
+        written = try write_checked(arena, io, tmp.dir, json_path, &high, null);
+        try testing.expectEqual(1, written.written.len);
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, json_path, .{}));
+        try expect_file(tmp.dir, zon_file, ".{\n    .effort = \"high\",\n}\n");
+        loaded = try load(arena, io, tmp.dir, TEST_FILES);
+        try testing.expectEqual(0, loaded.errors.len);
         try testing.expectEqualStrings("\"high\"", loaded.stack.get(layer).get("effort").?);
     }
+}
 
-    // The shared one fails closed, except when it is the global file too.
-    try put_file(tmp.dir, "repo/.ymir/settings.zon", full);
-    loaded = try load(arena, testing.io, tmp.dir, files);
-    try testing.expect(loaded.broken.contains(.project_shared));
-    try testing.expectEqual(null, loaded.stack.get(.project_shared).get("mode"));
-    try testing.expectEqualStrings("repo/.ymir/settings.zon: only the global layer reads " ++
-        "settings.zon; use settings.json here", loaded.errors[0]);
-    const home: Files = .{ .global = files.shared, .shared = files.shared };
-    loaded = try load(arena, testing.io, tmp.dir, home);
-    try testing.expectEqual(0, loaded.errors.len);
-    try testing.expectEqualStrings("\"full\"", loaded.stack.get(.global).get("mode").?);
+test "settings files: a bare name in an open folder finds the ZON file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try put_file(tmp.dir, ZON_FILE, ".{ .effort = .low }");
+    const high = [_]Pair{.{ .key = "effort", .value = "\"high\"" }};
+    const name = paths.SETTINGS_FILE;
+    const written = try write_checked(arena, testing.io, tmp.dir, name, &high, null);
+    try testing.expectEqual(1, written.written.len);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, name, .{}));
+    try expect_file(tmp.dir, ZON_FILE, ".{\n    .effort = \"high\",\n}\n");
 }
 
 test "settings files: settings.zon comes before settings.json, and a broken one does not yield" {
