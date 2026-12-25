@@ -1137,8 +1137,15 @@ test "codemode description: dynamic check and tests projection respects capabili
         .disabled_caps = CapabilitySet.initOne(.mcp),
     });
     try testing.expect(std.mem.find(u8, no_mcp, "- mcp.<server>.<tool>{...}") == null);
-    try testing.expect(std.mem.find(u8, both, "#ref:ast") != null);
-    try testing.expect(std.mem.find(u8, both, "#ref:orm") != null);
-    try testing.expect(std.mem.find(u8, both, "#ref:edit") != null);
-    try testing.expect(std.mem.find(u8, both, "#ref:compose") != null);
+    const ref_ast = texts.embedded(.system, .ref_ast);
+    const ref_orm = texts.embedded(.system, .ref_orm);
+    const ref_edit = texts.embedded(.system, .ref_edit);
+    const ref_compose = texts.embedded(.system, .ref_compose);
+    try testing.expectEqual(@as(usize, "#ref:ast:".len + 4), ref_ast.len);
+    try testing.expectEqual(@as(usize, "#ref:edit:".len + 4), ref_edit.len);
+    try testing.expect(std.mem.find(u8, both, ref_ast) != null);
+    try testing.expect(std.mem.find(u8, both, ref_orm) != null);
+    try testing.expect(std.mem.find(u8, both, ref_edit) != null);
+    try testing.expect(std.mem.find(u8, both, ref_compose) != null);
+    try testing.expect(std.mem.find(u8, texts.embedded(.system, .summary_note), ref_edit) != null);
 }

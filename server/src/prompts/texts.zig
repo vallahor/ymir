@@ -121,7 +121,23 @@ const EMBEDDED = embedded_texts: {
 };
 
 /// The most levels of includes: a text, its parts and their parts.
-const INCLUDE_DEPTH_MAX = 3;
+const INCLUDE_DEPTH_MAX = 4;
+
+fn ref_hash_hex(text: []const u8) [4]u8 {
+    var h: u32 = 2166136261;
+    for (text) |b| {
+        h ^= b;
+        h *%= 16777619;
+    }
+    const folded: u16 = @truncate(h ^ (h >> 16));
+    const hex = "0123456789abcdef";
+    return .{
+        hex[(folded >> 12) & 0xf],
+        hex[(folded >> 8) & 0xf],
+        hex[(folded >> 4) & 0xf],
+        hex[folded & 0xf],
+    };
+}
 
 fn expand_comptime(comptime text: []const u8, comptime depth: u8) []const u8 {
     comptime {
@@ -131,6 +147,15 @@ fn expand_comptime(comptime text: []const u8, comptime depth: u8) []const u8 {
         var copied: usize = 0;
         while (walk.next()) |hole| {
             if (!hole.is_include()) continue;
+            if (std.mem.cutPrefix(u8, hole.name, "hash.")) |target| {
+                const id = find_name(target) orelse
+                    @compileError("a prompt hashes an unknown text: " ++ hole.name);
+                const resolved = expand_comptime(RAW[@backingInt(id)], depth + 1);
+                const tag = ref_hash_hex(resolved);
+                out = out ++ text[copied..hole.start] ++ tag;
+                copied = hole.end;
+                continue;
+            }
             const id = find_name(hole.name) orelse
                 @compileError("a prompt includes an unknown text: " ++ hole.name);
             out = out ++ text[copied..hole.start] ++
@@ -324,7 +349,18 @@ fn expand(
     var copied: usize = 0;
     while (walk.next()) |hole| {
         if (!hole.is_include()) continue;
+        if (std.mem.cutPrefix(u8, hole.name, "hash.")) |target| {
+            const id = find_name(target).?;
+            // Wait until the referenced body has no unresolved includes before hashing.
+            if (has_include_hole(parts[@backingInt(id)])) continue;
+            const tag = ref_hash_hex(parts[@backingInt(id)]);
+            try out.appendSlice(arena, text[copied..hole.start]);
+            try out.appendSlice(arena, &tag);
+            copied = hole.end;
+            continue;
+        }
         const id = find_name(hole.name).?;
+        if (has_include_hole(parts[@backingInt(id)])) continue;
         try out.appendSlice(arena, text[copied..hole.start]);
         try out.appendSlice(arena, parts[@backingInt(id)]);
         copied = hole.end;
@@ -332,6 +368,12 @@ fn expand(
     if (copied == 0) return text;
     try out.appendSlice(arena, text[copied..]);
     return out.items;
+}
+
+fn has_include_hole(text: []const u8) bool {
+    var walk: Placeholders = .{ .text = text };
+    while (walk.next()) |hole| if (hole.is_include()) return true;
+    return false;
 }
 
 /// One value of a placeholder.
@@ -360,4 +402,30 @@ pub fn render_alloc(
     var out: Writer.Allocating = .init(arena);
     render(&out.writer, text, values) catch return error.OutOfMemory;
     return out.written();
+}
+
+test "prompts texts: content-hashed #ref tags sync across head, tool, fold, overrides" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const orig_edit = embedded(.system, .ref_edit);
+    try testing.expect(std.mem.startsWith(u8, orig_edit, "#ref:edit:"));
+    try testing.expectEqual(@as(usize, "#ref:edit:".len + 4), orig_edit.len);
+    try testing.expect(std.mem.find(u8, embedded(.system, .head_edit), orig_edit) != null);
+    try testing.expect(std.mem.find(u8, embedded(.codemode, .core_edit), orig_edit) != null);
+    try testing.expect(std.mem.find(u8, embedded(.system, .summary_note), orig_edit) != null);
+
+    defer reset();
+    try install(arena, &.{.{
+        .id = id_of(.system, .ref_edit_body),
+        .text = "custom edit anchor body for hash tracking",
+    }});
+    const updated_edit = get(.system, .ref_edit);
+    try testing.expect(std.mem.startsWith(u8, updated_edit, "#ref:edit:"));
+    try testing.expect(!std.mem.eql(u8, orig_edit, updated_edit));
+    try testing.expect(std.mem.find(u8, get(.system, .head_edit), updated_edit) != null);
+    try testing.expect(std.mem.find(u8, get(.codemode, .core_edit), updated_edit) != null);
+    try testing.expect(std.mem.find(u8, get(.system, .summary_note), updated_edit) != null);
 }

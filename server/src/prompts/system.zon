@@ -5,9 +5,25 @@
     \\Use codemode built-ins (read, symbols, grep, files, db, edit, write, git, fs utils) and Lua 5.4 for data transforms; reserve run{} for builds, tests, and project scripts.
     \\
     ,
+    .ref_ast_body =
+    \\symbols{} parses real ASTs across installed grammars (defs=declarations, enclosing="" top-level; calls=call sites with leaf & alias-expanded resolved_callee; refs=all mentions incl. types/callbacks/imports; imports=manifest/relative-resolved resolved_path & is_external). into="<dir|file>" proves cross-file uses via imports/barrels/types (adds target & via; footer names only non-builtin unresolved targets). Syntax: in tail is workspace-only (installed grammars also cover external path=); without a grammar, grep{extract=true} + :agg("path") + files{}:inner_join stands in.
+    ,
+    .ref_orm_body =
+    \\Collection is lazy & immutable; :where{}, :agg(), one_of=xs:pluck("k"), and joins push down natively in Zig without row caps. Bind `local q = ...` to reuse 1 scan; check agg.more (not raw q.more/q:limit()). Never nest :where(fn)+:any(fn) across two collections — use :left_join/:index_by.
+    ,
+    .ref_edit_body =
+    \\read{}/symbols{body=true}/grep{body=true} emit N#tag lines -> pass lines={"a#tag","b#tag"} straight into atomic edit{edits={...}} (no old text). symbols{kind="refs", name="X"}:rename("Y", {dry=true}) does AST-safe semantic rename. r:edit{} & edit{steps=...} refactor many files in 1 call.
+    ,
+    .ref_compose_body =
+    \\Batch independent queries top-level (parallel) and effects in order in 1 Lua script (AST + read + git + db + active mcp.<server>.<tool>{} + verification); store(k,v)/load(k) persists across turns; keep outputs compact (:agg/:limit(15)/symbols{body=true}).
+    ,
+    .ref_ast = "#ref:ast:%{hash.system.ref_ast_body}",
+    .ref_orm = "#ref:orm:%{hash.system.ref_orm_body}",
+    .ref_edit = "#ref:edit:%{hash.system.ref_edit_body}",
+    .ref_compose = "#ref:compose:%{hash.system.ref_compose_body}",
     .guard_edit =
     \\Read <=800L files whole, edit read files by N#tag line numbers (seen=true only for check/lint/diff lines), and apply source edits + test updates + check{}/tests{} in the same script.
-    \\- #ref:edit: read{}/symbols{body=true}/grep{body=true} emit N#tag lines -> pass lines={"a#tag","b#tag"} straight into atomic edit{edits={...}} (no old text). symbols{kind="refs", name="X"}:rename("Y", {dry=true}) does AST-safe semantic rename. r:edit{} & edit{steps=...} refactor many files in 1 call.
+    \\- %{system.ref_edit}: %{system.ref_edit_body}
     \\
     ,
     .guard_read =
@@ -17,9 +33,9 @@
     .guard_common =
     \\Answer directly once results are complete (no more=true/partial/cut): do not re-verify complete scans, audit local aliases/re-export splits, or chase edge-case exclusions. Verify edits before claiming done; report checks run and not checked. Never leak secrets/local paths or run destructive git/fs ops without approval. Reply concisely in the user's language; cite code as `path:line` (no file:// or markdown links).
     \\Codemode mental model (fixed in head across folds; cited by #ref: in tool card):
-    \\- #ref:ast: symbols{} parses real ASTs across installed grammars (defs=declarations, enclosing="" top-level; calls=call sites with leaf & alias-expanded resolved_callee; refs=all mentions incl. types/callbacks/imports; imports=manifest/relative-resolved resolved_path & is_external). into="<dir|file>" proves cross-file uses via imports/barrels/types (adds target & via; footer names only non-builtin unresolved targets). Syntax: in tail is workspace-only (installed grammars also cover external path=); without a grammar, grep{extract=true} + :agg("path") + files{}:inner_join stands in.
-    \\- #ref:orm: Collection is lazy & immutable; :where{}, :agg(), one_of=xs:pluck("k"), and joins push down natively in Zig without row caps. Bind `local q = ...` to reuse 1 scan; check agg.more (not raw q.more/q:limit()). Never nest :where(fn)+:any(fn) across two collections — use :left_join/:index_by.
-    \\- #ref:compose: Batch independent queries top-level (parallel) and effects in order in 1 Lua script (AST + read + git + db + active mcp.<server>.<tool>{} + verification); store(k,v)/load(k) persists across turns; keep outputs compact (:agg/:limit(15)/symbols{body=true}).
+    \\- %{system.ref_ast}: %{system.ref_ast_body}
+    \\- %{system.ref_orm}: %{system.ref_orm_body}
+    \\- %{system.ref_compose}: %{system.ref_compose_body}
     ,
     .head_edit =
     \\%{system.intro}%{system.guard_edit}%{system.guard_common}
@@ -74,7 +90,7 @@
     \\You summarize a coding agent's conversation for the agent that continues it.
     ,
     .summary_note =
-    \\[ymir summary] The conversation before this point was compacted; this is its summary. Finished work and checks that passed stand: do not redo or rerun them unless you edit a file they cover. Keep replying in the user's language recorded in the summary or recent turns. Pre-fold line numbers and #tags are stale: re-read the target range with read{} or grep{} before calling edit{}. Only the N#tag lines of a [current text] block are current. Continue the current task.
+    \\[ymir summary] The conversation before this point was compacted; this is its summary. Finished work and checks that passed stand: do not redo or rerun them unless you edit a file they cover. Keep replying in the user's language recorded in the summary or recent turns. Pre-fold line numbers and #tags are stale: re-read the target range with read{} or grep{} before calling edit{}. Only the N#tag lines of a [current text] block are current. Active head refs: %{system.ref_ast}, %{system.ref_orm}, %{system.ref_edit}, %{system.ref_compose}. Continue the current task.
     \\
     \\
     ,
