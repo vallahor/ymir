@@ -307,7 +307,9 @@ pub const Model = struct {
         var ttfts: std.ArrayList(i64) = .empty;
         for (result.lanes) |lane| {
             for (lane.turns) |turn| {
-                const dur = if (turn.answer > turn.start)
+                const dur = if (turn.first > turn.start)
+                    turn.first - turn.start
+                else if (turn.answer > turn.start)
                     turn.answer - turn.start
                 else if (turn.end > turn.start)
                     turn.end - turn.start
@@ -826,4 +828,25 @@ test "profiler model: p95, max, TTFT latency histogram, and zone category mappin
     try testing.expectEqual(ZoneCategory.codemode, tool_category("codemode"));
     try testing.expectEqual(ZoneCategory.check, tool_category("check"));
     try testing.expectEqual(ZoneCategory.tools, tool_category("read"));
+}
+
+test "profiler model: TTFT prefers recorded turn.first over answer duration" {
+    const lanes = [_]Lane{
+        .{
+            .run = "s_ttft",
+            .turns = &.{
+                .{ .start = 1_000, .first = 1_900, .answer = 10_000, .end = 12_000, .measured = true },
+                .{ .start = 13_000, .first = 13_300, .answer = 18_000, .end = 18_000, .measured = true },
+                .{ .start = 20_000, .first = 0, .answer = 21_500, .end = 22_000, .measured = true },
+            },
+        },
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const model: Model = try .init(arena_state.allocator(), .{ .lanes = &lanes });
+    // Sorted TTFTs: 300ms (recorded first), 900ms (recorded first), 1500ms (fallback answer-start).
+    try testing.expectEqual(@as(i64, 900), model.ttft_p50_ms);
+    try testing.expectEqual(@as(i64, 1500), model.ttft_p95_ms);
+    try testing.expectEqual(@as(i64, 900), model.ttft_mean_ms);
+    try testing.expectEqual(@as(i64, 1500), model.latency_max_ms);
 }

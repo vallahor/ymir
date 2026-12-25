@@ -308,10 +308,18 @@ pub const ProfilerView = struct {
                 first and model.lanes.len > FOLD_OVER and lane.depth == 1 and lane.turns.len > 0;
         }
         if (view.picked) |*pick| {
-            if (lane_of(&model, old.lanes[pick.lane].run)) |lane|
-                pick.lane = lane
-            else
-                view.picked = null;
+            if (pick.lane < old.lanes.len) {
+                if (lane_of(&model, old.lanes[pick.lane].run)) |lane| {
+                    const valid = switch (pick.kind) {
+                        .turn => pick.index < model.lanes[lane].turns.len,
+                        .tool => pick.index < model.lanes[lane].tools.len,
+                    };
+                    if (valid)
+                        pick.lane = lane
+                    else
+                        view.picked = null;
+                } else view.picked = null;
+            } else view.picked = null;
         }
         if (view.focus < old.lanes.len)
             view.focus = lane_of(&model, old.lanes[view.focus].run) orelse 0;
@@ -1574,6 +1582,7 @@ pub const ProfilerView = struct {
         table: Table,
         row: u32,
     ) Error!void {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
         const depth: f32 = switch (table) {
             .tools => 0,
             .runs => @floatFromInt(std.math.clamp(view.model.lanes[row].depth, 0, DEPTH_SHOWN_MAX)),
@@ -1581,12 +1590,13 @@ pub const ProfilerView = struct {
         if (depth > 0) try blank(ctx, @src(), .{ .fixed = depth * sizes.depth });
         const pixels = ctx.metrics.unit == .pixel;
         const side = if (pixels) 8 * sizes.unit else 1;
+        const fill = switch (table) {
+            .tools => tool_fill_rgba(view.model.tools[row].name, tokens),
+            .runs => if (row == 0) tokens.accent_fill else tokens.purple,
+        };
         const dot = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .w(.{ .fixed = side }).h(.{ .fixed = side }).rounded(.round)
-            .bg(switch (table) {
-            .tools => tool_color(view.model.tools[row].name),
-            .runs => if (row == 0) .accent else .success,
-        }));
+            .fill_override(fill));
         dot.end(ctx);
         try blank(ctx, @src(), .{ .fixed = if (pixels) 8 * sizes.unit else 1 });
     }
@@ -1848,8 +1858,10 @@ pub const ProfilerView = struct {
         lane_idx: u32,
         turn_idx: u32,
     ) Error!void {
-        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        if (lane_idx >= view.model.lanes.len) return;
         const lane = view.model.lanes[lane_idx];
+        if (turn_idx >= lane.turns.len) return;
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
         const turn = lane.turns[turn_idx];
         const turn_dur = @max(turn.end - turn.start, 1);
         var count: usize = 0;
@@ -2057,23 +2069,6 @@ fn tool_fill_rgba(name: []const u8, tokens: titan.themes.SemanticTokens) titan.c
         .check => tokens.purple,
     };
 }
-
-fn tool_color(name: []const u8) ColorToken {
-    const family = std.meta.stringToEnum(Family, name) orelse {
-        const others = [_]ColorToken{ .tool, .focus, .muted, .border_focus };
-        var hash: u32 = 0;
-        for (name) |byte| hash = hash *% 31 +% byte;
-        return others[hash % others.len];
-    };
-    return switch (family) {
-        .bash => .warning,
-        .codemode => .tool,
-        .read, .ls => .accent,
-        .edit, .write => .success,
-        .grep, .find, .lsp => .focus,
-        .check => .muted,
-    };
-}
 /// An empty box of a fixed width.
 fn blank(ctx: *Context, comptime src: std.lang.SourceLocation, width: element.Sizing) Error!void {
     const box = try elements.open(ctx).begin_and_close(ctx, div().at(src).w(width));
@@ -2121,6 +2116,48 @@ test "profiler view: a failed read names the failure, not an empty profile" {
     _ = try t.settle(ctx, &screen);
     try std.testing.expect(std.mem.find(u8, t.recorded(), "The profile is not available") != null);
     try std.testing.expect(std.mem.find(u8, t.recorded(), "No model calls to show") == null);
+}
+
+test "profiler view: set_profile clears stale picked turn index and draw_info stays safe" {
+    const gpa = std.testing.allocator;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 900, .height = 600 }, 1));
+    defer t.deinit();
+    var view: ProfilerView = .{};
+    defer view.deinit();
+
+    const two_turns = [_]wire.XProfileLane{.{
+        .run = "s_1",
+        .turns = &.{
+            .{ .start = 1_000, .first = 1_200, .answer = 2_000, .end = 3_000, .measured = true },
+            .{ .start = 3_000, .first = 3_200, .answer = 4_000, .end = 5_000, .measured = true },
+        },
+    }};
+    const arena1: std.heap.ArenaAllocator = .init(gpa);
+    try view.set_profile(arena1, .{ .lanes = &two_turns }, 5_000);
+    view.picked = .{ .kind = .turn, .lane = 0, .index = 1 };
+
+    const one_turn = [_]wire.XProfileLane{.{
+        .run = "s_1",
+        .turns = &.{
+            .{ .start = 1_000, .first = 1_200, .answer = 2_000, .end = 3_000, .measured = true },
+        },
+    }};
+    const arena2: std.heap.ArenaAllocator = .init(gpa);
+    try view.set_profile(arena2, .{ .lanes = &one_turn }, 6_000);
+    try std.testing.expectEqual(@as(?Pick, null), view.picked);
+
+    // Also confirm draw_info guards an out-of-bounds pick index defensively.
+    view.picked = .{ .kind = .turn, .lane = 0, .index = 5 };
+    const Screen = struct {
+        view: *ProfilerView,
+        pub fn run(self: *@This(), c: *Context) Error!void {
+            try self.view.draw_info(c, .grow);
+        }
+    };
+    var screen: Screen = .{ .view = &view };
+    _ = try t.settle(ctx, &screen);
 }
 
 test "profiler view: SurfaceMode transitions and cross-jump actions" {
