@@ -10,6 +10,11 @@ const timeline_file = ymir_client.timeline;
 const Icon = titan.command.Icon;
 const State = timeline_file.State;
 
+const RowView = timeline_file.RowView;
+const lua_format = ymir_client.lua_format;
+const script_card = ymir_client.script_card;
+const clip_utf8 = ymir_client.markdown.clip_utf8;
+
 const tool_words = ymir_client.tool_words;
 pub const LABEL_BYTES_MAX = tool_words.LABEL_BYTES_MAX;
 pub const tool_label = tool_words.tool_label;
@@ -262,6 +267,462 @@ pub fn ymir_tool_summary(
         },
     }
 }
+
+/// How much of a script call its card shows: its line; the files, commands and returned fields;
+/// or also the code and the raw output.
+pub const ToolDisclosure = enum { compact, summary, full };
+
+const PART_SEPARATOR = " · ";
+/// The bytes of one path, command or value in a line of a script.
+const PART_BYTES_MAX = 120;
+/// The bytes of a source that `ScriptVerb.of_source` reads. The line of a script draws in each
+/// frame, so what it reads of a source, an output or a patch has a limit.
+const SOURCE_SCAN_BYTES_MAX = 4 * 1024;
+/// The bytes at each end of an output, or of the arguments, that a script summary reads.
+const OUTPUT_SCAN_BYTES_MAX = 4 * 1024;
+/// The bytes of all patches together that the lines of one open script count.
+const PATCH_SCAN_BYTES_MAX = 16 * 1024;
+
+/// The full lines at the start of `output`, at most `OUTPUT_SCAN_BYTES_MAX` bytes. A first line
+/// that is longer is cut.
+fn head_of(output: []const u8) []const u8 {
+    if (output.len <= OUTPUT_SCAN_BYTES_MAX) return output;
+    const head = output[0..OUTPUT_SCAN_BYTES_MAX];
+    return head[0 .. std.mem.findScalarLast(u8, head, '\n') orelse head.len];
+}
+
+/// The full lines at the end of `output`, at most `OUTPUT_SCAN_BYTES_MAX` bytes: the receipts of
+/// the server are there. Empty when the last line is longer.
+fn tail_of(output: []const u8) []const u8 {
+    if (output.len <= OUTPUT_SCAN_BYTES_MAX) return output;
+    const tail = output[output.len - OUTPUT_SCAN_BYTES_MAX ..];
+    return tail[if (std.mem.findScalar(u8, tail, '\n')) |at| at + 1 else tail.len..];
+}
+
+/// One line of text in a fixed buffer. A part that does not fit ends the line with "…".
+pub const FactLine = struct {
+    bytes: [script_card.LINE_BYTES_MAX]u8 = undefined,
+    len: u32 = 0,
+    is_cut: bool = false,
+
+    const CUT = PART_SEPARATOR ++ "…";
+
+    pub fn text(line: *const FactLine) []const u8 {
+        return line.bytes[0..line.len];
+    }
+
+    fn part(line: *FactLine, comptime fmt: []const u8, args: anytype) void {
+        if (line.is_cut) return;
+        const room = line.bytes[line.len .. line.bytes.len - CUT.len];
+        const lead = if (line.len > 0) PART_SEPARATOR else "";
+        if (std.mem.print(room, "{s}" ++ fmt, .{lead} ++ args)) |written| {
+            line.len += @intCast(written.len);
+        } else |err| switch (err) {
+            error.NoSpaceLeft => line.cut(),
+        }
+    }
+
+    /// Ends the line: it has more parts than it shows.
+    fn cut(line: *FactLine) void {
+        if (line.is_cut) return;
+        const mark = if (line.len > 0) CUT else "…";
+        @memcpy(line.bytes[line.len..][0..mark.len], mark);
+        line.len += @intCast(mark.len);
+        line.is_cut = true;
+    }
+};
+
+/// What a script does, by the calls in its code.
+const ScriptVerb = enum {
+    read,
+    search,
+    edit,
+    git,
+    run,
+    check,
+    tests,
+
+    const CALLS: std.StaticStringMap(ScriptVerb) = .initComptime(.{
+        .{ "read", .read },    .{ "grep", .search }, .{ "symbols", .search },
+        .{ "files", .search }, .{ "edit", .edit },   .{ "write", .edit },
+        .{ "git", .git },      .{ "run", .run },     .{ "bash", .run },
+        .{ "check", .check },  .{ "tests", .tests },
+    });
+
+    fn label(verb: ScriptVerb) []const u8 {
+        return switch (verb) {
+            .read => "Read",
+            .search => "Search",
+            .edit => "Edit",
+            .git => "Git",
+            .run => "Run",
+            .check => "Check",
+            .tests => "Tests",
+        };
+    }
+
+    /// The verbs of the calls in `source`; a name in a string or a comment is no call.
+    fn of_source(source: []const u8) std.EnumSet(ScriptVerb) {
+        var verbs: std.EnumSet(ScriptVerb) = .empty;
+        const scanned = source[0..@min(source.len, SOURCE_SCAN_BYTES_MAX)];
+        var lexer: lua_format.Lexer = .{ .source = scanned };
+        var is_name_free = true;
+        var pending: ?ScriptVerb = null;
+        // Code that does not parse, or that ends at the limit, keeps the verbs before it.
+        while (lexer.next() catch null) |token| {
+            switch (token.kind) {
+                .brace_open, .paren_open => if (pending) |verb| verbs.insert(verb),
+                else => {},
+            }
+            pending = if (token.kind == .name and is_name_free)
+                CALLS.get(scanned[token.start..token.end])
+            else
+                null;
+            is_name_free = switch (token.kind) {
+                .dot, .colon, .kw_function => false,
+                else => true,
+            };
+        }
+        return verbs;
+    }
+};
+
+/// The `net:` line that the server adds to the output of a script with effects.
+const NetReceipt = union(enum) {
+    /// The calls changed no file, also when one of them is an edit.
+    no_change,
+    changed: Changed,
+
+    const Changed = struct {
+        files: u32,
+        add: u32,
+        del: u32,
+        /// Each path with its own counts.
+        paths: []const u8,
+    };
+
+    /// null: `output` has no such line.
+    fn of(output: []const u8) ?NetReceipt {
+        var lines = std.mem.splitBackwardsScalar(u8, tail_of(output), '\n');
+        while (lines.next()) |line| {
+            const text = std.mem.cutPrefix(u8, line, "net: ") orelse continue;
+            if (std.mem.eql(u8, text, "no file changed")) return .no_change;
+            return .{ .changed = parse(text) orelse return null };
+        }
+        return null;
+    }
+
+    fn parse(text: []const u8) ?Changed {
+        const counts, const paths = std.mem.cut(u8, text, ": ") orelse return null;
+        var words = std.mem.tokenizeScalar(u8, counts, ' ');
+        const files = words.next() orelse return null;
+        const noun = words.next() orelse return null;
+        if (!std.mem.startsWith(u8, noun, "file")) return null;
+        const add = words.next() orelse return null;
+        const del = words.next() orelse return null;
+        if (add[0] != '+' or del[0] != '-') return null;
+        return .{
+            .files = std.fmt.parseInt(u32, files, 10) catch return null,
+            .add = std.fmt.parseInt(u32, add[1..], 10) catch return null,
+            .del = std.fmt.parseInt(u32, del[1..], 10) catch return null,
+            .paths = paths,
+        };
+    }
+};
+
+/// The code of a line `exit N` or `exit: N`; null for other text.
+fn exit_line(line: []const u8) ?u32 {
+    if (!std.mem.startsWith(u8, line, "exit")) return null;
+    const digits = std.mem.trimStart(u8, line["exit".len..], ": ");
+    return std.fmt.parseInt(u32, digits, 10) catch null;
+}
+
+/// Whether an output says that its checks passed: its top `ok` fields and `exit` lines, where one
+/// failure decides; null: it does not say it. With `has_commands` a plain `ok` or `exit` can be
+/// that of a command, so only a field with the name of a check counts.
+fn output_verdict(output: []const u8, has_commands: bool) ?bool {
+    var verdict: ?bool = null;
+    for ([_][]const u8{ head_of(output), tail_of(output) }) |part| {
+        var lines = std.mem.splitScalar(u8, part, '\n');
+        while (lines.next()) |raw| {
+            const passed = line_verdict(std.mem.trimEnd(u8, raw, " \t\r"), has_commands) orelse
+                continue;
+            if (!passed) return false;
+            verdict = true;
+        }
+    }
+    // The lines between the two parts can have a failure.
+    return if (output.len <= 2 * OUTPUT_SCAN_BYTES_MAX) verdict else null;
+}
+
+fn line_verdict(line: []const u8, has_commands: bool) ?bool {
+    if (exit_line(line)) |code| return if (has_commands) null else code == 0;
+    const key, const value = std.mem.cut(u8, line, ": ") orelse return null;
+    const is_named = std.mem.endsWith(u8, key, "_ok") and
+        (std.mem.startsWith(u8, key, "check") or std.mem.startsWith(u8, key, "test"));
+    const is_plain = std.mem.eql(u8, key, "ok") or std.mem.endsWith(u8, key, "_ok");
+    if (!is_named and (has_commands or !is_plain)) return null;
+    if (std.mem.eql(u8, value, "true")) return true;
+    return if (std.mem.eql(u8, value, "false")) false else null;
+}
+
+fn has_script_error(output: []const u8) bool {
+    for ([_][]const u8{ head_of(output), tail_of(output) }) |part| {
+        var lines = std.mem.splitScalar(u8, part, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.eql(u8, std.mem.trim(u8, line, " \t\r"), "[script error]")) return true;
+        }
+    }
+    return false;
+}
+
+/// The `toolSummary` that the model gave in the arguments `args` (JSON); null: none. In the text
+/// of another argument the quotes have a backslash, so the key matches only as a key.
+fn given_summary(args: []const u8, buffer: *[script_card.LINE_BYTES_MAX]u8) ?[]const u8 {
+    if (args.len <= OUTPUT_SCAN_BYTES_MAX) return given_in(args, buffer);
+    // The code between the two parts is long; the key is before it or after it.
+    return given_in(args[0..OUTPUT_SCAN_BYTES_MAX], buffer) orelse
+        given_in(args[args.len - OUTPUT_SCAN_BYTES_MAX ..], buffer);
+}
+
+fn given_in(args: []const u8, buffer: *[script_card.LINE_BYTES_MAX]u8) ?[]const u8 {
+    const key = "\"toolSummary\":";
+    const at = std.mem.find(u8, args, key) orelse return null;
+    const value = args[at + key.len ..];
+    if (value.len == 0 or value[0] != '"') return null;
+    var end: usize = 1;
+    while (end < value.len and value[end] != '"') : (end += 1) {
+        if (value[end] == '\\') end += 1;
+    }
+    if (end >= value.len) return null;
+    var fixed: std.heap.FixedBufferAllocator = .init(buffer);
+    const text = std.json.parseFromSliceLeaky(
+        []const u8,
+        fixed.allocator(),
+        value[0 .. end + 1],
+        .{},
+    ) catch return null; // Longer than a line, or not JSON: the summary comes from the calls.
+    const line = script_card.first_line(text);
+    return if (line.len > 0) line else null;
+}
+
+/// The line of script `row`: the summary of the model, else what its receipts say that it did,
+/// else `known` (the summary of its calls), else the verbs of its code. With no call in the code
+/// either, `known` is the first line of the code.
+pub fn script_summary(
+    row: RowView,
+    known: []const u8,
+    has_calls: bool,
+    line: *FactLine,
+) []const u8 {
+    if (given_summary(row.extra, &line.bytes)) |given| return given;
+    const phase = script_card.Phase.of(row);
+    if (phase == .running and (has_calls or row.status_text.len > 0)) return known;
+    const verbs = ScriptVerb.of_source(script_card.source_of(row));
+    const output = if (phase == .running) "" else row.body;
+    const net: ?NetReceipt = .of(output);
+    const has_commands = verbs.contains(.run) or verbs.contains(.git);
+    const verdict = output_verdict(output, has_commands);
+    const checks = verbs.contains(.check) or verbs.contains(.tests);
+    const has_change = if (net) |receipt| receipt == .changed else false;
+    if (has_calls and !has_change and (verdict == null or !checks)) return known;
+
+    if (!has_calls) {
+        for ([_]ScriptVerb{ .read, .search }) |verb| {
+            if (verbs.contains(verb)) line.part("{s}", .{verb.label()});
+        }
+    }
+    const has_edit = !has_calls and verbs.contains(.edit);
+    if (net) |receipt| switch (receipt) {
+        .changed => |sum| {
+            const noun = if (sum.files == 1) "file" else "files";
+            line.part("Edit {d} {s} (+{d} -{d})", .{ sum.files, noun, sum.add, sum.del });
+        },
+        .no_change => if (has_edit) line.part("Edit (no file changed)", .{}),
+    } else if (has_edit) line.part("Edit", .{});
+    if (!has_calls) {
+        for ([_]ScriptVerb{ .git, .run }) |verb| {
+            if (verbs.contains(verb)) line.part("{s}", .{verb.label()});
+        }
+    }
+    if (checks) {
+        const name = if (!verbs.contains(.tests))
+            "Check"
+        else if (!verbs.contains(.check))
+            "Tests"
+        else
+            "Check and tests";
+        const result = if (verdict) |passed| if (passed) " ok" else " failed" else "";
+        line.part("{s}{s}", .{ name, result });
+    }
+    if (phase.is_failure() and has_script_error(output)) line.part("Script error", .{});
+    return if (line.len > 0) line.text() else known;
+}
+
+/// What an open script did: the files that it read and changed, its commands with their status,
+/// and the fields that it returned. An empty line has nothing to show.
+pub const ScriptFacts = struct {
+    files: FactLine = .{},
+    commands: FactLine = .{},
+    returned: FactLine = .{},
+    /// The script itself does not say what it changed: its calls do.
+    edits_from_calls: bool = false,
+    /// What is left of `PATCH_SCAN_BYTES_MAX`.
+    patch_bytes_left: u32 = PATCH_SCAN_BYTES_MAX,
+
+    pub fn init(script: RowView) ScriptFacts {
+        var facts: ScriptFacts = .{};
+        if (NetReceipt.of(script.body)) |net| {
+            switch (net) {
+                .changed => |sum| facts.files.part("Edited {s}", .{
+                    clip_utf8(sum.paths, 3 * PART_BYTES_MAX),
+                }),
+                .no_change => {},
+            }
+        } else if (script.patch.len > 0) {
+            facts.add_patch(script.patch);
+        } else {
+            facts.edits_from_calls = true;
+        }
+        if (script_card.Phase.of(script) == .passed)
+            facts.add_returned(script_card.output_of(script));
+        return facts;
+    }
+
+    /// Adds `call`, a call of the script. A call that did not complete says so.
+    pub fn add(facts: *ScriptFacts, call: RowView) void {
+        const subject = clip_utf8(script_card.first_line(head_of(call.subject)), PART_BYTES_MAX);
+        switch (call.detail.tool.verb) {
+            .read => if (subject.len > 0) switch (call.state) {
+                .completed => facts.files.part("Read {s}", .{subject}),
+                .pending, .running => facts.files.part("Read {s} (running)", .{subject}),
+                .failed => facts.files.part("Read {s} (failed)", .{subject}),
+            },
+            .edit, .write => if (subject.len > 0) switch (call.state) {
+                .completed => if (facts.edits_from_calls) {
+                    facts.add_edit(subject, facts.counts_of(call.patch));
+                },
+                .pending, .running => facts.files.part("Edit {s} (running)", .{subject}),
+                .failed => facts.files.part("Edit {s} (failed)", .{subject}),
+            },
+            .bash, .shell_list => facts.add_command(subject, call),
+            .other => if (ScriptVerb.CALLS.get(call.title)) |verb| switch (verb) {
+                .git, .run, .check, .tests => facts.add_command(verb.label(), call),
+                .read, .search, .edit => {},
+            },
+            .ls, .codemode, .ask_user => {},
+        }
+    }
+
+    fn add_command(facts: *ScriptFacts, name: []const u8, call: RowView) void {
+        if (facts.commands.is_cut) return;
+        const code = exit_code(tail_of(call.body)).code orelse
+            exit_line(script_card.first_line(head_of(call.body)));
+        if (code) |number| {
+            facts.commands.part("{s} (exit {d})", .{ name, number });
+        } else facts.commands.part("{s} ({s})", .{
+            name,
+            switch (call.state) {
+                .running, .pending => "running",
+                .failed => "failed",
+                // A check completes also when what it checked is not ok.
+                .completed => if (output_verdict(call.body, false) == false) "failed" else "ok",
+            },
+        });
+    }
+
+    /// The counts of `patch`; none when the patches of the script are too long to count.
+    fn counts_of(facts: *ScriptFacts, patch: []const u8) PatchCounts {
+        if (facts.files.is_cut or patch.len > facts.patch_bytes_left) return .{};
+        facts.patch_bytes_left -= @intCast(patch.len);
+        return .of(patch);
+    }
+
+    fn add_edit(facts: *ScriptFacts, path: []const u8, counts: PatchCounts) void {
+        if (counts.add + counts.del == 0) return facts.files.part("Edited {s}", .{path});
+        facts.files.part("Edited {s} +{d} -{d}", .{ path, counts.add, counts.del });
+    }
+
+    /// The files of the patch of a script: before the lines of each one is a line with its path.
+    fn add_patch(facts: *ScriptFacts, patch: []const u8) void {
+        var path: []const u8 = "";
+        var counts: PatchCounts = .{};
+        const is_whole = patch.len <= PATCH_SCAN_BYTES_MAX;
+        const scanned = if (is_whole) patch else patch[0..PATCH_SCAN_BYTES_MAX];
+        var lines = std.mem.splitScalar(u8, scanned, '\n');
+        while (lines.next()) |line| {
+            // The last line of a part can have half a path.
+            if (!is_whole and lines.index == null) break;
+            if (line.len > 0 and line[0] == timeline_file.PATCH_PATH_MARK) {
+                if (path.len > 0) facts.add_edit(path, counts);
+                path = clip_utf8(line[1..], PART_BYTES_MAX);
+                counts = .{};
+            } else counts.add_line(line);
+        }
+        // At the limit the last file is not counted to its end, and more files can follow.
+        if (path.len > 0) facts.add_edit(path, if (is_whole) counts else .{});
+        if (!is_whole) facts.files.cut();
+    }
+
+    /// The names of the top fields of `output`, each with its value when that is short.
+    fn add_returned(facts: *ScriptFacts, output: []const u8) void {
+        const value_bytes_max = 24;
+        const scanned = head_of(output);
+        defer if (scanned.len < output.len) facts.returned.cut();
+        var in_sections = false;
+        var lines = std.mem.splitScalar(u8, scanned, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.cutPrefix(u8, line, "=== ")) |rest| {
+                const name = std.mem.cutSuffix(u8, rest, " ===") orelse continue;
+                in_sections = true;
+                facts.returned.part("{s}", .{clip_utf8(name, PART_BYTES_MAX)});
+                continue;
+            }
+            // The lines of a section are its own text, not fields.
+            if (in_sections) continue;
+            var end: usize = 0;
+            while (end < line.len and (std.ascii.isAlphanumeric(line[end]) or line[end] == '_')) {
+                end += 1;
+            }
+            if (end == 0 or end == line.len or RECEIPTS.has(line[0..end])) continue;
+            const value = switch (line[end]) {
+                ':' => std.mem.trim(u8, line[end + 1 ..], " \r"),
+                '[' => "",
+                else => continue,
+            };
+            if (value.len == 0 or value.len > value_bytes_max) {
+                facts.returned.part("{s}", .{line[0..end]});
+            } else facts.returned.part("{s}: {s}", .{ line[0..end], value });
+        }
+    }
+
+    /// The lines that the server adds to the output: no field of the script.
+    const RECEIPTS: std.StaticStringMap(void) = .initComptime(.{
+        .{"net"},   .{"tree"},    .{"verified"}, .{"note"},
+        .{"shown"}, .{"summary"}, .{"trace"},    .{"not_run"},
+    });
+};
+
+const PatchCounts = struct {
+    add: u32 = 0,
+    del: u32 = 0,
+
+    fn of(patch: []const u8) PatchCounts {
+        var counts: PatchCounts = .{};
+        var lines = std.mem.splitScalar(u8, patch, '\n');
+        while (lines.next()) |line| counts.add_line(line);
+        return counts;
+    }
+
+    fn add_line(counts: *PatchCounts, line: []const u8) void {
+        if (line.len == 0) return;
+        switch (line[0]) {
+            '+' => counts.add += 1,
+            '-' => counts.del += 1,
+            else => {},
+        }
+    }
+};
 
 fn json_string(obj: std.json.ObjectMap, key: []const u8) []const u8 {
     const val = obj.get(key) orelse return "";

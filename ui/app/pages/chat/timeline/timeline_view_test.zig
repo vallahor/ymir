@@ -1491,12 +1491,15 @@ test "timeline notice: each message kind has its icon" {
         },
         .{ .text = "[ymir_subagent FAILED] **w** (runId `yw_2`)\\nx", .icon = "icon=circle_x" },
     };
-    inline for (cases) |case| {
-        var f = try notice_frame(case.text);
-        defer f.deinit();
-        const recorded = try f.record();
-        try testing.expect(std.mem.find(u8, recorded, case.icon) != null);
-    }
+    inline for (cases) |case| try expect_notice_icon(case.text, case.icon);
+}
+
+/// A function of its own, so that the stack holds the frame of one case at a time.
+fn expect_notice_icon(comptime text_json: []const u8, icon: []const u8) !void {
+    var f = try notice_frame(text_json);
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, icon) != null);
 }
 
 fn notice_frame_at(comptime text_json: []const u8, width: f32) !MarkdownFrame {
@@ -3042,6 +3045,7 @@ test "tool card: a click on a patched script row's line still opens the whole ro
     defer f.deinit();
     try open_group(&f);
     try click(&f, try label_center(&try f.frame(), "Script"));
+    try click(&f, try label_center(&try f.frame(), "Show script / raw output"));
     const open = try f.record();
     try testing.expect(std.mem.find(u8, open, "\"local\"") != null);
     try testing.expect(std.mem.find(u8, open, "Build Summary") != null);
@@ -3106,6 +3110,72 @@ test "script card: Code, then Executed calls (N) that starts closed, then Output
     const output_closed = try f.record();
     try testing.expect(std.mem.find(u8, output_closed, "\"one done\"") == null);
     _ = try text_at(output_closed, "\"Executed calls (2)\"");
+}
+
+test "script card: one line, then its summary, then the code and the raw output" {
+    const output = "ok: true\nnet: 2 files +14 -3: a.zig +10 -3, b.zig +4 -0";
+    var f = try script_card_frame(2, output);
+    defer f.deinit();
+    try open_group(&f);
+    const line = "\"Edit 2 files (+14 -3)\"";
+    const raw = [_][]const u8{ "\"local\"", "\"Output\"", "\"ok: true\"" };
+    const compact = try f.record();
+    _ = try text_at(compact, line);
+    for (raw ++ [_][]const u8{ "\"Files\"", "Show script" }) |text| {
+        try testing.expect(std.mem.find(u8, compact, text) == null);
+    }
+
+    const header = try label_center(&try f.frame(), "Script");
+    try click(&f, header);
+    const summary = try f.record();
+    const files = "\"Edited a.zig +10 -3, b.zig +4 -0 · Read f1.zig · Read f2.zig\"";
+    try testing.expect(try text_at(summary, "\"Files\"") < try text_at(summary, files));
+    try testing.expect(try text_at(summary, files) < try text_at(summary, "\"Returned\""));
+    // No call was a command: the summary has no empty line for them.
+    try testing.expect(std.mem.find(u8, summary, "\"Commands\"") == null);
+    for (raw[0..2]) |text| try testing.expect(std.mem.find(u8, summary, text) == null);
+
+    try click(&f, try label_center(&try f.frame(), "Show script / raw output"));
+    const full = try f.record();
+    for (raw) |text| _ = try text_at(full, text);
+    _ = try text_at(full, files);
+
+    try click(&f, try label_center(&try f.frame(), "Hide script / raw output"));
+    const again = try f.record();
+    for (raw[0..2]) |text| try testing.expect(std.mem.find(u8, again, text) == null);
+    try click(&f, header);
+    const closed = try f.record();
+    _ = try text_at(closed, line);
+    try testing.expect(std.mem.find(u8, closed, "\"Files\"") == null);
+
+    // The keys take the same steps, and a jump into the row shows all of it.
+    f.view.cursor = 0;
+    f.view.key(&f.timeline, .enter);
+    try testing.expectEqual(.summary, f.view.disclosure(0));
+    f.view.key(&f.timeline, .show_all);
+    try testing.expectEqual(.full, f.view.disclosure(0));
+    f.view.key(&f.timeline, .enter);
+    try testing.expectEqual(.compact, f.view.disclosure(0));
+    f.view.set_open(0, true);
+    try testing.expectEqual(.full, f.view.disclosure(0));
+}
+
+test "script card: a find in the output of an open summary shows the raw output" {
+    var f = try script_card_frame(2, "an output that is longer than the code\ndone");
+    defer f.deinit();
+    try open_group(&f);
+    try click(&f, try label_center(&try f.frame(), "Script"));
+    try testing.expectEqual(.summary, f.view.disclosure(0));
+    const query = "done";
+    @memcpy(f.view.find.query[0..query.len], query);
+    f.view.find.len = query.len;
+    f.view.find.shown = true;
+    _ = try f.frame();
+    try testing.expectEqual(.full, f.view.disclosure(0));
+    // The jump opens it once: later frames leave the row as it is.
+    _ = try f.frame();
+    try testing.expectEqual(.full, f.view.disclosure(0));
+    try testing.expect(std.mem.find(u8, try f.record(), "\"Output\"") != null);
 }
 
 // reference: src/gui/app_tool_groups.odin:29-31 (groupable: a tool item; its nested calls live

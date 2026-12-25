@@ -330,7 +330,9 @@ const OUTPUT_TRACK_INSET: f32 = 4;
 
 /// A part of an open script row after its code (lessons 126 and 132).
 /// The parts of an open script, and the named result of another tool.
-pub const Section = enum(u8) { calls, code, output, result };
+/// `files`, `commands` and `returned` are the lines of the summary of a script; `raw` is the
+/// button that shows its code and its output.
+pub const Section = enum(u8) { calls, code, output, result, files, commands, returned, raw };
 
 pub const LineKind = enum(u8) {
     /// The space before a message.
@@ -671,7 +673,9 @@ const RowFlags = bitpack struct(u16) {
     code_closed: bool = false,
     code_full: bool = false,
     calls_full: bool = false,
-    _pad: u3 = 0,
+    script_summary: bool = false,
+    script_raw: bool = false,
+    _pad: u1 = 0,
 
     fn is_empty(flags: RowFlags) bool {
         return @as(u16, @bitCast(flags)) == 0;
@@ -714,6 +718,10 @@ pub const Choices = struct {
     code_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     code_full: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     calls_full: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    /// The scripts that a press opened to their summary, and those of them that also show the
+    /// code and the output (`disclosure`).
+    script_summary: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    script_raw: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     output_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     output_full: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     output_wrap: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
@@ -923,6 +931,10 @@ pub const View = struct {
     code_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     code_full: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     calls_full: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    /// The scripts that a press opened to their summary, and those of them that also show the
+    /// code and the output (`disclosure`).
+    script_summary: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    script_raw: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     output_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     output_full: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     output_wrap: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
@@ -1239,7 +1251,9 @@ pub const View = struct {
         }
         if (in_output) {
             switch (timeline.row(row).kind) {
-                .tool_call, .command => if (!view.open.isSet(row)) view.set_open(row, true),
+                .tool_call, .command => if (view.disclosure(row) != .full) {
+                    view.set_open(row, true);
+                },
                 else => {},
             }
         }
@@ -1778,6 +1792,8 @@ pub const View = struct {
         view.code_closed = .empty;
         view.code_full = .empty;
         view.calls_full = .empty;
+        view.script_summary = .empty;
+        view.script_raw = .empty;
         view.copy_pending = null;
         view.copied = null;
         view.hot_script = null;
@@ -1866,7 +1882,8 @@ pub const View = struct {
             &view.calls_open,          &view.output_closed,     &view.output_full,
             &view.code_closed,         &view.code_full,         &view.calls_full,
             &view.output_wrap,         &view.output_wrap_set,   &view.diff_full,
-            &view.notice_details_open, &view.dismissed_notices,
+            &view.notice_details_open, &view.dismissed_notices, &view.script_summary,
+            &view.script_raw,
         };
         for (sets) |set| shift_set(set, added);
         view.turn_folds_open = .empty;
@@ -1974,13 +1991,35 @@ pub const View = struct {
     }
 
     /// Shows or hides the output of `row` from the next frame. Closed, the row folds its
-    /// patch again.
+    /// patch again. A script opens with all its parts: a jump or a search shows a line in them.
     pub fn set_open(view: *View, row: u32, value: bool) void {
         assert(row < timeline_file.ROWS_MAX);
         view.open.setValue(row, value);
+        view.script_summary.unset(row);
+        view.script_raw.unset(row);
         view.flags_toggled.set(row);
         if (!value) view.diff_full.unset(row);
         view.check_from = @min(view.check_from, row);
+    }
+
+    /// Opens or closes `row` for a press on it. A script opens to its summary; one with nothing
+    /// to sum up opens with all its parts.
+    fn press_row(view: *View, timeline: *const Timeline, index: u32) void {
+        const opens = !view.open.isSet(index);
+        view.set_open(index, opens);
+        const row = timeline.row(index);
+        if (!opens or !is_script(row)) return;
+        const facts = script_facts(timeline, row);
+        const has_summary = calls_of(timeline, index) > 0 or facts.files.len > 0 or
+            facts.commands.len > 0 or facts.returned.len > 0;
+        view.script_summary.setValue(index, has_summary);
+    }
+
+    /// How much of script `row` shows.
+    pub fn disclosure(view: *const View, row: u32) tool_row.ToolDisclosure {
+        if (!view.open.isSet(row)) return .compact;
+        const is_full = !view.script_summary.isSet(row) or view.script_raw.isSet(row);
+        return if (is_full) .full else .summary;
     }
 
     fn row_open_key(row: RowView) u64 {
@@ -2252,6 +2291,8 @@ pub const View = struct {
             .output_wrap_set = view.output_wrap_set.isSet(row),
             .diff_full = view.diff_full.isSet(row),
             .notice_details_open = view.notice_details_open.isSet(row),
+            .script_summary = view.script_summary.isSet(row),
+            .script_raw = view.script_raw.isSet(row),
         };
     }
 
@@ -2271,6 +2312,8 @@ pub const View = struct {
         view.output_wrap_set.setValue(row, flags.output_wrap_set);
         view.diff_full.setValue(row, flags.diff_full);
         view.notice_details_open.setValue(row, flags.notice_details_open);
+        view.script_summary.setValue(row, flags.script_summary);
+        view.script_raw.setValue(row, flags.script_raw);
         if (before.groups_open != flags.groups_open or
             before.groups_touched != flags.groups_touched)
         {
@@ -2367,7 +2410,7 @@ pub const View = struct {
             &view.calls_open,          &view.output_closed,   &view.output_full,
             &view.code_closed,         &view.code_full,       &view.calls_full,
             &view.output_wrap,         &view.output_wrap_set, &view.diff_full,
-            &view.notice_details_open,
+            &view.notice_details_open, &view.script_summary,  &view.script_raw,
         };
         for (sets) |set| {
             var it = set.iterator(.{});
@@ -2552,6 +2595,7 @@ pub const View = struct {
         output_closed,
         output_full,
         output_wrap,
+        script_raw,
     };
 
     /// Opens or closes a section of script `row`, shows all or less of a tool's output, or
@@ -2566,6 +2610,7 @@ pub const View = struct {
             .output_closed => view.output_closed.toggle(row),
             .output_full => view.output_full.toggle(row),
             .output_wrap => view.output_wrap.toggle(row),
+            .script_raw => view.script_raw.toggle(row),
         }
         view.flags_toggled.set(row);
         view.check_from = @min(view.check_from, row);
@@ -2713,7 +2758,7 @@ pub const View = struct {
         view.check_from = @min(view.check_from, row);
     }
 
-    fn script_flags(view: *const View, row: u32) [8]u8 {
+    fn script_flags(view: *const View, row: u32) [10]u8 {
         return .{
             @intFromBool(view.out_wraps(row, true)),
             @intFromBool(view.open.isSet(row)),
@@ -2723,6 +2768,8 @@ pub const View = struct {
             @intFromBool(view.code_full.isSet(row)),
             @intFromBool(view.output_closed.isSet(row)),
             @intFromBool(view.output_full.isSet(row)),
+            @intFromBool(view.script_summary.isSet(row)),
+            @intFromBool(view.script_raw.isSet(row)),
         };
     }
 
@@ -2769,7 +2816,7 @@ pub const View = struct {
                 .section => switch (line.section) {
                     .code => view.code_full.isSet(script),
                     .output => view.output_full.isSet(script),
-                    .calls, .result => true,
+                    .calls, .result, .files, .commands, .returned, .raw => true,
                 },
                 else => true,
             };
@@ -2789,7 +2836,9 @@ pub const View = struct {
         switch (action) {
             .wrap => view.toggle_output_wrap(script, true),
             .copy => view.copy_pending = .{ .row = script, .part = .code },
-            .all => view.toggle_script_full(timeline, script),
+            .all => if (view.disclosure(script) == .summary) {
+                view.toggle_script(script, .script_raw);
+            } else view.toggle_script_full(timeline, script),
         }
     }
 
@@ -2925,7 +2974,7 @@ pub const View = struct {
                     }
                 }
                 if (row < count and openable_row(timeline.row(row))) {
-                    view.set_open(row, !view.open.isSet(row));
+                    view.press_row(timeline, row);
                 }
             },
             .follow => {
@@ -4002,7 +4051,9 @@ pub const View = struct {
                     if (last and view.open.isSet(parent)) {
                         const card = timeline.row(parent);
                         if (!try view.add_earlier_calls(gpa, timeline, parent)) return;
-                        try view.add_script_output(gpa, card, layout);
+                        if (view.disclosure(parent) == .full) {
+                            try view.add_script_output(gpa, card, layout);
+                        }
                     }
                     return;
                 }
@@ -4100,7 +4151,9 @@ pub const View = struct {
                 const reason: Line = .{ .row = row.index, .kind = .script_reason };
                 if (!try view.add(gpa, reason)) return false;
             }
-            if (!entry.open and !try view.add_script_preview(gpa, row)) return false;
+            // The summary keeps the failed lines that the closed card shows.
+            const has_preview = !entry.open or view.disclosure(row.index) == .summary;
+            if (has_preview and !try view.add_script_preview(gpa, row)) return false;
         }
         if (!is_card and row.state == .running and row.status_text.len > 0) {
             if (!try view.add(gpa, .{ .row = row.index, .kind = .tool_status })) return false;
@@ -4151,8 +4204,9 @@ pub const View = struct {
         return view.add_output_lines(gpa, row, layout);
     }
 
-    /// The sections of open script `row` after its head: the code, the title of its calls, and
-    /// with no call the output (with calls, the lines of the last call end with it).
+    /// The sections of open script `row` after its head: its summary when a press opened it, the
+    /// code, the title of its calls, and with no call the output (with calls, the lines of the
+    /// last call end with it). The code and the output show only at the full level.
     fn add_script(
         view: *View,
         gpa: Allocator,
@@ -4160,9 +4214,21 @@ pub const View = struct {
         row: RowView,
         layout: Layout,
     ) Allocator.Error!void {
-        if (!try view.add_script_code(gpa, row, layout)) return;
+        if (view.script_summary.isSet(row.index)) {
+            const facts = script_facts(timeline, row);
+            for ([_]Section{ .files, .commands, .returned, .raw }) |section| {
+                if (section != .raw and fact_line(&facts, section).len == 0) continue;
+                const line: Line = .{ .row = row.index, .kind = .section, .section = section };
+                if (!try view.add(gpa, line)) return;
+            }
+        }
+        const is_full = view.disclosure(row.index) == .full;
+        if (is_full and !try view.add_script_code(gpa, row, layout)) return;
         const calls = calls_of(timeline, row.index);
-        if (calls == 0) return view.add_script_output(gpa, row, layout);
+        if (calls == 0) {
+            if (is_full) try view.add_script_output(gpa, row, layout);
+            return;
+        }
         var failed: u32 = 0;
         for (row.index + 1..calls_end(timeline, row.index)) |index| {
             const call = timeline.row(@intCast(index));
@@ -6642,7 +6708,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         if (view.find.closing) {
             try Find.close(view, ctx);
         } else {
+            const is_jump = view.find.go;
             view.find.unfold(view, timeline);
+            if (is_jump) if (view.find.target_row.get()) |row| {
+                // The match can be in the code or the output.
+                if (view.disclosure(row) == .summary) view.toggle_script(row, .script_raw);
+            };
             const bar_rows = Find.bar_rows(ctx);
             if (row_budget <= bar_rows) return;
             row_budget -= bar_rows;
@@ -8711,7 +8782,7 @@ fn list_press(
         const clicks: u8 = if (header) 1 else 2;
         if (mouse.clicks == clicks and openable_row(target_row)) {
             if (line.kind != .note or extra_toggle or thought_toggle) {
-                view.set_open(line.row, !view.open.isSet(line.row));
+                view.press_row(timeline, line.row);
             }
         }
         ctx.refresh(@src());
@@ -8720,7 +8791,13 @@ fn list_press(
 
 /// Left presses on the chevron of `row` (in the last layout) open or close the row's output;
 /// the second press of a double click on it does nothing more.
-fn chevron_press(view: *View, ctx: *Context, chevron: titan.Id, row: u32) void {
+fn chevron_press(
+    view: *View,
+    ctx: *Context,
+    timeline: *const Timeline,
+    chevron: titan.Id,
+    row: u32,
+) void {
     const target = ctx.target_of(chevron) orelse return;
     for (ctx.frame_events()) |*event| {
         const mouse = switch (event.data) {
@@ -8731,7 +8808,7 @@ fn chevron_press(view: *View, ctx: *Context, chevron: titan.Id, row: u32) void {
         if (ctx.match(event, target, @src()) != .yes) continue;
         ctx.handle(event, @src());
         if (ctx.metrics.unit == .cell or view.cursor != null) view.point(row);
-        if (mouse.clicks == 1) view.set_open(row, !view.open.isSet(row));
+        if (mouse.clicks == 1) view.press_row(timeline, row);
         ctx.refresh(@src());
     }
 }
@@ -11144,7 +11221,9 @@ fn draw_script_head(
     var time_buffer: [script_card.TIME_BYTES_MAX]u8 = undefined;
     const time = script_card.time_text(&time_buffer, ms, phase_now);
     var summary_buffer: [script_card.LINE_BYTES_MAX]u8 = undefined;
-    const summary = script_card.summary(timeline, row, &calls, &summary_buffer);
+    const known = script_card.summary(timeline, row, &calls, &summary_buffer);
+    var summary_line: tool_row.FactLine = .{};
+    const summary = tool_row.script_summary(row, known, calls.total_of(row) > 0, &summary_line);
     var name_buffer: [script_card.LINE_BYTES_MAX]u8 = undefined;
     const name = script_card.accessible_name(phase_now, summary, time, &name_buffer);
 
@@ -11153,7 +11232,7 @@ fn draw_script_head(
     const icon = tool_row.tool_row_icon(row.title, row.subject);
     const action = try tree.lower_id(ctx, kit.IconTile.lane(icon).text_color(icon_color)
         .semantic(.button).accessible_label(name).at(@src()));
-    chevron_press(view, ctx, action, row.index);
+    chevron_press(view, ctx, timeline, action, row.index);
     const step = if (running and ctx.metrics.unit == .pixel) titan.anim_step(ctx, @src()) else null;
     try tree.lower(ctx, kit.ShimmerLabel.new("Script", live_sweep(ctx, step))
         .text_color(if (row_hot) .text else .tool));
@@ -11176,7 +11255,14 @@ fn draw_script_head(
             .whitespace_nowrap());
     }
     if (word.len > 0) {
-        try tree.lower(ctx, small_text(elements.text(word).tag("script_state"), word_color));
+        var pill = div().items_center();
+        if (ctx.metrics.unit == .pixel) {
+            const tokens = titan.themes.tokens_of(&ctx.options.theme);
+            const fill = if (failure) tokens.danger_soft else tokens.badge_neutral_bg;
+            pill = pill.px(.sm).rounded(.round).bg(.hover).fill_override(fill);
+        }
+        const label = small_text(elements.text(word).tag("script_state"), word_color);
+        try tree.lower(ctx, pill.child(label));
     }
     const columns = view.wrap_width / ctx.metrics.line;
     if (running and calls.total > 0 and columns >= SCRIPT_COUNT_LINES_MIN) {
@@ -11231,8 +11317,11 @@ fn draw_script_section(
     defer tree.close();
     const lead = indent(depth_of(row) + 1);
     try app_file.blank(ctx, @src(), lead);
+    const is_raw_shown = view.script_raw.isSet(row.index);
     var buffer: [script_card.LINE_BYTES_MAX]u8 = undefined;
     const title = switch (line.section) {
+        .files, .commands, .returned => return draw_script_fact(ctx, timeline, row, line.section),
+        .raw => if (is_raw_shown) "Hide script / raw output" else "Show script / raw output",
         .calls => script_card.calls_title(line.len, line.start, &buffer),
         .code => script_card.code_title(
             line.start,
@@ -11260,18 +11349,20 @@ fn draw_script_section(
         .calls => !view.calls_open.isSet(row.index),
         .code => view.code_closed.isSet(row.index),
         .output => view.output_closed.isSet(row.index),
-        .result => unreachable,
+        .raw => !is_raw_shown,
+        .result, .files, .commands, .returned => unreachable,
     };
     if (try draw_section_title(ctx, closed, title)) {
         view.toggle_script(row.index, switch (line.section) {
             .calls => .calls_open,
             .code => .code_closed,
             .output => .output_closed,
-            .result => unreachable,
+            .raw => .script_raw,
+            .result, .files, .commands, .returned => unreachable,
         });
         ctx.refresh(@src());
     }
-    if (line.section == .calls) return;
+    if (line.section == .calls or line.section == .raw) return;
 
     const section = line.section;
     var shown: std.EnumSet(ScriptAction) = .initMany(&.{ .wrap, .copy });
@@ -11292,6 +11383,54 @@ fn draw_script_section(
             continue;
         }
         try draw_script_action(view, ctx, row, section, action, on, active and has_keys);
+    }
+}
+
+/// What script `row` did, from its result and its calls.
+fn script_facts(timeline: *const Timeline, row: RowView) tool_row.ScriptFacts {
+    var facts: tool_row.ScriptFacts = .init(row);
+    for (row.index + 1..calls_end(timeline, row.index)) |index| {
+        const call = timeline.row(@intCast(index));
+        if (script_of(timeline, call) == row.index) facts.add(call);
+    }
+    return facts;
+}
+
+fn fact_line(facts: *const tool_row.ScriptFacts, section: Section) *const tool_row.FactLine {
+    return switch (section) {
+        .files => &facts.files,
+        .commands => &facts.commands,
+        .returned => &facts.returned,
+        .calls, .code, .output, .result, .raw => unreachable,
+    };
+}
+
+/// One line of the summary of open script `row`: its name, then what the script did.
+fn draw_script_fact(
+    ctx: *Context,
+    timeline: *const Timeline,
+    row: RowView,
+    section: Section,
+) Error!void {
+    var tree = elements.open(ctx);
+    defer tree.close();
+    const facts = script_facts(timeline, row);
+    const text = fact_line(&facts, section).text();
+    const label = switch (section) {
+        .files => "Files",
+        .commands => "Commands",
+        .returned => "Returned",
+        .calls, .code, .output, .result, .raw => unreachable,
+    };
+    try tree.lower(ctx, small_text(elements.text(label), .muted));
+    try tree.lower(ctx, kit.Gap.w(ctx.metrics.gap(.md)));
+    const id = try ctx.make_id(@src(), .none);
+    var fit_buffer: [script_card.LINE_BYTES_MAX]u8 = undefined;
+    const shown = fit_room(ctx, id, 0, .small, text, &fit_buffer);
+    try tree.lower(ctx, div().with_id(id).w(.grow).items_center().overflow_x_hidden()
+        .child(small_text(elements.text(shown).tag("script_fact"), .text)));
+    if (shown.len != text.len) {
+        try titan.Tooltip.new(id).text(text).side(.above).show(ctx);
     }
 }
 
@@ -11900,7 +12039,7 @@ fn draw_line(
             const is_plan = row.detail == .tool and plan_view.is_plan_tool(row.title);
             const lane = kit.IconTile.lane(icon).text_color(icon_color).at(@src());
             const action = try tree.lower_id(ctx, lane);
-            if (!is_plan) chevron_press(view, ctx, action, row.index);
+            if (!is_plan) chevron_press(view, ctx, timeline, action, row.index);
             if (is_plan) {
                 var plan_buf: [256]u8 = undefined;
                 const summary = plan_view.tool_summary(&plan_buf, row.extra, row.body, row.title);

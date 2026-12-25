@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const tool_row = @import("tool_row.zig");
+const timeline_file = @import("ymir_client").timeline;
 
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
@@ -272,4 +273,196 @@ test "tool row: ToolOuts evicts only the least recently used entry" {
     try std.testing.expect(outs.find(0) != null);
     try std.testing.expect(outs.find(1) == null);
     try std.testing.expect(outs.find(tool_row.TOOL_OUT_CACHE_MAX) != null);
+}
+
+/// A finished script with `code`, `output` and the JSON text of its arguments.
+fn script_row(code: []const u8, output: []const u8, args: []const u8) timeline_file.RowView {
+    return .{
+        .index = 0,
+        .id = "t",
+        .turn = "",
+        .kind = .tool_call,
+        .state = .completed,
+        .title = "codemode",
+        .body = output,
+        .extra = args,
+        .block = "",
+        .subject = code,
+        .patch = "",
+        .detail = .{ .tool = .{ .verb = .codemode } },
+        .body_code = &.{},
+        .block_code = &.{},
+        .patch_code = &.{},
+    };
+}
+
+/// Longer than the two parts of an output that a summary reads.
+const LONG_TEXT: []const u8 = &@as([20 * 1024]u8, @splat('x'));
+
+test "script summary: the text of the model, else the receipts, else the calls in the code" {
+    const Case = struct {
+        code: []const u8,
+        output: []const u8 = "",
+        args: []const u8 = "{}",
+        state: timeline_file.State = .completed,
+        has_calls: bool = false,
+        want: []const u8,
+    };
+    const net = "net: 2 files +14 -3: a.zig +10 -3, b.zig +4 -0";
+    const cases = [_]Case{
+        .{
+            .code = "edit{}",
+            .output = net,
+            .args = "{\"code\":\"edit{}\",\"toolSummary\":\"Rename \\\"a\\\"\\nmore\"}",
+            .want = "Rename \"a\"",
+        },
+        // The key in the text of the code is not the key of the arguments.
+        .{
+            .code = "x()",
+            .args = "{\"code\":\"x{\\\"toolSummary\\\":\\\"no\\\"}\"}",
+            .want = "known",
+        },
+        .{
+            .code = "edit{path=p}",
+            .output = net,
+            .has_calls = true,
+            .want = "Edit 2 files (+14 -3)",
+        },
+        .{
+            .code = "write{path=p}",
+            .output = "net: 1 file +1 -0: a.zig created",
+            .want = "Edit 1 file (+1 -0)",
+        },
+        .{
+            .code = "edit{path=p}",
+            .output = "net: no file changed",
+            .want = "Edit (no file changed)",
+        },
+        // The receipt says that no edit took effect: the calls say what failed.
+        .{
+            .code = "edit{path=p}",
+            .output = "net: no file changed",
+            .has_calls = true,
+            .want = "known",
+        },
+        .{ .code = "local c = check{}\nreturn c", .output = "ok: true", .want = "Check ok" },
+        .{ .code = "return tests{}", .output = "ok: false\nfailed: 2", .want = "Tests failed" },
+        .{ .code = "return tests{}", .output = "12 passed", .want = "Tests" },
+        .{
+            .code = "edit{path=p}\ncheck{}\ntests{}",
+            .output = "check_ok: true\nexit 0\n" ++ net,
+            .has_calls = true,
+            .want = "Edit 2 files (+14 -3) · Check and tests ok",
+        },
+        // One failure decides, also when a later check passes.
+        .{ .code = "check{}", .output = "exit 1\nok: true", .want = "Check failed" },
+        .{
+            .code = "local a = read{path=p}",
+            .output = "[script error]\nline 1: no a",
+            .state = .failed,
+            .want = "Read · Script error",
+        },
+        // The failure of a command, or of a nested value, is not the failure of the check.
+        .{ .code = "check{}\nrun{cmd=c}", .output = "exit 1\ncheck_ok: true", .want = "Run · Check ok" },
+        .{ .code = "check{}\nrun{cmd=c}", .output = "ok: false", .want = "Run · Check" },
+        .{ .code = "check{}", .output = "row:\n  ok: false\nok: true", .want = "Check ok" },
+        // The summary reads the two ends of a long output, and does not guess the part between.
+        .{ .code = "check{}", .output = "ok: true\n" ++ LONG_TEXT, .want = "Check" },
+        .{ .code = "check{}", .output = LONG_TEXT ++ "\nok: false", .want = "Check failed" },
+        .{ .code = "edit{}", .output = LONG_TEXT ++ "\n" ++ net, .want = "Edit 2 files (+14 -3)" },
+        .{
+            .code = "x()",
+            .args = "{\"code\":\"" ++ LONG_TEXT ++ "\",\"toolSummary\":\"Last\"}",
+            .want = "Last",
+        },
+        // A name in a string, in a comment, of a field or of a new function is no call.
+        .{
+            .code = "-- read{}\nlocal s = \"edit{}\"\nx.run()\nfunction git() end\ngrep{pattern=s}",
+            .want = "Search",
+        },
+        .{ .code = "read{path=p}", .output = "one", .has_calls = true, .want = "known" },
+        .{ .code = "local a = 1", .want = "known" },
+        .{ .code = "check{}", .output = "ok: true", .state = .running, .want = "Check" },
+    };
+    for (cases) |case| {
+        var row = script_row(case.code, case.output, case.args);
+        row.state = case.state;
+        var line: tool_row.FactLine = .{};
+        const summary = tool_row.script_summary(row, "known", case.has_calls, &line);
+        try expectEqualStrings(case.want, summary);
+    }
+}
+
+test "script facts: files with their counts, commands with their status, returned fields" {
+    const output = "ok: true\nrows[2]{a,b}:\n  1,2\n=== log ===\nx: 1";
+    var script = script_row("", output, "{}");
+    var facts: tool_row.ScriptFacts = .init(script);
+    var call = script_row("a.zig", "", "{}");
+    call.detail = .{ .tool = .{ .verb = .read } };
+    facts.add(call);
+    call.detail = .{ .tool = .{ .verb = .edit } };
+    call.patch = "@@ -1 +1,2 @@\n-one\n+two\n+three\n";
+    facts.add(call);
+    call = script_row("make\nmore", "boom\nCommand exited with code 2", "{}");
+    call.detail = .{ .tool = .{ .verb = .bash } };
+    call.state = .failed;
+    facts.add(call);
+    call = script_row("", "", "{}");
+    call.detail = .{ .tool = .{ .verb = .other } };
+    call.title = "tests";
+    facts.add(call);
+    try expectEqualStrings("Read a.zig · Edited a.zig +2 -1", facts.files.text());
+    try expectEqualStrings("make (exit 2) · Tests (ok)", facts.commands.text());
+    try expectEqualStrings("ok: true · rows · log", facts.returned.text());
+
+    // The patch of the script has the edits of its calls: they do not count twice.
+    script.patch = "=a.zig\n@@ -1 +1 @@\n-one\n+two\n=b.zig\n@@ -0,0 +1 @@\n+x";
+    facts = .init(script);
+    call.detail = .{ .tool = .{ .verb = .edit } };
+    call.subject = "a.zig";
+    facts.add(call);
+    try expectEqualStrings("Edited a.zig +1 -1 · Edited b.zig +1 -0", facts.files.text());
+
+    // The receipt decides: a completed edit that left no change is no edited file. A call that
+    // did not complete says so, with a receipt and without one.
+    for ([_][]const u8{ "net: no file changed", "" }) |receipt| {
+        facts = .init(script_row("", receipt, "{}"));
+        call = script_row("a.zig", "", "{}");
+        call.detail = .{ .tool = .{ .verb = .edit } };
+        if (receipt.len > 0) facts.add(call);
+        call.state = .failed;
+        facts.add(call);
+        call.detail = .{ .tool = .{ .verb = .read } };
+        facts.add(call);
+        call.state = .running;
+        facts.add(call);
+        const want = "Edit a.zig (failed) · Read a.zig (failed) · Read a.zig (running)";
+        try expectEqualStrings(want, facts.files.text());
+    }
+
+    // A check that completes can say that it failed.
+    facts = .init(script_row("", "", "{}"));
+    call = script_row("", "ok: false\nfailed: 2", "{}");
+    call.detail = .{ .tool = .{ .verb = .other } };
+    call.title = "tests";
+    facts.add(call);
+    try expectEqualStrings("Tests (failed)", facts.commands.text());
+
+    // At the limit of the patch text a file shows without counts, and the line says it is cut.
+    script = script_row("", "", "{}");
+    script.patch = "=a.zig\n@@ -1 +1 @@\n-one\n+two\n=b.zig\n@@ -0,0 +1 @@\n+x\n+" ++ LONG_TEXT;
+    facts = .init(script);
+    try expectEqualStrings("Edited a.zig +1 -1 · Edited b.zig · …", facts.files.text());
+    facts = .init(script_row("", "", "{}"));
+    call = script_row("a.zig", "", "{}");
+    call.detail = .{ .tool = .{ .verb = .edit } };
+    call.patch = "@@ -0,0 +1 @@\n+" ++ LONG_TEXT;
+    facts.add(call);
+    try expectEqualStrings("Edited a.zig", facts.files.text());
+
+    // A line that is full ends with a mark, not in the middle of a part.
+    call = script_row("a_path_of_some_length.zig", "", "{}");
+    call.detail = .{ .tool = .{ .verb = .read } };
+    for (0..40) |_| facts.add(call);
+    try std.testing.expect(std.mem.endsWith(u8, facts.files.text(), ".zig · …"));
 }
