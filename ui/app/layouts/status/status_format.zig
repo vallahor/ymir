@@ -12,6 +12,12 @@ pub const Kind = enum(u8) {
     tokens,
     cost,
     model,
+    thinking,
+    mode,
+    branch,
+    host,
+    plan,
+    workflow,
     more,
     usage,
     skills,
@@ -22,6 +28,12 @@ const fields: std.StaticStringMap(Kind) = .initComptime(.{
     .{ "tokens", .tokens },
     .{ "cost", .cost },
     .{ "model", .model },
+    .{ "thinking", .thinking },
+    .{ "mode", .mode },
+    .{ "branch", .branch },
+    .{ "host", .host },
+    .{ "plan", .plan },
+    .{ "workflow", .workflow },
     .{ "more", .more },
     .{ "usage", .usage },
     .{ "skills", .skills },
@@ -221,7 +233,7 @@ pub const Line = struct {
 test "status format: escapes, arguments, and unsupported fields" {
     const testing = std.testing;
     var line: Line = undefined;
-    line.parse("\\{\\|\\\\ · {usage:wk}|{fill:2}{branch}{fill:0}{open");
+    line.parse("\\{\\|\\\\ · {usage:wk}|{fill:2}{notice}{fill:0}{open");
     try testing.expectEqual(10, line.count);
     try testing.expectEqualStrings("{|\\", line.text(0));
     try testing.expectEqual(.separator, line.kinds[2]);
@@ -229,7 +241,7 @@ test "status format: escapes, arguments, and unsupported fields" {
     try testing.expectEqualStrings("wk", line.text(4));
     try testing.expectEqual(1, line.weights[5]);
     try testing.expectEqual(2, line.weights[6]);
-    try testing.expectEqualStrings("{branch}", line.text(7));
+    try testing.expectEqualStrings("{notice}", line.text(7));
     try testing.expectEqualStrings("{fill:0}", line.text(8));
     try testing.expectEqualStrings("{open", line.text(9));
     line.parse(&(@as([BYTES_MAX]u8, @splat('|'))));

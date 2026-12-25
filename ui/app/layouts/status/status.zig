@@ -11,6 +11,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const state_file = @import("../../state/state.zig");
 const status_format = @import("status_format.zig");
+pub const StatusCustomizer = @import("StatusCustomizer.zig");
+pub const status_zones = @import("status_zones.zig");
 const titan = @import("titan");
 const elements = titan.elements;
 const div = elements.div;
@@ -328,6 +330,10 @@ pub const StatusMore = @import("status_more.zig");
 
 pub const Status = struct {
     pub const Action = StatusMore.Action;
+    /// The card that puts each item of the row in a zone.
+    customizer: StatusCustomizer = .{},
+    /// The branch, host, plan and workflow; the app sets them before it draws the row.
+    facts: status_zones.Facts = .{},
 
     more: StatusMore = .{},
     row_id: titan.Id = .none,
@@ -1095,6 +1101,12 @@ pub const Status = struct {
                 null,
             // The name the model chip shows; absent until the session has a model.
             .model => if (status.model_chip_name().len > 0) status.model_chip_name() else null,
+            .thinking => status.value_name(THINKING_SETTING),
+            .mode => status.access_label(),
+            .branch => status.facts.get(.branch),
+            .host => status.facts.get(.host),
+            .plan => status.facts.get(.plan),
+            .workflow => status.facts.get(.workflow),
             .ctx, .more, .usage, .skills, .fill => unreachable,
         };
     }

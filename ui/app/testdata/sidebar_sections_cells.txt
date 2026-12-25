@@ -26,12 +26,11 @@ scissor_end 0,0 0x0
 text 19,3 4x1 role=small color=faint "ymir"
 text 25,3 2x1 role=small color=faint "1d"
 rectangle 0,5 27x7 color=background radius=round
-text 0,5 1x1 role=ui color=muted "▱" icon=oct_folder
-scissor_start 2,5 23x1
+text 0,5 1x1 role=ui color=faint_text "▾" icon=oct_chevron_down
+scissor_start 2,5 25x1
 text 2,5 4x1 role=bold color=strong "ymir"
 text 7,5 4x1 role=small color=faint "main"
 scissor_end 0,0 0x0
-text 26,5 1x1 role=ui color=faint "▾" icon=oct_chevron_down
 rectangle 0,6 27x1 color=selection radius=round tag=session_1
 text 2,6 1x1 role=ui color=focus "△" icon=pyramid
 scissor_start 4,6 19x1
@@ -60,22 +59,20 @@ scissor_end 0,0 0x0
 text 25,10 2x1 role=small color=faint "3d"
 text 3,11 11x1 role=small color=muted "Show 2 more"
 rectangle 0,13 27x2 color=background radius=round
-text 0,13 1x1 role=ui color=muted "▱" icon=oct_folder
-scissor_start 2,13 23x1
+text 0,13 1x1 role=ui color=faint_text "▾" icon=oct_chevron_down
+scissor_start 2,13 25x1
 text 2,13 4x1 role=bold color=strong "draw"
 text 7,13 3x1 role=small color=faint "dev"
 scissor_end 0,0 0x0
-text 26,13 1x1 role=ui color=faint "▾" icon=oct_chevron_down
 text 2,14 1x1 role=ui color=success "△" icon=pyramid
 scissor_start 4,14 19x1
 text 4,14 17x1 role=medium color=strong "Draw the renderer"
 scissor_end 0,0 0x0
 text 25,14 2x1 role=small color=faint "2h"
-text 0,16 1x1 role=ui color=muted "▱" icon=oct_folder
-scissor_start 2,16 23x1
+text 0,16 1x1 role=ui color=faint_text "›" icon=oct_chevron_right
+scissor_start 2,16 25x1
 text 2,16 5x1 role=bold color=text "notes"
 scissor_end 0,0 0x0
-text 26,16 1x1 role=ui color=faint "›" icon=oct_chevron_right
 scissor_end 0,0 0x0
 text 0,23 1x1 role=ui color=muted "⚙" icon=oct_gear
 border 0,1 28x23 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card

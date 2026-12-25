@@ -128,7 +128,6 @@ test "app sidebar: the search row follows the list's edges, its top gap equals i
     const frame = try titan.renderer.run_frame(ctx, &t, &app);
     var search_icon: ?titan.metrics.Rect = null;
     var pen_icon: ?titan.metrics.Rect = null;
-    var folder_icon: ?titan.metrics.Rect = null;
     var chevron_icon: ?titan.metrics.Rect = null;
     for (frame.commands) |*cmd| {
         if (cmd.kind != .text) continue;
@@ -137,9 +136,6 @@ test "app sidebar: the search row follows the list's edges, its top gap equals i
             .oct_search => search_icon = cmd.box,
             .square_pen => if (pen_icon == null) {
                 pen_icon = cmd.box;
-            },
-            .oct_folder => if (folder_icon == null) {
-                folder_icon = cmd.box;
             },
             .oct_chevron_down, .oct_chevron_right => if (chevron_icon == null) {
                 chevron_icon = cmd.box;
@@ -152,11 +148,9 @@ test "app sidebar: the search row follows the list's edges, its top gap equals i
     const field = try box_of(ctx, "side_search");
     const project = try box_of(ctx, "project_0");
     try testing.expectEqual(project.x, field.x);
-    try testing.expectEqual(folder_icon.?.x, search_icon.?.x);
-    try testing.expectEqual(
-        chevron_icon.?.x + chevron_icon.?.width,
-        pen_icon.?.x + pen_icon.?.width,
-    );
+    // The fold chevron leads the header, in the column of the search icon.
+    try testing.expectEqual(chevron_icon.?.x, search_icon.?.x);
+    try testing.expect(pen_icon.?.x > chevron_icon.?.x);
     try testing.expectEqual(field.x - body.x, field.y - body.y);
     try testing.expectEqual(12, field.y - body.y);
 }

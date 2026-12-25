@@ -21,6 +21,7 @@ const element = titan.element;
 const div = elements.div;
 const components = titan.components;
 const DialogHeader = components.DialogHeader;
+const page_tabs = @import("../settings/page_tabs.zig");
 const Model = model_file.Model;
 const Pick = model_file.Pick;
 const Scale = model_file.Scale;
@@ -128,6 +129,8 @@ const Sizes = struct {
 
 pub const ProfilerView = struct {
     open: bool = false,
+    /// The profiler is a tab of the center, not a modal.
+    popped: bool = false,
     /// The next sync asks the server for the profile.
     fetch_wanted: bool = false,
     loading: bool = false,
@@ -173,8 +176,10 @@ pub const ProfilerView = struct {
     pub fn open_modal(view: *ProfilerView, session: []const u8) void {
         if (!std.mem.eql(u8, session, view.session_id())) {
             const sorts = view.sorts;
+            const popped = view.popped;
             view.deinit();
             view.sorts = sorts;
+            view.popped = popped;
             const len = @min(session.len, view.session_bytes.len);
             @memcpy(view.session_bytes[0..len], session[0..len]);
             view.session_len = @intCast(len);
@@ -476,11 +481,20 @@ pub const ProfilerView = struct {
             .w(.{ .fixed = size.width }).h(.{ .fixed = size.height })
             .p(.compact_height).gap(.sm));
         defer root.end(ctx);
-        if (try DialogHeader.show(ctx, @src(), "Profiler", .{
-            .width = inner,
-            .title_tag = "profiler_title",
-            .close_tag = "profiler_close",
-        })) return view.close(ctx);
+        {
+            const header = try elements.open(ctx).begin_and_close(ctx, DialogHeader.new(
+                "Profiler",
+                .{ .width = inner, .title_tag = "profiler_title" },
+            ).at(@src()));
+            defer header.end(ctx);
+            try page_tabs.pop_button(ctx, &view.popped, "profiler_pop_out");
+            // The tab of a popped page has the close button.
+            if (!view.popped and try titan.IconButton.button(ctx, @src(), .close, .{
+                .tag = "profiler_close",
+                .tooltip_text = "Close (Esc)",
+                .accessible_label = "Close",
+            })) return view.close(ctx);
+        }
         if (!view.model.empty()) view.take_input(ctx);
         try view.draw_toolbar(ctx, live);
         if (view.model.empty()) return view.draw_empty(ctx);

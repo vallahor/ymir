@@ -3629,3 +3629,56 @@ test "sidebar tooltips: session row shows title only when truncated and keeps st
     const long_tip = s.ctx.tooltip_request orelse return error.MissingTooltip;
     try T.expectEqualStrings(long_title, s.ctx.event_text(long_tip.text));
 }
+
+test "sidebar header: the fold chevron leads and a pinned project shows its mark until hover" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    try s.frame();
+    var icons: [4]titan.command.Icon = undefined;
+    try T.expectEqualSlices(
+        titan.command.Icon,
+        &.{.oct_chevron_down},
+        try header_icons(&s, "project_0", &icons),
+    );
+    try s.open_menu("project_0");
+    try s.click("project_pin");
+    try s.t.push(.{ .motion = .{ .position = .{ .x = 900, .y = 500 } } });
+    try s.frame();
+    try T.expect(!s.shown("project_pin"));
+    try T.expectEqualSlices(
+        titan.command.Icon,
+        &.{ .oct_chevron_down, .oct_pin },
+        try header_icons(&s, "project_0", &icons),
+    );
+    try s.t.move_to(s.ctx, "project_0");
+    try s.frame();
+    // The Unpin button takes the place of the mark: one pin, not two.
+    try T.expect(s.shown("project_pin"));
+    try T.expectEqualSlices(
+        titan.command.Icon,
+        &.{ .oct_chevron_down, .oct_pin, .square_pen },
+        try header_icons(&s, "project_0", &icons),
+    );
+}
+
+/// The icons in the row `tag`, in draw order.
+fn header_icons(
+    s: *Screen,
+    tag: []const u8,
+    buffer: *[4]titan.command.Icon,
+) ![]const titan.command.Icon {
+    const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
+    const row = s.ctx.box_of(id) orelse return error.TagNotFound;
+    var count: usize = 0;
+    for (s.ctx.commands.items) |c| {
+        if (c.kind != .text or c.data == .none) continue;
+        const icon = s.ctx.data.items[@backingInt(c.data)].icon;
+        if (icon == .none or !row.contains(c.box.center())) continue;
+        if (count == buffer.len) return error.TooManyIcons;
+        buffer[count] = icon;
+        count += 1;
+    }
+    return buffer[0..count];
+}

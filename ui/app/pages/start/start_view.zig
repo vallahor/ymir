@@ -707,6 +707,8 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
         if (try draw_worktree_form(ctx, prompt)) action = .start_worktree;
     }
 
+    if (shows_quick_starts(app) and !start_busy) try draw_quick_starts(ctx, prompt);
+
     if (try draw_recent(ctx, app, inner_width)) |index| action = .{ .open = index };
 
     if (!prompt.no_project) {
@@ -715,6 +717,67 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
         }
     }
     return action;
+}
+
+const QuickStart = struct {
+    tag: []const u8,
+    title: []const u8,
+    detail: []const u8,
+    prompt: []const u8,
+};
+
+const QUICK_STARTS = [_]QuickStart{
+    .{
+        .tag = "home_quick_tour",
+        .title = "Explain this project",
+        .detail = "Structure, entry points and how to run it",
+        .prompt = "Explain how this project is structured, its entry points and how to run it.",
+    },
+    .{
+        .tag = "home_quick_review",
+        .title = "Review my changes",
+        .detail = "Bugs and missing tests in the working tree",
+        .prompt = "Review the uncommitted changes. Report bugs and missing tests.",
+    },
+    .{
+        .tag = "home_quick_tests",
+        .title = "Fix failing tests",
+        .detail = "Run the suite, find the cause, correct it",
+        .prompt = "Run the tests, find the cause of each failure and correct it.",
+    },
+};
+
+/// The suggestions fill the place of the recent sessions of a project that has none yet.
+fn shows_quick_starts(app: *const App) bool {
+    const prompt = &app.start_worktree;
+    if (prompt.no_project or prompt.open or prompt.draft_len > 0) return false;
+    return project_session_count(app, active_project_index(app)) == 0;
+}
+
+/// Three cards that put a first prompt in the draft. The user reads it, then starts.
+fn draw_quick_starts(ctx: *Context, prompt: *WorktreePrompt) Error!void {
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var cards = try tree.begin(ctx, div().at(@src()).tag("home_quick").flex_row().w(.grow)
+        .gap(.md));
+    defer cards.end(ctx);
+    for (QUICK_STARTS, 0..) |quick, index| {
+        const id = try ctx.make_id(@src(), .{ .number = index });
+        const hit = try titan.element.interact(ctx, @src(), id, .{});
+        try cards.lower(ctx, div().with_id(id).hit(hit).tag(quick.tag).semantic(.button)
+            .accessible_label(quick.title).flex_col().w(.grow).p(.md).gap(.xs)
+            .rounded(.card).border_1()
+            .border_color(if (hit.hovered) .border_focus else .border)
+            .bg(if (hit.hovered) .hover else .raised)
+            .child(elements.text(quick.title).text_role(.ui).text_color(.strong))
+            .child(elements.text(quick.detail).text_role(.small).text_color(.muted)));
+        if (hit.fired()) {
+            @memcpy(prompt.draft_bytes[0..quick.prompt.len], quick.prompt);
+            prompt.draft_len = @intCast(quick.prompt.len);
+            prompt.focus_draft = true;
+            ctx.refresh(@src());
+        }
+    }
 }
 
 /// Editorial project header: bold project name, subtle branch pill, and muted folder path.
