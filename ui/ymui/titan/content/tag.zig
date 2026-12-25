@@ -1,5 +1,5 @@
 //! Tag: a chip with a short label, optional tone, optional close button and optional click action.
-//! `Tag.new("Zig", .accent)` draws a closable chip whose close button fires `.on_click`;
+//! `Tag.new("Zig", .accent)` draws a closable chip (`.on_close`, or `.on_click` fallback);
 //! `Tag.chip("status_skills", label)` draws a clickable chip without a close button.
 //! `Tag.draw(ctx, @src(), text, options)` is the same widget in begin/end code.
 
@@ -134,12 +134,12 @@ pub fn remove_id(parent: Id, src: SourceLocation, key: Key) Id {
     return id_file.make(tag_id, src, REMOVE_KEY);
 }
 
-/// A closable tag in element form; its close button fires `.on_click`.
+/// A closable tag in element form; its close button fires `.on_close` (or `.on_click`).
 pub fn new(text: []const u8, tone: Tone) Element {
     return closable(text, .{ .tone = tone });
 }
 
-/// A closable or configurable tag in element form.
+/// A closable or configurable tag in element form; attach `.on_click` and/or `.on_close`.
 pub fn closable(text: []const u8, options: ElementOptions) Element {
     assert(text.len > 0);
     const window = elements.active_window();
@@ -150,6 +150,7 @@ pub fn closable(text: []const u8, options: ElementOptions) Element {
 
 /// A unified inline chip in element form (spec 1.2: 22px height, 7px radius, proportional UI
 /// font, ellipsis truncation, 12px semantic icon, eager `@` badge, and `Lookup failed` state).
+/// Attach `.on_click` for body activation and `.on_close` for the close button.
 pub fn inline_chip(
     name: []const u8,
     text: []const u8,
@@ -256,9 +257,15 @@ fn lower(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
         .eager_included = slot.options.eager_included,
         .max_width = slot.options.max_width,
     });
-    const fired = res.clicked or res.removed;
-    if (meta.click != .none and fired) {
+    if (res.clicked and meta.click != .none) {
         try window.queue(meta.click, .{ .click = .{} });
+    }
+    if (res.removed) {
+        if (meta.close != .none) {
+            try window.queue(meta.close, .{ .closed = null });
+        } else if (!slot.options.clickable and meta.click != .none) {
+            try window.queue(meta.click, .{ .click = .{} });
+        }
     }
 }
 
@@ -267,12 +274,14 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
     assert(text.len > 0);
     const id = try ctx.make_id(src, options.key);
     var clicked = false;
+    var hit: element.Interaction = .{ .id = id };
     var look: element.Resolved = undefined;
     if (options.clickable) {
-        const hit = try element.interact(ctx, src, id, .{
+        hit = try element.interact(ctx, src, id, .{
             .tab = .stop,
             .disabled = options.disabled,
             .tab_index = options.tab_index,
+            .click = !options.removable,
         });
         clicked = hit.fired();
         const states = hit.states(options.on, options.disabled);
@@ -442,5 +451,12 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
         })
     else
         false;
-    return .{ .id = id, .clicked = clicked, .removed = removed };
+    // When both clickable and removable, evaluate body click after the close button so
+    // clicking `x` claims pointer capture first and does not also activate the chip body.
+    if (options.clickable and options.removable and !removed) {
+        if (hit.target) |target| {
+            clicked = clicked or element.clicked(ctx, src, target);
+        }
+    }
+    return .{ .id = id, .clicked = clicked and !removed, .removed = removed };
 }

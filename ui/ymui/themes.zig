@@ -960,10 +960,10 @@ const TERMINAL: Preset = .{
 };
 
 /// Semantic token table for canonical Targino Dark (spec 1.1 / `tokens.css`).
-/// `muted` (#8d817e, recorded user decision 2026-12-22), `faint` (#7d757c, `tokens.css:92`),
-/// and `warning` (#af7c55, `tokens.css:104`) stay aligned with `tokens.css` and preserve a clear
-/// four-step ink hierarchy (`strong > text > muted > faint`). `warning_soft` uses alpha 28 (~11%)
-/// so `warning` on `warning_soft` over canvas hits 4.63:1 (>= 4.5:1 WCAG AA).
+/// `muted` (#8d817e, recorded user decision 2026-12-22) and `warning` (#af7c55, `tokens.css:104`)
+/// stay aligned with `tokens.css`; `faint` (#877f86) clears WCAG AA across primary surfaces while
+/// preserving a four-step ink hierarchy (`strong > text > muted > faint`). `warning_soft` uses
+/// alpha 28 (~11%) so `warning` on `warning_soft` over canvas hits 4.63:1 (>= 4.5:1 WCAG AA).
 const TARGINO_TOKENS: SemanticTokens = .{
     .bg = hex("#191319"),
     .canvas = hex("#121112"),
@@ -983,7 +983,7 @@ const TARGINO_TOKENS: SemanticTokens = .{
     .strong = hex("#c2adb0"),
     .text = hex("#a98d92"),
     .muted = hex("#8d817e"), // user 12-22 & tokens.css:91 (5.00:1 on canvas, 4.68:1 on raised)
-    .faint = hex("#7d757c"), // tokens.css:92 (4.22:1 on canvas; distinct step below muted)
+    .faint = hex("#877f86"), // 4.85:1 on canvas, 4.55:1 on raised; distinct step below muted
     .ink_id = hex("#95b1c8"),
     .accent = hex("#c07585"),
     .accent_fill = hex("#995464"),

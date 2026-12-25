@@ -161,7 +161,8 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
     const style_id = variant.style();
     var resolved = try element.resolve_hover(ctx, src, id, style_id, states);
     const pixel = ctx.metrics.unit == .pixel;
-    const need_sem = pixel and ((!disabled_look and variant == .primary) or options.shortcut.len > 0);
+    const need_sem = pixel and
+        ((!disabled_look and variant == .primary) or options.shortcut.len > 0);
     const sem_opt: ?themes.SemanticTokens = if (need_sem)
         themes.tokens_of(&ctx.options.theme)
     else

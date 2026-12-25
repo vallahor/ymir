@@ -167,20 +167,15 @@ test "themes: 3 canonical themes enforce spec 1.1 color policy and WCAG AA contr
             try testing.expect(contrast(sem.strong, surface) >= TEXT_CONTRAST_MIN);
             try testing.expect(contrast(sem.text, surface) >= TEXT_CONTRAST_MIN);
         }
-        // Muted passes WCAG AA across primary surfaces (and selection on Classic Dark / Light;
-        // Targino #8d817e is locked by user decision 2026-12-22 at 5.00:1 on canvas, 4.68:1 raised).
+        // Muted and faint pass WCAG AA across primary surfaces (and muted passes on selection
+        // on Classic Dark / Light; Targino #8d817e is locked by user decision 2026-12-22 at
+        // 5.00:1 on canvas, 4.68:1 on raised).
         for (primary_surfaces) |surface| {
             try testing.expect(contrast(sem.muted, surface) >= TEXT_CONTRAST_MIN);
+            try testing.expect(contrast(sem.faint, surface) >= TEXT_CONTRAST_MIN);
         }
         if (id != .targino) {
             try testing.expect(contrast(sem.muted, sem.selection) >= TEXT_CONTRAST_MIN);
-            for (primary_surfaces) |surface| {
-                try testing.expect(contrast(sem.faint, surface) >= TEXT_CONTRAST_MIN);
-            }
-        } else {
-            // Targino semantic faint (#7d757c from tokens.css:92) stays distinct below #8d817e.
-            try testing.expectEqual(try parse_hex("#7d757c"), sem.faint);
-            try testing.expect(contrast(sem.faint, sem.canvas) >= 4.2);
         }
         const soft_pills = [_]struct { Rgba, Rgba }{
             .{ sem.accent, sem.accent_soft },

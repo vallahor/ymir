@@ -131,3 +131,75 @@ test "kit tag: unified inline chips share 22px height, 7px radius, eager and fai
     try std.testing.expect(std.mem.find(u8, recorded, "\"@\"") != null);
     try std.testing.expect(std.mem.find(u8, recorded, "\"!\"") != null);
 }
+
+test "kit tag: clickable and removable inline chip separates on_click and on_close" {
+    const DualScreen = struct {
+        clicked: u32 = 0,
+        removed: u32 = 0,
+        click_only_hits: u32 = 0,
+
+        const Cx = elements.Cx(@This());
+
+        pub fn run(screen: *@This(), ctx: *Context) Error!void {
+            try elements.mount(ctx, @This(), screen, render);
+        }
+
+        fn render(_: *@This(), _: *Window, cx: *Cx) Element {
+            return div().p(.sm).gap(.sm)
+                .child(Tag.inline_chip("dual_chip", "src/main.zig", .file, .{
+                    .tag = "dual_chip",
+                    .clickable = true,
+                    .removable = true,
+                    .remove_tag = "dual_close",
+                    .remove_label = "Remove src/main.zig",
+                })
+                    .on_click(cx.listener(on_click))
+                    .on_close(cx.listener(on_remove)))
+                .child(Tag.inline_chip("click_only_chip", "build.zig", .file, .{
+                .tag = "click_only_chip",
+                .clickable = true,
+                .removable = true,
+                .remove_tag = "click_only_close",
+                .remove_label = "Remove build.zig",
+            }).on_click(cx.listener(on_click_only)));
+        }
+
+        fn on_click(screen: *@This(), _: *Cx) void {
+            screen.clicked += 1;
+        }
+
+        fn on_remove(screen: *@This(), _: *Cx) void {
+            screen.removed += 1;
+        }
+
+        fn on_click_only(screen: *@This(), _: *Cx) void {
+            screen.click_only_hits += 1;
+        }
+    };
+
+    for (modes) |frame_metrics| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var view: Testing = .init(gpa, frame_metrics);
+        defer view.deinit();
+        var screen: DualScreen = .{};
+        _ = try view.settle(ctx, &screen);
+
+        // Clicking the chip body fires only on_click, not on_close.
+        try view.click_tag(ctx, "dual_chip");
+        _ = try view.settle(ctx, &screen);
+        try std.testing.expectEqual(@as(u32, 1), screen.clicked);
+        try std.testing.expectEqual(@as(u32, 0), screen.removed);
+
+        // Clicking the close button fires only on_close, not on_click.
+        try view.click_tag(ctx, "dual_close");
+        _ = try view.settle(ctx, &screen);
+        try std.testing.expectEqual(@as(u32, 1), screen.clicked);
+        try std.testing.expectEqual(@as(u32, 1), screen.removed);
+
+        // Without on_close, clicking close on a clickable chip must not fire on_click.
+        try view.click_tag(ctx, "click_only_close");
+        _ = try view.settle(ctx, &screen);
+        try std.testing.expectEqual(@as(u32, 0), screen.click_only_hits);
+    }
+}
