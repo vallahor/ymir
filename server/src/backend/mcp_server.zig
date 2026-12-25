@@ -44,7 +44,7 @@ pub const AGY_INLINE_PYTHON =
 /// Hint appended to a Lua syntax error when the `lua_hint` call filter is enabled.
 pub const AGY_LUA_HINT =
     "\nhint: `code` is Lua 5.4, not Python: local r = read{path=\"a.zig\"}; " ++
-    "text(r). Long strings: [=[...]=]; no import, def, f-strings or print(default_api...).";
+    "text(r). Long strings: [=e[...]=e]; no import, def, f-strings or print(default_api...).";
 
 const SYNTAX_ERROR_HEADER = "[syntax error: no code ran]";
 const SYNTAX_ERROR_MARKER = "syntax error: no code ran";

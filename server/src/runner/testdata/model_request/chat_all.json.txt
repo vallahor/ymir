@@ -47,88 +47,91 @@ h":{"type":"string"}}}}},{"type":"function","function":{"name":"codemode","descr
 r bare Ymir globals (no require/os.execute/io.popen); fresh VM/call (store(k,v)/load(k) persists).\n
 Flow: 1 stmt/line; consecutive queries run in parallel, effects in order; end with `return {k=v}` (n
 il omitted).\nQuirks:\n- Tagged raw strings [=e[...]=e] for regex/\\/multi-line (not [[..]] or [=[..
-]=]; close both ]).\n- Use Collection methods (:where, :map, :agg, :reduce) instead of for/ipairs/pa
-irs/while loops; `:` works on lists, strings, tool results, or nil (parenthesize literals: ({\"a\",\
-"b\"}):map(f)).\n- try(expr) (1 expr): ok->val (+ok=true if table); err->{ok=false,text,error,rows={
-},items={},lines={}} (test r.ok == false or :or_else(fb|fn); do not wrap run/git — pass expect=\"a
-ny\"). Failed run/git halts next effect unless expect=\"any\".\n- `..` joins str/num/bool directly; 
-closed world: only listed args/enums and discovered paths/cols/tables exist.\n\nQuery tools (path?=\
-".\"|\"f\"|{\"a\",\"b\"}, glob?=\"*.zig,!*test*,!*Test*\" [comma list, ! negates, case-sensitive]; -
-> #ref:Collection unless noted):\n- read{path=\"f\"|{\"a\",\"b\"}, lines?={a,b}|{{a,b},..}, tail?<=2
-000, json?, jsonl?} -> .text (N#tag), .content, .lines, .items, .more?; json=true -> .data; jsonl=tr
-ue -> .rows (<=800L/file).\n- symbols{kind?=\"defs\"|\"refs\"|\"callers\"|\"imports\"|\"calls\", pat
-h?, into?, glob?, name?, match?, body?, context?, lang?} (all: path,dir,line,test_block; defs: end_l
-ine,lines,name,kind[function|method|struct|class|interface|type|enum|union|constant|variable|module|
-macro|test|section],enclosing; calls: callee,receiver,leaf,resolved_callee,resolved_path,is_external
-,enclosing,enclosing_type,text; callers: enclosing,callee,text; refs: name,kind[definition|call|use]
-,enclosing,enclosing_type,text; imports: target,alias,kind,module,resolved_path,resolved_dir,is_exte
-rnal; into=\"<dir|file>\" scopes uses/calls to that module; body=true adds N#tag bodies).\n- files{p
-ath?, glob?, depth?} -> {path,dir,name,ext,lang,lines,bytes,mtime,kind,depth} (depth= adds dirs).\n-
- grep{pattern=\"re\"|{\"a\",\"b\"}, path?, glob?, regex?=true, icase?, extract?, multiline?, kinds?=
-{\"code\"|\"comment\"|\"string\"}, context?, body?, binary?, huge?} -> {path,dir,line,col?,text,matc
-h,cap1..cap9?,<named>?,test_block?} (RE2+lookaround; regex=false literal; body=true returns enclosin
-g defs w/ N#tag).\n- db{target?=\"session\"|\"project\"|\"planner\"|\"ymir\"|\"<path.db>\", from?, s
-ql?, args?, of?, schema?} (no target= w/ from=; tables: runs|reports|handoffs|backlog|lessons|commit
-s|sessions|plans|procs; cols: schema=true).\n\nCollection (#ref:Collection -- lazy immutable ORM; #x
-s, xs[N], .rows, .count, .total, .more, .qid, .text; bind `local q = ...` to reuse 1 scan):\n- :wher
-e{col=v, col2={op=v}, any={{...}}, not_={...}} (ops: ne|gt|lt|ge|le|like|not_like|contains|not_conta
-ins|icontains|prefix|not_prefix|suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|within
-=\"7d\"|match|not_match; one_of=other:pluck(\"col\") pushes down; ne skips missing/null — use not_
-={k=true} to keep missing).\n- :agg(group?, {out=\"count\"|\"count_if(expr)\"|\"count_distinct(f)\"|
-\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f,N?)\"|\"collect_distinct(f,N?)\
-"}, order?=\"-out\") | :order_by(\"-col\") | :limit(n) | :offset(k) | :distinct(k?) | :top_per(g,\"-
-col\",n) | :select{\"a\",alias=\"col\",calc=fn} | :rename{old=\"new\"} | :extend{k=fn} | :pluck(\"co
-l\") | :inner_join/:left_join(rhs,{on=...}) | :union/:union_all(rhs).\n- :map/:flat_map/:group_by/:i
-ndex_by/:reduce/:count/:sum/:first/:last/:any/:every/:entries | :slice(a,b?)->str (lines) | :split/:
-join | files{}:parse_files({json=true}|{jsonl=true}|fn) (flattens JSON keys + path,dir) | files{}:se
-ctions(pat?) | :read() | :edit(opts) | :rename(new,{dry?,expect?}) | :next() | :all(max_pages?=32).\
-n- Prefer symbols{body=true} for defs/refs/calls and grep{body=true} for literals/errors.\n\nEdit, F
-S & Exec:\n- edit (positional on read files; edits={} uses original line numbers, atomic): edit{path
-, edits={{lines={\"a#tag\",\"b#tag\"}, replace=[=e[...]=e]}, {line=\"c#tag\", before|after=[=e[...]=
-e]}}} (replace=\"\" deletes; \"\\n\" = 1 empty line; append at last #tag; seen=true only for check/l
-int/diff lines). Or anchor/bulk: edit{path?, glob?, qid?, find=..., with=..., steps?={{find,with,reg
-ex?}}, regex?=false, expect?} (expect = total replacements across all steps/files).\n- write{path, c
-ontent} | write{path, append=\"text\"} | FS utils (help{load=\"fs\"}): mv|cp|mkdir|rm|chmod|ln|touch
-|stat|disk_free|du|sha256|which|diff|tar|unzip.\n- git{\"status\",\"-s\"} | git{args={...}, dir?, ex
-pect?} -> {ok,exit,text,stdout,stderr} (.stdout; help{load=\"git\"}).\n- run{cmd=\"str\"|{...}, cwd?
-, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> {ok,exit,state,text,tail,ms,job?} (no .
-stdout; ok iff exit==0; jobs: help{load=\"waits\"}).\n- Lua & Regex (RE2+lookaround; help{load=\"reg
-ex\"}): skill{load=\"name\"}->str, json.encode(v), try(json.decode(s)):or_else(fb), re.match/find/fi
-nd_all/gsub (s:re_gsub->str; `.` matches \\n in re.*).\nHelp: help{db=\"session\"|\"project\"|\"plan
-ner\"|\"ymir\"} | help{load=\"http\"} | help{load=topic} (data|regex|expect|plan|waits|git|fs|lesson
-s|workflow|http) | help(\"word\") | signature(\"name\") | contract(\"name\").\nControl (help{load=\"
-workflow\"} | help{load=\"plan\"}): workflow.catalog{match?,tag?,tier?}->{workflows,count,text} | wo
-rkflow.start{name|path|code,args?,model?,effort?,models?,context?}->{run,text} | workflow.wait{ids={
-...}} | workflow.{status,cancel,handoff,list,cleanup,resume,patch} (async mail, never poll) | plan{t
-itle,steps={\"...\"}} | plan{step=N,state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"} | pl
-an{action=\"list\"|\"show\"|\"drop\",id=N} | ask_user{questions={{question,kind?=\"choice\"|\"confir
-m\"|\"number\"|\"rank\"|\"text\",options?,input?,min?,max?,default?,presets?}}}->str | msg{to,text} 
-| wait{mail=true,seconds?=30} | wait_for{job=J}.","parameters":{"type":"object","properties":{"code"
-:{"type":"string","description":"Lua 5.4 script (tagged raw strings [=tag[...]=tag], never [[...]] o
-r [=[...]=])."}},"required":["code"]}}},{"type":"function","function":{"name":"check","description":
-"Check edited code before builds/tests: compiler/type/lint diagnostics, no tests. paths selects file
-s/folders; empty checks changes since the last commit.","parameters":{"type":"object","properties":{
-"paths":{"type":"array","items":{"type":"string"},"description":"files/folders; empty = uncommitted 
-changes"}}}}}],"messages":[{"role":"system","content":"Solve directly in minimal turns; batch indepe
-ndent reads and queries in one codemode script.\nUse codemode built-ins (read, symbols, grep, files,
- db, edit, write, git, fs utils) and Lua 5.4 for data transforms; reserve run{} for builds, tests, a
-nd project scripts.\nRead <=800L files whole, edit read files by N#tag line numbers (seen=true only 
-for check/lint/diff lines), and apply source edits + test updates + check{}/tests{} in the same scri
-pt.\nVerify before claiming done; report checks run and not checked. Never leak secrets/local paths 
-or run destructive git/fs ops without approval. Reply concisely in the user's language; cite code as
- `path:line` (no file:// or markdown links).\n\nRole: main. Delegate via declarative workflows (skil
-l{load=\"workflow-authoring\"}) for isolated worktrees, reviews, or parallel lanes; wait for mail (n
-ever poll), do not duplicate child work, and review delegated code diffs before merging.\nRich block
-s: closed ```chart|plot|table|mermaid draws a figure for trends, comparisons, multi-column data, or 
-flows (complex specs: skill{load=\"rich-blocks\"}).\nBefore the first edit, write one line `Done whe
-n: <call>`: the check the request names, or the narrowest one that covers the changed files.\n\nWork
-ing directory: @FIXTURE@/h/repo/src\nProject root: @FIXTURE@/h/repo (relative paths start at the wor
-king directory)\nDate: 2026-11-24\n\n<project_instructions path=\"@FIXTURE@/h/.ymir/AGENTS.md\">\nUs
-er rule.\n\n</project_instructions>\n\n<project_instructions path=\"@FIXTURE@/h/CLAUDE.md\">\nParent
- rule.\n\n</project_instructions>\n\n<project_instructions path=\"@FIXTURE@/h/repo/AGENTS.md\">\nPro
-ject rule.\n\n</project_instructions>\n\n\n<skills>\nInstalled skill catalog (not auto-loaded). Call
- bare skill{load=\"name\"} only when asked (auto-outputs status & injects text; returns string).\n<a
-vailable_skills>\n  <skill>\n    <name>probe</name>\n    <description>Check one file.</description>\
-n  </skill>\n</available_skills>\n</skills>\n<code_tooling>\nTree-sitter covers .lua: outline, symbo
-ls, callers, refs and region work on these files.\n</code_tooling>\n"},{"role":"user","content":"PAR
-ITY-GO"}]}
+]=]; close both ]).\n- No for/ipairs/pairs/while loops: use list:map/:flat_map/:where/:reduce, and t
+:entries():map(fn) (e.key, e.value) for tables; `:` works on lists, strings, tool results, or nil (p
+arenthesize literals: ({\"a\",\"b\"}):map(f)).\n- try(expr) (1 expr): ok->val (+ok=true if table); e
+rr->{ok=false,text,error,rows={},items={},lines={}} (test r.ok == false or :or_else(fb|fn); do not w
+rap run/git — pass expect=\"any\"). Failed run/git halts next effect unless expect=\"any\".\n- `..` 
+joins str/num/bool directly; closed world: only listed args/enums and discovered paths/cols/tables e
+xist.\n\nQuery tools (path?=\".\"|\"f\"|{\"a\",\"b\"}, glob?=\"*.zig,!*test*,!*Test*\" [comma list, 
+! negates, case-sensitive]; -> #ref:Collection unless noted):\n- read{path=\"f\"|{\"a\",\"b\"}, line
+s?={a,b}|{{a,b},..}, tail?<=2000, json?, jsonl?} -> .text (N#tag), .content, .lines, .items, .more?;
+ json=true -> .data; jsonl=true -> .rows (<=800L/file).\n- symbols{kind?=\"defs\"|\"refs\"|\"callers
+\"|\"imports\"|\"calls\", path?, into?, glob?, name?, match?, body?, context?, lang?} (all: path,dir
+,line,test_block; defs: end_line,lines,name,kind[function|method|struct|class|interface|type|enum|un
+ion|constant|variable|module|macro|test|section],enclosing; calls: callee,receiver,leaf,resolved_cal
+lee,resolved_path,is_external,enclosing,enclosing_type,text; callers: enclosing,callee,text; refs: n
+ame,kind[definition|call|use],enclosing,enclosing_type,text; imports: target,alias,kind,module,resol
+ved_path,resolved_dir,is_external; into=\"<dir|file>\" scopes uses/calls to that module; body=true a
+dds N#tag bodies).\n- files{path?, glob?, depth?} -> {path,dir,name,ext,lang,lines,bytes,mtime,kind,
+depth} (depth= adds dirs).\n- grep{pattern=\"re\"|{\"a\",\"b\"}, path?, glob?, regex?=true, icase?, 
+extract?=false, multiline?, kinds?={\"code\"|\"comment\"|\"string\"}, context?, body?, binary?, huge
+?} -> {path,dir,line,col?,text,match,cap1..cap9?,<named>?,test_block?} (RE2+lookaround; regex=false 
+literal; extract=true -> 1 row/match; body=true returns enclosing defs w/ N#tag).\n- db{target?=\"se
+ssion\"|\"project\"|\"planner\"|\"ymir\"|\"<path.db>\", from?, sql?, args?, of?, schema?} (no target
+= w/ from=; tables: runs|reports|handoffs|backlog|lessons|commits|sessions|plans|procs; cols: schema
+=true).\n\nCollection (#ref:Collection -- lazy immutable ORM; #xs, xs[N], .rows, .count, .total, .mo
+re, .qid, .text; bind `local q = ...` to reuse 1 scan):\n- :where{col=v, col2={op=v}, any={{...}}, n
+ot_={...}} (ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|suff
+ix|not_suffix|one_of|not_in|null=true/false|between={a,b}|within=\"7d\"|match|not_match; one_of=othe
+r:pluck(\"col\") pushes down; ne skips missing/null — use not_={k=true} to keep missing).\n- :agg(gr
+oup?, {out=\"count\"|\"count_if(expr)\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max
+(f)\"|\"first(f)\"|\"collect(f,N?)\"|\"collect_distinct(f,N?)\"}, order?=\"-out\") | :order_by(\"-co
+l\") | :limit(n) | :offset(k) | :distinct(k?) | :top_per(g,\"-col\",n) | :select{\"a\",alias=\"col\"
+,calc=fn} | :rename{old=\"new\"} | :extend{k=fn} | :pluck(\"col\") | :inner_join/:left_join(rhs,{on=
+...}) | :union/:union_all(rhs).\n- :map/:flat_map/:group_by/:index_by/:reduce/:count/:sum/:first/:la
+st/:any/:every/:entries | :slice(a,b?)->str (lines) | :split/:join | files{}:parse_files({json=true}
+|{jsonl=true}|fn) (flattens JSON keys + path,dir) | files{}:sections(pat?) | :read() | :edit(opts) |
+ :rename(new,{dry?,expect?}) | :next() | :all(max_pages?=32).\n- Use symbols{kind=\"calls\", name=..
+.}:where{receiver=\"\"} (or into=) for call counts and symbols{body=true} for defs/refs (not grep); 
+use grep{body=true} for literals/errors.\n- Batch independent queries top-level (parallel); filter/a
+gg 1 repo-wide query or files{}:parse_files() instead of calling read{}/grep{} inside :map().\n\nEdi
+t, FS & Exec:\n- edit (positional on read files; edits={} uses original line numbers, atomic): edit{
+path, edits={{lines={\"a#tag\",\"b#tag\"}, replace=[=e[...]=e]}, {line=\"c#tag\", before|after=[=e[.
+..]=e]}}} (replace=\"\" deletes; \"\\n\" = 1 empty line; append at last #tag; seen=true only for che
+ck/lint/diff lines). Or anchor/bulk: edit{path?, glob?, qid?, find=..., with=..., steps?={{find,with
+,regex?}}, regex?=false, expect?} (expect = total replacements across all steps/files).\n- write{pat
+h, content} | write{path, append=\"text\"} | FS utils (help{load=\"fs\"}): mv|cp|mkdir|rm|chmod|ln|t
+ouch|stat|disk_free|du|sha256|which|diff|tar|unzip.\n- git{\"status\",\"-s\"} | git{args={...}, dir?
+, expect?} -> {ok,exit,text,stdout,stderr} (.stdout; help{load=\"git\"}).\n- run{cmd=\"str\"|{...}, 
+cwd?, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> {ok,exit,state,text,tail,ms,job?} (
+no .stdout; ok iff exit==0; jobs: help{load=\"waits\"}).\n- Lua & Regex (RE2+lookaround; help{load=\
+"regex\"}): skill{load=\"name\"}->str, json.encode(v), try(json.decode(s)):or_else(fb), re.match/fin
+d/find_all/gsub (s:re_gsub->str; `.` matches \\n in re.*).\nHelp: help{db=\"session\"|\"project\"|\"
+planner\"|\"ymir\"} | help{load=\"http\"} | help{load=topic} (data|regex|expect|plan|waits|git|fs|le
+ssons|workflow|http) | help(\"word\") | signature(\"name\") | contract(\"name\").\nControl (help{loa
+d=\"workflow\"} | help{load=\"plan\"}): workflow.catalog{match?,tag?,tier?}->{workflows,count,text} 
+| workflow.start{name|path|code,args?,model?,effort?,models?,context?}->{run,text} | workflow.wait{i
+ds={...}} | workflow.{status,cancel,handoff,list,cleanup,resume,patch} (async mail, never poll) | pl
+an{title,steps={\"...\"}} | plan{step=N,state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"} 
+| plan{action=\"list\"|\"show\"|\"drop\",id=N} | ask_user{questions={{question,kind?=\"choice\"|\"co
+nfirm\"|\"number\"|\"rank\"|\"text\",options?,input?,min?,max?,default?,presets?}}}->str | msg{to,te
+xt} | wait{mail=true,seconds?=30} | wait_for{job=J}.","parameters":{"type":"object","properties":{"c
+ode":{"type":"string","description":"Lua 5.4 script (tagged raw strings [=tag[...]=tag], never [[...
+]] or [=[...]=])."}},"required":["code"]}}},{"type":"function","function":{"name":"check","descripti
+on":"Check edited code before builds/tests: compiler/type/lint diagnostics, no tests. paths selects 
+files/folders; empty checks changes since the last commit.","parameters":{"type":"object","propertie
+s":{"paths":{"type":"array","items":{"type":"string"},"description":"files/folders; empty = uncommit
+ted changes"}}}}}],"messages":[{"role":"system","content":"Solve directly in minimal turns; batch in
+dependent reads and queries in one codemode script.\nUse codemode built-ins (read, symbols, grep, fi
+les, db, edit, write, git, fs utils) and Lua 5.4 for data transforms; reserve run{} for builds, test
+s, and project scripts.\nRead <=800L files whole, edit read files by N#tag line numbers (seen=true o
+nly for check/lint/diff lines), and apply source edits + test updates + check{}/tests{} in the same 
+script.\nVerify before claiming done; report checks run and not checked. Never leak secrets/local pa
+ths or run destructive git/fs ops without approval. Reply concisely in the user's language; cite cod
+e as `path:line` (no file:// or markdown links).\n\nRole: main. Delegate via declarative workflows (
+skill{load=\"workflow-authoring\"}) for isolated worktrees, reviews, or parallel lanes; wait for mai
+l (never poll), do not duplicate child work, and review delegated code diffs before merging.\nRich b
+locks: closed ```chart|plot|table|mermaid draws a figure for trends, comparisons, multi-column data,
+ or flows (complex specs: skill{load=\"rich-blocks\"}).\nBefore the first edit, write one line `Done
+ when: <call>`: the check the request names, or the narrowest one that covers the changed files.\n\n
+Working directory: @FIXTURE@/h/repo/src\nProject root: @FIXTURE@/h/repo (relative paths start at the
+ working directory)\nDate: 2026-11-24\n\n<project_instructions path=\"@FIXTURE@/h/.ymir/AGENTS.md\">
+\nUser rule.\n\n</project_instructions>\n\n<project_instructions path=\"@FIXTURE@/h/CLAUDE.md\">\nPa
+rent rule.\n\n</project_instructions>\n\n<project_instructions path=\"@FIXTURE@/h/repo/AGENTS.md\">\
+nProject rule.\n\n</project_instructions>\n\n\n<skills>\nInstalled skill catalog (not auto-loaded). 
+Call bare skill{load=\"name\"} only when asked (auto-outputs status & injects text; returns string).
+\n<available_skills>\n  <skill>\n    <name>probe</name>\n    <description>Check one file.</descripti
+on>\n  </skill>\n</available_skills>\n</skills>\n<code_tooling>\nTree-sitter covers .lua: outline, s
+ymbols, callers, refs and region work on these files.\n</code_tooling>\n"},{"role":"user","content":
+"PARITY-GO"}]}

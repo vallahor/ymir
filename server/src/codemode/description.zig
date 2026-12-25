@@ -895,7 +895,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "(:join_by)") == null);
     try testing.expect(std.mem.find(u8, main_desc, "workflow.wait{ids={...}") != null);
     try testing.expect(std.mem.find(u8, main_desc, "{path,dir,line,col?,text,match") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "extract?, multiline?, kinds?") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "extract?=false, multiline?, kinds?") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":entries") != null);
     try testing.expect(std.mem.find(u8, main_desc, "cmd=\"str\"|{...}") != null);
     try testing.expect(std.mem.find(
@@ -1021,7 +1021,7 @@ test "codemode description: error forms, result states and the cuts of their rec
             });
             for (call_tokens(cap)) |token| try testing.expect(!has_call_token(desc, token));
             try testing.expect(has_balanced_delimiters(desc));
-            try testing.expect(std.mem.find(u8, desc, "Prefer symbols{body=true}") != null);
+            try testing.expect(std.mem.find(u8, desc, "symbols{body=true} for defs/refs") != null);
         }
     }
 
@@ -1117,7 +1117,7 @@ test "codemode description: dynamic check and tests projection respects capabili
     try testing.expect(std.mem.find(u8, both, ":sections(") != null);
     try testing.expect(std.mem.find(u8, both, "positional on read files") != null);
     try testing.expect(std.mem.find(u8, both, "check_ok=true") == null);
-    try testing.expect(std.mem.find(u8, both, "Prefer symbols{body=true}") != null);
+    try testing.expect(std.mem.find(u8, both, "symbols{body=true} for defs/refs") != null);
     try testing.expect(std.mem.find(u8, both, ":slice(a,b?)->str (lines)") != null);
     try testing.expect(std.mem.find(u8, both, "#xs, xs[N]") != null);
 }
