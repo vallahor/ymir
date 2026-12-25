@@ -403,10 +403,10 @@ return {check = check{paths = {p}}}
 
 ### CM15. Large files (>48 KiB) without `io.open`
 
-Whole-file `read{path=p}` caps at `<=800` lines / `48 KiB`. Check `r.last < r.total`; read targeted slices in one call or read a committed file cleanly with `git{"show", "HEAD:" .. p}`:
+Whole-file `read{path=p}` and batch `read{path={...}}` cap at `<=800` lines per file (`<=48 KiB` single, `<=44 KiB` / `1750` lines total per batch). Check `r.last < r.total`; read targeted slices in one call or read a committed file cleanly with `git{"show", "HEAD:" .. p}`:
 
 ```lua
-Whole-file `read{path=p}` and batch `read{path={...}}` cap at `<=800` lines per file. Check `r.last < r.total`; read targeted slices in one call or read a committed file cleanly with `git{"show", "HEAD:" .. p}`:
+local r = read{path = p}
 local rest = (r.last < r.total) and read{path = p, lines = {{r.last + 1, r.last + 400}, {r.last + 401, r.last + 800}}} or nil
 local full_committed = git{"show", "HEAD:" .. p}.stdout:split("\n")
 return {total = r.total, last = r.last, rest = rest, head_lines = #full_committed}

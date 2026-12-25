@@ -1348,7 +1348,7 @@ fn result_with_details(
 /// the end. The whole text, its secrets masked, goes to a spill file in `log_dir`, which the
 /// cut line names; with no folder or a failed write the line names no file. The cut text
 /// itself is masked with the other results, by the agent.
-fn capped(
+pub fn capped(
     tool: *AgentTool,
     arena: Allocator,
     id: []const u8,

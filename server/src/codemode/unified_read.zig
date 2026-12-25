@@ -14,6 +14,7 @@ const confine = @import("../search/confine.zig");
 const regex = @import("../regex/regex.zig");
 const Finder = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
+const output_cap = @import("../harness/cap.zig");
 const files = @import("../harness/files.zig");
 const file_cache = @import("../harness/file_cache.zig");
 const missing_path = @import("../harness/missing.zig");
@@ -40,8 +41,17 @@ pub const BINARY_PROBE_BYTES: usize = 8192;
 pub const BATCH_FILES_MAX: usize = 64;
 /// Default total rendered output byte cap when no `ContextBudget` is active (under 50 KiB OUT_MAX).
 pub const DEFAULT_OUTPUT_BYTES: usize = 48 * 1024;
-/// Default byte budget for `.batch` mode (scales with the 800-line per-file lift).
-pub const DEFAULT_BATCH_OUTPUT_BYTES: usize = 96 * 1024;
+/// Default byte budget for `.batch` mode (under `cap.OUT_MAX` with headroom for tool framing).
+pub const DEFAULT_BATCH_OUTPUT_BYTES: usize = 44 * 1024;
+/// Default total rendered line cap across `.batch` mode (under `cap.OUT_LINES` with headroom).
+pub const DEFAULT_BATCH_TOTAL_LINES: u32 = 1750;
+/// Minimum lines reserved per file when splitting a `.batch` wave line budget.
+const BATCH_FILE_LINES_MIN: usize = 8;
+
+comptime {
+    assert(DEFAULT_BATCH_OUTPUT_BYTES < output_cap.OUT_MAX);
+    assert(DEFAULT_BATCH_TOTAL_LINES < output_cap.OUT_LINES);
+}
 /// Maximum lines returned by a single `tail` call.
 pub const TAIL_LINES_MAX: u32 = 2000;
 /// Maximum explicit line ranges in a single `read{lines={{a,b},...}}` call.
@@ -2465,12 +2475,11 @@ fn resolve_output_budget(ctx: *const ReadContext, req_cap: ?usize) usize {
 }
 fn resolve_batch_budget(ctx: *const ReadContext, req_cap: ?usize) usize {
     const base = if (ctx.max_output_bytes) |b|
-        b
-    else if (context_budget.active()) |cb| blk: {
-        // Keep transport-clamped caps (inline_code_bytes < read_data_bytes) intact.
-        if (cb.inline_code_bytes < cb.read_data_bytes) break :blk cb.inline_code_bytes;
-        break :blk @min(@as(usize, cb.inline_code_bytes) *| 2, DEFAULT_BATCH_OUTPUT_BYTES);
-    } else DEFAULT_BATCH_OUTPUT_BYTES;
+        @min(b, DEFAULT_BATCH_OUTPUT_BYTES)
+    else if (context_budget.active()) |cb|
+        @min(@as(usize, cb.inline_code_bytes), DEFAULT_BATCH_OUTPUT_BYTES)
+    else
+        DEFAULT_BATCH_OUTPUT_BYTES;
     const chosen = if (req_cap) |r| @min(base, r) else base;
     return @max(chosen, 128);
 }
@@ -4003,7 +4012,7 @@ fn batch_lines_need(loaded: LoadedFile, span: BatchSpan) usize {
 /// no cap cuts a file. If not, the files at or below the even share keep their need, and the
 /// larger files split the rest evenly, with a floor of `BATCH_FILE_BYTES_MIN`. The caps do
 /// not depend on the order of the files.
-fn fill_caps(needs: []const usize, budget: usize, caps: []usize) void {
+fn fill_caps(needs: []const usize, budget: usize, floor: usize, caps: []usize) void {
     assert(needs.len == caps.len);
     assert(needs.len > 0 and needs.len <= BATCH_WAVE_MAX);
     @memcpy(caps, needs);
@@ -4029,9 +4038,9 @@ fn fill_caps(needs: []const usize, budget: usize, caps: []usize) void {
         assert(open > 0);
         if (!changed) break;
     }
-    const share = @max(left / open, BATCH_FILE_BYTES_MIN);
-    for (settled[0..needs.len], caps) |is_settled, *cap| {
-        if (!is_settled) cap.* = share;
+    const share = @max(left / open, floor);
+    for (settled[0..needs.len], caps) |is_settled, *dst| {
+        if (!is_settled) dst.* = share;
     }
 }
 
@@ -4067,6 +4076,9 @@ fn run_batch(
     var out: std.ArrayList(u8) = .empty;
     const reserve: usize = 192;
     const soft_cap = budget -| reserve;
+    const line_reserve: usize = 4;
+    const line_soft_cap: usize = DEFAULT_BATCH_TOTAL_LINES -| line_reserve;
+    var rendered_lines: usize = 0;
     var truncated = raw_paths.len > BATCH_FILES_MAX;
     const files_limit = @min(raw_paths.len, BATCH_FILES_MAX);
     const per_file_offset = if (req.ranges.len == 1)
@@ -4087,12 +4099,14 @@ fn run_batch(
     var wave: [BATCH_WAVE_MAX]BatchSlot = undefined;
     var needs: [BATCH_WAVE_MAX]usize = @splat(0);
     var caps: [BATCH_WAVE_MAX]usize = @splat(0);
+    var line_needs: [BATCH_WAVE_MAX]usize = @splat(0);
+    var line_caps: [BATCH_WAVE_MAX]usize = @splat(0);
     var outlines: [BATCH_WAVE_MAX]?ReadResult = @splat(null);
     var wave_start: usize = 0;
     var files_noted: u32 = 0;
     var wave_len: usize = 0;
     for (raw_paths[0..files_limit], 0..) |raw_path, idx| {
-        if (idx > 0 and out.items.len >= soft_cap) {
+        if (idx > 0 and (out.items.len >= soft_cap or rendered_lines >= line_soft_cap)) {
             truncated = true;
             break;
         }
@@ -4111,9 +4125,16 @@ fn run_batch(
             // The caps bind only when the wave is larger than the budget that is left. Each
             // file of a later wave keeps the least share.
             const wave_remaining = soft_cap -| out.items.len;
+            const wave_lines_rem = line_soft_cap -| rendered_lines;
             const later_files = files_limit - (idx + wave_len);
-            for (slots, needs[0..wave_len], outlines[0..wave_len]) |slot, *need, *outline| {
+            for (
+                slots,
+                needs[0..wave_len],
+                line_needs[0..wave_len],
+                outlines[0..wave_len],
+            ) |slot, *need, *line_need, *outline| {
                 need.* = 0;
+                line_need.* = 0;
                 outline.* = null;
                 const preloaded = switch (slot) {
                     .loaded => |preloaded| preloaded,
@@ -4123,16 +4144,32 @@ fn run_batch(
                     const outline_cap = @max(wave_remaining, 128);
                     const sub = try run_outline(arena, ctx, preloaded, req.ranges, outline_cap);
                     need.* = if (sub.truncated) wave_remaining +| 1 else sub.text.len;
+                    line_need.* = if (sub.truncated)
+                        wave_lines_rem +| 1
+                    else
+                        std.mem.count(u8, sub.text, "\n");
                     if (!sub.truncated) outline.* = sub;
                 } else {
                     const span = batch_span(req, preloaded.total, per_file_offset, per_file_limit);
                     need.* = batch_lines_need(preloaded, span);
+                    const span_lines: usize = if (span.first > 0 and span.last >= span.first)
+                        span.last - span.first + 1
+                    else
+                        0;
+                    line_need.* = 1 + span_lines + @as(usize, if (span.default_cut) 2 else 0);
                 }
             }
             fill_caps(
                 needs[0..wave_len],
                 wave_remaining -| later_files * BATCH_FILE_BYTES_MIN,
+                BATCH_FILE_BYTES_MIN,
                 caps[0..wave_len],
+            );
+            fill_caps(
+                line_needs[0..wave_len],
+                wave_lines_rem -| later_files * BATCH_FILE_LINES_MIN,
+                BATCH_FILE_LINES_MIN,
+                line_caps[0..wave_len],
             );
         }
         const slot = idx - wave_start;
@@ -4143,7 +4180,9 @@ fn run_batch(
             .failed => try load_file(arena, ctx, root_dir, raw_path, want, &.{}),
         };
         const remaining = soft_cap -| out.items.len;
+        const lines_remaining = line_soft_cap -| rendered_lines;
         const cut = caps[slot] < needs[slot];
+        const line_cut = line_caps[slot] < line_needs[slot];
         const file_cap = if (cut)
             @min(remaining, @max(caps[slot], BATCH_FILE_BYTES_MIN))
         else
@@ -4153,11 +4192,15 @@ fn run_batch(
             const whole: ?ReadResult = if (cut) null else outlines[slot];
             const sub = whole orelse
                 try run_outline(arena, ctx, loaded, req.ranges, @max(file_cap, 128));
-            if (idx > 0 and out.items.len + sub.text.len > soft_cap) {
+            const sub_lines = std.mem.count(u8, sub.text, "\n");
+            if (idx > 0 and (out.items.len + sub.text.len > soft_cap or
+                rendered_lines + sub_lines > line_soft_cap))
+            {
                 truncated = true;
                 break;
             }
             try out.appendSlice(arena, sub.text);
+            rendered_lines += sub_lines;
             try entries.append(arena, sub.entries[0]);
             if (sub.truncated) truncated = true;
             continue;
@@ -4178,15 +4221,34 @@ fn run_batch(
                 }) else "",
             },
         );
-        if (idx > 0 and out.items.len + header.len + 24 > soft_cap) {
+        if (idx > 0 and (out.items.len + header.len + 24 > soft_cap or lines_remaining < 4)) {
             truncated = true;
             break;
         }
 
+        const file_line_cap = if (line_cut)
+            @min(lines_remaining, @max(line_caps[slot], BATCH_FILE_LINES_MIN))
+        else
+            lines_remaining;
+        const span_lines: usize = if (first > 0 and target_last >= first)
+            target_last - first + 1
+        else
+            0;
+        const needs_note_room = cut or line_cut or span.default_cut or
+            (1 + span_lines > file_line_cap);
+        const max_body_lines: usize = if (needs_note_room)
+            @max(file_line_cap -| 3, 1)
+        else
+            file_line_cap -| 1;
+        const effective_last: u32 = if (first > 0 and span_lines > max_body_lines)
+            first +| @as(u32, @intCast(max_body_lines)) -| 1
+        else
+            target_last;
+
         var actual_last: u32 = 0;
-        var file_trunc = target_last < total and first > 0;
+        var file_trunc = (effective_last < total and first > 0);
         // A cut file keeps room for its own next step, so the files after it stay whole.
-        const body_cap = if (cut)
+        const body_cap = if (cut or effective_last < target_last or span.default_cut)
             file_cap -| (header.len + batch_cut_note_max(loaded))
         else
             file_cap -| header.len;
@@ -4194,16 +4256,17 @@ fn run_batch(
             arena,
             loaded,
             first,
-            target_last,
+            effective_last,
             @max(body_cap, 64),
             &actual_last,
             &file_trunc,
         );
         if (file_trunc) truncated = true;
 
+        const out_before = out.items.len;
         try out.appendSlice(arena, header);
         try out.appendSlice(arena, body);
-        // A file that the default line cap or the byte budget cut says so, with the next read.
+        // A file that the default line cap, line budget, or byte budget cut says so.
         if (actual_last > 0 and actual_last < total and
             (span.default_cut or actual_last < target_last))
         {
@@ -4213,6 +4276,7 @@ fn run_batch(
             });
             files_noted += 1;
         }
+        rendered_lines += std.mem.count(u8, out.items[out_before..], "\n");
         try entries.append(arena, .{
             .path = loaded.display_path,
             .first = first,
@@ -4228,7 +4292,8 @@ fn run_batch(
         const note = try std.fmt.allocPrint(
             arena,
             "[truncated batch read: showing {d} of {d} files within budget]\n" ++
-                "Next step: read remaining paths with lines= or symbols{{path=, body=true}}.\n",
+                "Next step: read remaining paths individually with " ++
+                "read{{path=\"...\", lines={{a,b}}}} or symbols{{path=, body=true}}.\n",
             .{ entries.items.len, raw_paths.len },
         );
         try out.appendSlice(arena, note);

@@ -425,17 +425,26 @@ test "guide hint reference tests" {
     ro_ctx.can_edit = false;
     try testing.expect(std.mem.find(u8, try hint_batch(&ro, &arena, ro_ctx, &.{read_a}), hint) ==
         null);
-    // Turn-1 read when can_edit=true gives the 1-line tests hint once per session.
+    // Turn-1 read when can_edit=true gives concise non-imperative sibling test once per session.
+    const early_hint = "\n" ++ PREFIX ++ "Sibling test: ";
     var early: Guide = .init(testing.allocator);
     defer early.deinit();
     const early_out = try hint_batch(&early, &arena, context, &.{read_a});
-    try testing.expectStringEndsWith(
-        early_out,
-        hint ++ "a.odin: src/a_test.odin. Add read{path=\"src/a_test.odin\"} to your next script.",
-    );
+    try testing.expectStringEndsWith(early_out, early_hint ++ "src/a_test.odin");
     try testing.expect(std.mem.find(u8, early_out, "outline=true") == null);
+    try testing.expect(std.mem.find(u8, early_out, "Add read{") == null);
     const second_early = try hint_batch(&early, &arena, context, &.{read_b});
-    try testing.expect(std.mem.find(u8, second_early, hint) == null);
+    try testing.expect(std.mem.find(u8, second_early, early_hint) == null);
+    // Turn-1 read with >800L sibling test notes tail=120 concisely.
+    var early_big: Guide = .init(testing.allocator);
+    defer early_big.deinit();
+    const early_big_out = try hint_batch(&early_big, &arena, context, &.{
+        try guide_hint_read(args, "src/big.py"),
+    });
+    try testing.expectStringEndsWith(
+        early_big_out,
+        early_hint ++ "src/test_big.py (tail=120)",
+    );
     // Edit batch with unread sibling test fires once per session.
     var a: Guide = .init(testing.allocator);
     defer a.deinit();
@@ -2137,6 +2146,67 @@ test "guide sliced_read: fires once on 1st sliced read, skipped after whole read
         _ = try guide.turn(arena, context, &.{script_of(&.{edit_small})}, false);
         const after_edit = try guide.turn(arena, context, &.{script_of(&.{small_1})}, false);
         try testing.expect(std.mem.find(u8, after_edit, want) == null);
+    }
+
+    // 4. Batch whole read (rendered headers) marks included files whole; cut/omitted files do not.
+    {
+        var guide: Guide = .init(testing.allocator);
+        defer guide.deinit();
+        const batch_read: Call = .{
+            .name = "read",
+            .args = "{\"path\":[\"src/small.zig\",\"src/cut.zig\",\"src/omitted.zig\"]}",
+            .text = "=== src/small.zig (300 lines) ===\n1#aa\tfn a() void {}\n" ++
+                "=== src/cut.zig (300 lines) ===\n1#bb\tfn b() void {}\n" ++
+                "[truncated: src/cut.zig shows lines 1-100 of 300]\n" ++
+                "[truncated batch read: showing 2 of 3 files within budget]\n",
+        };
+        _ = try guide.turn(arena, context, &.{script_of(&.{batch_read})}, false);
+        const after_whole = try guide.turn(arena, context, &.{script_of(&.{small_1})}, false);
+        try testing.expect(std.mem.find(u8, after_whole, want) == null);
+
+        const cut_slice: Call = .{
+            .name = "read",
+            .args = "{\"path\":\"src/cut.zig\",\"lines\":[101,200]}",
+            .text = "path: src/cut.zig\nlines: 101-200 of 300\n",
+        };
+        const after_cut = try guide.turn(arena, context, &.{script_of(&.{cut_slice})}, false);
+        try testing.expectEqualStrings(try arena.print("{s}{s}", .{ PREFIX, want }), after_cut);
+    }
+
+    // 5. Batch JSON output respects per-item `more`, and empty nested text marks whole batch reads.
+    {
+        var guide: Guide = .init(testing.allocator);
+        defer guide.deinit();
+        const json_batch: Call = .{
+            .name = "read",
+            .args = "{\"path\":[\"src/small.zig\",\"src/more.zig\"]}",
+            .text = "{\"items\":[{\"path\":\"src/small.zig\",\"first\":1,\"last\":300," ++
+                "\"total\":300,\"more\":false},{\"path\":\"src/more.zig\",\"first\":1," ++
+                "\"last\":100,\"total\":300,\"more\":true}]}",
+        };
+        _ = try guide.turn(arena, context, &.{script_of(&.{json_batch})}, false);
+        const after_json_whole = try guide.turn(arena, context, &.{script_of(&.{small_1})}, false);
+        try testing.expect(std.mem.find(u8, after_json_whole, want) == null);
+
+        const more_slice: Call = .{
+            .name = "read",
+            .args = "{\"path\":\"src/more.zig\",\"lines\":[101,200]}",
+            .text = "path: src/more.zig\nlines: 101-200 of 300\n",
+        };
+        const after_more = try guide.turn(arena, context, &.{script_of(&.{more_slice})}, false);
+        try testing.expectEqualStrings(try arena.print("{s}{s}", .{ PREFIX, want }), after_more);
+    }
+    {
+        var guide: Guide = .init(testing.allocator);
+        defer guide.deinit();
+        const empty_batch: Call = .{
+            .name = "read",
+            .args = "{\"path\":[\"src/small.zig\",\"src/other.zig\"]}",
+            .text = "",
+        };
+        _ = try guide.turn(arena, context, &.{script_of(&.{empty_batch})}, false);
+        const after_empty = try guide.turn(arena, context, &.{script_of(&.{small_1})}, false);
+        try testing.expect(std.mem.find(u8, after_empty, want) == null);
     }
 }
 

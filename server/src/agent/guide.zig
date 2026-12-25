@@ -775,7 +775,10 @@ fn track(guide: *Guide, context: Context, call: Call) error{OutOfMemory}!TrackHi
         const args = parse(fixed.allocator(), call.args) orelse return .{};
         try guide.remember_batch_test_files(context, args);
         const path = relative(text_of(args, "path"), context.cwd);
-        if (path.len == 0) return .{};
+        if (path.len == 0) {
+            try guide.record_batch_read_ranges(context, args, call.text);
+            return .{};
+        }
         if (test_file(path)) try guide.remember_test_file(path);
         const total = read_total_lines(call.text);
         try guide.record_read_ranges(path, args, call.text, total);
@@ -867,8 +870,140 @@ fn record_read_ranges(
         try guide.add_read_range(path, first, last, false);
         return;
     }
-    if (text_of(args, "symbol").len > 0 or bool_of(args, "outline")) return;
+    if (text_of(args, "symbol").len > 0 or bool_of(args, "outline") or
+        int_of(args, "tail") != null or bool_of(args, "tail")) return;
     try guide.add_read_range(path, 1, total orelse std.math.maxInt(u32), true);
+}
+
+fn is_partial_read_args(args: Value) bool {
+    return array_of(args, "lines").len > 0 or
+        int_of(args, "offset") != null or
+        int_of(args, "limit") != null or
+        int_of(args, "tail") != null or
+        bool_of(args, "tail") or
+        text_of(args, "symbol").len > 0 or
+        bool_of(args, "outline");
+}
+
+fn record_batch_read_ranges(
+    guide: *Guide,
+    context: Context,
+    args: Value,
+    text: []const u8,
+) error{OutOfMemory}!void {
+    const partial = is_partial_read_args(args);
+    const trimmed = std.mem.trimStart(u8, text, " \t\r\n");
+    if (trimmed.len > 0 and trimmed[0] == '{') {
+        var json_arena: std.heap.ArenaAllocator = .init(guide.gpa);
+        defer json_arena.deinit();
+        if (parse(json_arena.allocator(), trimmed)) |root| {
+            const items = array_of(root, "items");
+            if (items.len > 0) {
+                for (items) |item| {
+                    const p = relative(text_of(item, "path"), context.cwd);
+                    if (p.len == 0) continue;
+                    const more = bool_of(item, "more");
+                    const first = int_of(item, "first");
+                    const last = int_of(item, "last");
+                    const total = int_of(item, "total");
+                    const spans_all = if (first != null and last != null and total != null)
+                        first.? == 1 and last.? >= total.?
+                    else
+                        true;
+                    if (!partial and !more and spans_all) {
+                        const end = last orelse (total orelse std.math.maxInt(u32));
+                        try guide.add_read_range(p, first orelse 1, end, true);
+                    } else if (first != null and last != null and last.? >= first.?) {
+                        try guide.add_read_range(p, first.?, last.?, false);
+                    }
+                }
+                return;
+            }
+        }
+    }
+    if (has_batch_headers(text)) {
+        for ([_][]const u8{ "path", "paths" }) |key| {
+            for (array_of(args, key)) |item| {
+                if (item != .string) continue;
+                const p = relative(item.string, context.cwd);
+                if (p.len == 0) continue;
+                const total = batch_header_total(text, p) orelse continue;
+                if (batch_cut_range(text, p)) |cut| {
+                    try guide.add_read_range(p, cut.first, cut.last, false);
+                    continue;
+                }
+                if (partial) {
+                    try guide.record_read_ranges(p, args, "", total);
+                    continue;
+                }
+                try guide.add_read_range(p, 1, total, true);
+            }
+        }
+        return;
+    }
+    if (text.len > 0 and (std.mem.find(u8, text, "[truncated") != null or
+        std.mem.find(u8, text, "\"more\":true") != null or
+        std.mem.find(u8, text, "\"more\": true") != null))
+    {
+        return;
+    }
+    for ([_][]const u8{ "path", "paths" }) |key| {
+        for (array_of(args, key)) |item| {
+            if (item != .string) continue;
+            const p = relative(item.string, context.cwd);
+            if (p.len == 0) continue;
+            try guide.record_read_ranges(p, args, "", null);
+        }
+    }
+}
+
+fn has_batch_headers(text: []const u8) bool {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "=== ") and
+            std.mem.find(u8, line, " lines") != null) return true;
+    }
+    return false;
+}
+
+fn batch_header_total(text: []const u8, path: []const u8) ?u32 {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "=== ")) continue;
+        const after_prefix = line["=== ".len..];
+        if (!std.mem.startsWith(u8, after_prefix, path)) continue;
+        const after_path = after_prefix[path.len..];
+        if (!std.mem.startsWith(u8, after_path, " (")) continue;
+        const digits = after_path[" (".len..];
+        var end: usize = 0;
+        while (end < digits.len and std.ascii.isDigit(digits[end])) : (end += 1) {}
+        if (end == 0 or !std.mem.startsWith(u8, digits[end..], " lines")) continue;
+        return std.fmt.parseInt(u32, digits[0..end], 10) catch null;
+    }
+    return null;
+}
+
+const LineSpan = struct { first: u32, last: u32 };
+
+fn batch_cut_range(text: []const u8, path: []const u8) ?LineSpan {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "[truncated: ")) continue;
+        const after_prefix = line["[truncated: ".len..];
+        if (!std.mem.startsWith(u8, after_prefix, path)) continue;
+        const after_path = after_prefix[path.len..];
+        if (!std.mem.startsWith(u8, after_path, " shows lines ")) continue;
+        const range = after_path[" shows lines ".len..];
+        const dash = std.mem.findScalar(u8, range, '-') orelse continue;
+        const first = std.fmt.parseInt(u32, range[0..dash], 10) catch continue;
+        const tail = range[dash + 1 ..];
+        var end: usize = 0;
+        while (end < tail.len and std.ascii.isDigit(tail[end])) : (end += 1) {}
+        if (end == 0) continue;
+        const last = std.fmt.parseInt(u32, tail[0..end], 10) catch continue;
+        if (first > 0 and last >= first) return .{ .first = first, .last = last };
+    }
+    return null;
 }
 
 fn record_ranges_from_text(
@@ -1075,11 +1210,11 @@ fn write_search(w: *Writer, queries: []const SearchQuery, files: i64) Writer.Err
     }
 }
 
-/// Tests: a batch that edits, with no verification after the edit, read 1 or 2 source files
-/// whose sibling test file this session has not read: the test file's name and its read; more
-/// files is exploration. A file the batch changed gets none: the line says "If you will
-/// change". A batch that only reads gets none: a question needs no tests. A verification's
-/// line already names what comes next.
+/// Tests: when `context.can_edit`, fires on an edit batch (before verification) or on a
+/// turn-1/2 explore read batch that read 1 or 2 source files whose sibling test file this
+/// session has not read; more files is exploration. A file the batch changed gets none, and
+/// read-only roles (`!context.can_edit`) get none. Early reads get a concise non-imperative
+/// sibling path; edit batches get the actionable read suggestion.
 fn hint_tests(guide: *Guide, arena: Allocator, context: Context, calls: []const Call) error{
     OutOfMemory,
 }![]const u8 {
@@ -1142,9 +1277,14 @@ fn hint_tests(guide: *Guide, arena: Allocator, context: Context, calls: []const 
     if (std.Io.Dir.cwd().readFileAlloc(context.io, full, arena, .limited(TEST_BYTES_MAX))) |data| {
         if (std.mem.count(u8, data, "\n") > TEST_LINES_MAX) tail = ", tail=120";
     } else |_| {}
-    const base = source[if (std.mem.findScalarLast(u8, source, '/')) |slash| slash + 1 else 0..];
     var out: Writer.Allocating = .init(arena);
     const w = &out.writer;
+    if (on_early_read) {
+        const suffix = if (tail.len > 0) " (tail=120)" else "";
+        w.print("Sibling test: {s}{s}", .{ test_path, suffix }) catch return error.OutOfMemory;
+        return out.written();
+    }
+    const base = source[if (std.mem.findScalarLast(u8, source, '/')) |slash| slash + 1 else 0..];
     texts.render(w, prompts.text(.tests), &.{
         .{ .name = "file", .text = base },
         .{ .name = "test_path", .text = test_path },
