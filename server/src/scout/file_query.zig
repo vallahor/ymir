@@ -259,6 +259,8 @@ pub const QueryResult = struct {
 pub const DiscoveredFile = struct {
     path: []const u8,
     content: []const u8,
+    /// The size and time of the file when it was read; null: unknown. A cache matches by it.
+    stamp: ?tree_module.FileStamp = null,
 };
 
 pub const DiscoveryResult = struct {
@@ -585,7 +587,7 @@ pub fn discover_files(
                     .{clean},
                 ) };
             }
-            const data = read_regular_file(
+            const regular = read_regular_file(
                 io,
                 arena,
                 root_dir,
@@ -600,6 +602,7 @@ pub fn discover_files(
                 error.Skipped => continue,
                 error.Missing => continue,
             };
+            const data = regular.data;
             if (total_bytes + data.len > bounds.total_bytes_max) {
                 truncated = true;
                 break;
@@ -608,6 +611,7 @@ pub fn discover_files(
             try out.append(arena, .{
                 .path = try normalize_rel_path(arena, clean),
                 .content = data,
+                .stamp = regular.stamp,
             });
         }
         return .{ .files = out.items, .truncated = truncated };
@@ -656,7 +660,7 @@ pub fn discover_files(
             if (opened == .file) {
                 if (bounds.files_max == 0) return .{ .files = &.{}, .truncated = true };
                 const read_cap = @min(bounds.file_bytes_max, bounds.total_bytes_max);
-                const data = read_regular_file(
+                const regular = read_regular_file(
                     io,
                     arena,
                     root_dir,
@@ -669,7 +673,8 @@ pub fn discover_files(
                 };
                 try out.append(arena, .{
                     .path = try normalize_rel_path(arena, clean),
-                    .content = data,
+                    .content = regular.data,
+                    .stamp = regular.stamp,
                 });
                 return .{ .files = out.items };
             }
@@ -1041,7 +1046,7 @@ fn walk_directory(
                 if (!table_reads(t, name)) continue;
             }
             if (bounds.code_only and !dep_graph.is_code_path(name)) continue;
-            const data = read_regular_file(
+            const regular = read_regular_file(
                 io,
                 arena,
                 root_dir,
@@ -1055,6 +1060,7 @@ fn walk_directory(
                 },
                 error.Skipped, error.Missing => continue,
             };
+            const data = regular.data;
             files_scanned.* += 1;
             scanned_bytes.* += data.len;
             if (!content_matches_bounds(data, bounds)) {
@@ -1070,6 +1076,7 @@ fn walk_directory(
             try out.append(arena, .{
                 .path = rel_path,
                 .content = data,
+                .stamp = regular.stamp,
             });
         }
     }
@@ -1090,18 +1097,22 @@ fn content_matches_bounds(data: []const u8, bounds: Bounds) bool {
 
 const ReadError = error{ OutOfMemory, TooBig, Skipped, Missing };
 
+/// The bytes of a regular file and its stamp, taken before the read.
+const Regular = struct { data: []const u8, stamp: ?tree_module.FileStamp };
+
 fn read_regular_file(
     io: Io,
     arena: Allocator,
     root_dir: Io.Dir,
     rel_path: []const u8,
     bytes_max: usize,
-) ReadError![]const u8 {
+) ReadError!Regular {
     const file = confine.open_regular_path(io, root_dir, rel_path) catch |err| return switch (err) {
         error.Missing => error.Missing,
         else => error.Skipped,
     };
     defer file.close(io);
+    const stamp = if (file.stat(io)) |st| tree_module.FileStamp.from_stat(st) else |_| null;
     var reader = file.reader(io, &.{});
     const data = reader.interface.allocRemaining(
         arena,
@@ -1121,7 +1132,7 @@ fn read_regular_file(
         arena.free(data);
         return error.Skipped;
     }
-    return data;
+    return .{ .data = data, .stamp = stamp };
 }
 
 // ============================================================================

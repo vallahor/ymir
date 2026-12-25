@@ -39,13 +39,15 @@ pub const IrSource = struct {
     pub const WORKERS_MAX: u32 = GRAPH_WORKERS_MAX;
 
     pub const VTable = struct {
-        /// The buffer of `content` at `path`, in `arena`; null: parse the file.
+        /// The buffer of `content` at `path`, in `arena`; null: parse the file. `stamp`: the
+        /// file stamp of `content` when known, so a cache matches by it.
         buffer: *const fn (
             context: *anyopaque,
             worker: u32,
             arena: Allocator,
             path: []const u8,
             content: []const u8,
+            stamp: ?tree_module.FileStamp,
             stop: ?Stop,
         ) ?[]align(8) const u8,
         /// `shadow`: one compared file and its differing rows.
@@ -67,10 +69,12 @@ pub const IrSource = struct {
         arena: Allocator,
         path: []const u8,
         content: []const u8,
+        stamp: ?tree_module.FileStamp,
         stop: ?Stop,
     ) ?[]align(8) const u8 {
         std.debug.assert(worker < WORKERS_MAX);
-        return source.vtable.buffer(source.context, worker, arena, path, content, stop);
+        const vtable = source.vtable;
+        return vtable.buffer(source.context, worker, arena, path, content, stamp, stop);
     }
 };
 pub const QueryResult = file_query.QueryResult;
@@ -879,7 +883,7 @@ pub fn execute(
                 arena,
                 &worker_arenas,
                 filtered_files,
-                prefilter.needles,
+                .{ .substrings = prefilter.needles },
                 call_filter,
                 .{ .ir = req.ir },
                 req.stop,
@@ -1332,7 +1336,7 @@ const IntoIndex = struct {
         ir: ?IrSource,
     ) Allocator.Error!void {
         if (files.len == 0) return;
-        const read = try extract_calls_parallel(io, arena, worker_arenas, files, &.{}, .{}, .{
+        const read = try extract_calls_parallel(io, arena, worker_arenas, files, .{}, .{}, .{
             .read = .defs,
             .facts = true,
             .import_cfg = import_cfg,
@@ -2184,6 +2188,48 @@ fn execute_into(
         );
     }
     truncated = truncated or index.truncated;
+    const cols: []const []const u8 = switch (req.into_kind) {
+        .refs => &REFS_INTO_COLUMNS,
+        .callers => &CALLERS_INTO_COLUMNS,
+        else => &CALLS_INTO_COLUMNS,
+    };
+    const source_name: []const u8 = switch (req.into_kind) {
+        .refs => "refs",
+        .callers => "callers",
+        else => "calls",
+    };
+    const pipe: file_query.PipelineSpec = .{
+        .where = req.where,
+        .select = req.select,
+        .group = req.group,
+        .agg = req.agg,
+        .order = req.order,
+        .limit = req.limit,
+        .text_limit = req.text_limit,
+        .offset = req.offset,
+        .grouped_output = req.grouped_output orelse (req.group.len == 0),
+        .raw_tail_col = null,
+    };
+    if (index.inside.count() == 0 and index.reexport_names.count() == 0) {
+        // No definition and no re-export under `into`: no row can target it, so the scan of
+        // the repository is skipped.
+        const empty = try file_query.run_pipeline(
+            arena,
+            &.{},
+            cols,
+            source_name,
+            found.files.len,
+            truncated,
+            pipe,
+            bounds,
+        );
+        const empty_note = try join_notes(
+            arena,
+            try empty_into_note(arena, into, found.files),
+            test_note,
+        );
+        return append_notes(arena, empty, 0, .none, empty_note);
+    }
     const name_pf: CalleePrefilter = if (req.into_kind == .refs)
         try extract_where_column_prefilter(arena, req.where, "name")
     else
@@ -2211,18 +2257,26 @@ fn execute_into(
         }
     }
     const canon_name = try canonicalize_name_filter(arena, name_pf);
-    const ref_needles: []const []const u8 = if (has_exact_name_filter and
-        canon_name.names.len <= 32)
+    const few_names = canon_name.names.len <= NEEDLES_SUBSTRING_MAX;
+    const ref_needles: []const []const u8 = if (has_exact_name_filter and few_names)
         canon_name.names
     else
         &.{};
+    // Many names: one pass over the words of a file instead of one substring scan per name.
+    var needle_words: std.hash_map.String(void) = .empty;
+    if (has_exact_name_filter and !few_names and all_words(canon_name.names)) {
+        for (canon_name.names) |n| try needle_words.put(arena, n, {});
+    }
     const files = found.files;
     const extracted = try extract_calls_parallel(
         io,
         arena,
         &worker_arenas,
         files,
-        ref_needles,
+        .{
+            .substrings = ref_needles,
+            .words = if (needle_words.count() > 0) &needle_words else null,
+        },
         .{},
         .{
             .read = if (req.into_kind == .refs) .refs else .calls,
@@ -2354,16 +2408,6 @@ fn execute_into(
         }
         break;
     }
-    const cols: []const []const u8 = switch (req.into_kind) {
-        .refs => &REFS_INTO_COLUMNS,
-        .callers => &CALLERS_INTO_COLUMNS,
-        else => &CALLS_INTO_COLUMNS,
-    };
-    const source_name: []const u8 = switch (req.into_kind) {
-        .refs => "refs",
-        .callers => "callers",
-        else => "calls",
-    };
     const result = try file_query.run_pipeline(
         arena,
         rows.items,
@@ -2371,18 +2415,7 @@ fn execute_into(
         source_name,
         found.files.len,
         truncated,
-        .{
-            .where = req.where,
-            .select = req.select,
-            .group = req.group,
-            .agg = req.agg,
-            .order = req.order,
-            .limit = req.limit,
-            .text_limit = req.text_limit,
-            .offset = req.offset,
-            .grouped_output = req.grouped_output orelse (req.group.len == 0),
-            .raw_tail_col = null,
-        },
+        pipe,
         bounds,
     );
     const zero_hint = if (result.rows.len == 0 and !truncated) blk: {
@@ -2718,7 +2751,7 @@ fn file_imports(
     worker: u32,
 ) Allocator.Error!universal.ImportsFallbackResult {
     if (ir) |source| {
-        if (source.buffer(worker, arena, file.path, file.content, stop)) |buffer| {
+        if (source.buffer(worker, arena, file.path, file.content, file.stamp, stop)) |buffer| {
             const view: code_ir.CodeIr.View = .init(buffer);
             const source_view: code_ir.materialize.SourceView = .{
                 .path = file.path,
@@ -2831,7 +2864,7 @@ fn extract_calls_parallel(
     arena: Allocator,
     worker_arenas: *[GRAPH_WORKERS_MAX]std.heap.ArenaAllocator,
     files: []const file_query.DiscoveredFile,
-    needles: []const []const u8,
+    needles: Needles,
     call_filter: universal.NameFilter,
     want: ExtractWant,
     stop: ?Stop,
@@ -2846,13 +2879,14 @@ fn extract_calls_parallel(
         var parser: universal.ReusedParser = .{};
         defer parser.deinit();
         for (files, 0..) |file, idx| {
-            if (needles.len > 0 and !content_has_any(file.content, needles)) continue;
+            if (!needles.admits(file.content)) continue;
             results[idx] = try extract_calls_with_parser(
                 arena,
                 finder,
                 &parser,
                 file.path,
                 file.content,
+                file.stamp,
                 call_filter,
                 want,
                 stop,
@@ -2868,7 +2902,7 @@ fn extract_calls_parallel(
         results: []CallsFallbackResult,
         arenas: *[GRAPH_WORKERS_MAX]std.heap.ArenaAllocator,
         next: *std.atomic.Value(usize),
-        needles: []const []const u8,
+        needles: Needles,
         call_filter: universal.NameFilter,
         want: ExtractWant,
         stop: ?Stop,
@@ -2881,13 +2915,14 @@ fn extract_calls_parallel(
                 const idx = ctx.next.fetchAdd(1, .monotonic);
                 if (idx >= ctx.files.len) return;
                 const f = ctx.files[idx];
-                if (ctx.needles.len > 0 and !content_has_any(f.content, ctx.needles)) continue;
+                if (!ctx.needles.admits(f.content)) continue;
                 ctx.results[idx] = extract_calls_with_parser(
                     w_arena,
                     ctx.finder,
                     &parser,
                     f.path,
                     f.content,
+                    f.stamp,
                     ctx.call_filter,
                     ctx.want,
                     ctx.stop,
@@ -2923,6 +2958,7 @@ fn extract_calls_with_parser(
     parser: *universal.ReusedParser,
     path: []const u8,
     source: []const u8,
+    stamp: ?tree_module.FileStamp,
     filter: universal.NameFilter,
     want: ExtractWant,
     stop: ?Stop,
@@ -2936,7 +2972,7 @@ fn extract_calls_with_parser(
     if (source.len > universal.SOURCE_BYTES_MAX) {
         return extract_calls_parsed(arena, finder, parser, path, source, filter, want, stop);
     }
-    const buffer = ir_source.buffer(worker, arena, path, source, stop) orelse
+    const buffer = ir_source.buffer(worker, arena, path, source, stamp, stop) orelse
         return extract_calls_parsed(arena, finder, parser, path, source, filter, want, stop);
     const from_ir = (try ir_calls_result(arena, buffer, path, source, filter, want)) orelse
         return extract_calls_parsed(arena, finder, parser, path, source, filter, want, stop);
@@ -3305,6 +3341,110 @@ fn refs_need_types(
         }
     }
     return false;
+}
+
+/// Names a file is prefiltered for with one substring scan each; more go to `Needles.words`.
+const NEEDLES_SUBSTRING_MAX: usize = 32;
+/// Folders an empty `into` note names at most.
+const INTO_HINT_DIRS_MAX: usize = 3;
+/// Folder levels `code_dir_named` climbs at most.
+const PATH_DEPTH_MAX: usize = 64;
+
+/// The text a file must hold for a name filter to match in it.
+const Needles = struct {
+    /// Any one of these as a substring.
+    substrings: []const []const u8 = &.{},
+    /// Any one of these as a whole word (`all_words` holds for each).
+    words: ?*const std.hash_map.String(void) = null,
+
+    fn admits(needles: Needles, content: []const u8) bool {
+        if (needles.substrings.len > 0 and !content_has_any(content, needles.substrings)) {
+            return false;
+        }
+        const words = needles.words orelse return true;
+        return content_has_any_word(content, words);
+    }
+};
+
+fn is_word_byte(byte: u8) bool {
+    // A byte over 0x7f is a part of a word: a UTF-8 name never splits.
+    return std.ascii.isAlphanumeric(byte) or byte == '_' or byte >= 0x80;
+}
+
+/// True when every name is one whole word, so a file that holds it holds it as a word.
+fn all_words(names: []const []const u8) bool {
+    for (names) |name| {
+        if (name.len == 0) return false;
+        for (name) |byte| {
+            if (!is_word_byte(byte)) return false;
+        }
+    }
+    return true;
+}
+
+fn content_has_any_word(content: []const u8, words: *const std.hash_map.String(void)) bool {
+    var at: usize = 0;
+    while (at < content.len) {
+        if (!is_word_byte(content[at])) {
+            at += 1;
+            continue;
+        }
+        const start = at;
+        while (at < content.len and is_word_byte(content[at])) at += 1;
+        if (words.contains(content[start..at])) return true;
+    }
+    return false;
+}
+
+/// The closest folder above `path` whose name is `base`.
+fn code_dir_named(path: []const u8, base: []const u8) ?[]const u8 {
+    var dir = std.fs.path.dirname(path) orelse return null;
+    for (0..PATH_DEPTH_MAX) |_| {
+        if (std.mem.eql(u8, std.fs.path.basename(dir), base)) return dir;
+        dir = std.fs.path.dirname(dir) orelse return null;
+    }
+    return null;
+}
+
+/// The note of an `into` with no definitions: it names up to `INTO_HINT_DIRS_MAX` code folders
+/// with the name of `into` (a prose folder that mirrors a source folder).
+fn empty_into_note(
+    arena: Allocator,
+    into: []const u8,
+    files: []const file_query.DiscoveredFile,
+) Allocator.Error![]const u8 {
+    const base = std.fs.path.basename(into);
+    var dirs: std.ArrayList([]const u8) = .empty;
+    if (base.len > 0 and !std.mem.eql(u8, base, ".")) {
+        for (files) |file| {
+            if (dirs.items.len >= INTO_HINT_DIRS_MAX) break;
+            if (universal.language_for_path(file.path).builtin == null) continue;
+            const dir = code_dir_named(file.path, base) orelse continue;
+            if (repo_query.root_covers_path(into, dir)) continue;
+            for (dirs.items) |seen| {
+                if (std.mem.eql(u8, seen, dir)) break;
+            } else try dirs.append(arena, dir);
+        }
+    }
+    const head = try arena.print(
+        "note: no definitions under \"{s}\", so no row can target it",
+        .{into},
+    );
+    if (dirs.items.len == 0) return head;
+    const list = try std.mem.join(arena, "\", \"", dirs.items);
+    return arena.print("{s}; code folders named \"{s}\": \"{s}\"", .{ head, base, list });
+}
+
+test "dep_graph: a word prefilter matches whole words only and refuses non-word names" {
+    var words: std.hash_map.String(void) = .empty;
+    defer words.deinit(std.testing.allocator);
+    try words.put(std.testing.allocator, "Button", {});
+    try std.testing.expect(content_has_any_word("const b = ui.Button{};", &words));
+    try std.testing.expect(content_has_any_word("Button", &words));
+    try std.testing.expect(!content_has_any_word("const ButtonRow = 1; // MyButton", &words));
+    try std.testing.expect(all_words(&.{ "Button", "_x9", "caf\xc3\xa9" }));
+    try std.testing.expect(!all_words(&.{ "Button", "a.b" }));
+    try std.testing.expect(!all_words(&.{""}));
 }
 
 fn content_has_any(haystack: []const u8, needles: []const []const u8) bool {

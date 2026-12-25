@@ -3574,12 +3574,19 @@ fn code_ir_fetch(
 
 /// Indexes a fetched buffer in `store.repo_index`: an unchanged file is a hash compare, and an
 /// equal `item_hash` moves only the call and ref postings. No memory or too many files clear
-/// the index, so that no partial posting set can prune a file away.
+/// the index, so that no partial posting set can prune a file away. An unchanged file is checked
+/// under the shared lock, so parallel workers do not serialize on every memory hit.
 fn code_ir_index(store: *Store, io: std.Io, path: []const u8, buffer: []align(8) const u8) void {
     const index = &store.repo_index;
+    const view: code_ir.CodeIr.View = .init(buffer);
+    {
+        index.rwlock.lockSharedUncancelable(io);
+        defer index.rwlock.unlockShared(io);
+        if (index.is_current(path, view)) return;
+    }
     index.rwlock.lockUncancelable(io);
     defer index.rwlock.unlock(io);
-    _ = index.update_file(store.gpa, path, .init(buffer), .{}) catch |err| switch (err) {
+    _ = index.update_file(store.gpa, path, view, .{}) catch |err| switch (err) {
         error.OutOfMemory, error.TooManyFiles => index.clear(store.gpa),
     };
 }
@@ -3640,7 +3647,7 @@ fn code_ir_fetch_buffer(
     } }, true);
     if (store.disk_cache) |cache| {
         const DiskCache = code_ir.disk_cache.DiskCache;
-        // Best effort: a full queue drops the record, and the next process lowers it again.
+        // A full queue waits for the writer (bounded); a dropped record is lowered again later.
         const stamp_hash = if (src.stamp) |stamp|
             DiskCache.pack_stamp(stamp)
         else
@@ -3726,6 +3733,110 @@ pub const CodeIrWarmer = struct {
     }
 };
 
+/// Warms the CodeIr cache of the whole checkout in the background from when a session opens
+/// its store, so the first CodeIr or `into=` query hits memory or the disk cache. `stop`
+/// cancels and joins every thread; call it before the scout, the store or the cache goes.
+pub const CodeIrBackgroundWarm = struct {
+    gpa: Allocator,
+    /// Owns the plan of `warmer`.
+    arena: std.heap.ArenaAllocator,
+    warmer: CodeIrWarmer,
+    canceled: std.atomic.Value(bool) = .init(false),
+    /// Written by the listing thread only; read after `stop` joined it.
+    prewarm: ?*code_ir.prewarm = null,
+    lister: std.Thread = undefined,
+
+    /// Pre-warm workers: lowering is CPU bound, and a query still finds free cores.
+    pub const WORKERS: u32 = 4;
+    /// Folder entries the listing walks at most.
+    pub const ENTRIES_MAX: u32 = 400_000;
+
+    /// Null: CodeIr is off, the scout has no store, the store has no writable disk cache (a
+    /// read-only session would keep every buffer in memory only), or no thread started.
+    pub fn start(gpa: Allocator, scout: *Scout) Allocator.Error!?*CodeIrBackgroundWarm {
+        const store = scout.store orelse return null;
+        const cache = store.disk_cache orelse return null;
+        if (cache.mode == .read_only) return null;
+        const self = try gpa.create(CodeIrBackgroundWarm);
+        errdefer gpa.destroy(self);
+        self.* = .{ .gpa = gpa, .arena = .init(gpa), .warmer = undefined };
+        errdefer self.arena.deinit();
+        const warmer = try CodeIrWarmer.init(scout, self.arena.allocator());
+        if (warmer == null) {
+            self.arena.deinit();
+            gpa.destroy(self);
+            return null;
+        }
+        self.warmer = warmer.?;
+        self.lister = std.Thread.spawn(.{}, list_main, .{self}) catch {
+            self.warmer.deinit();
+            self.arena.deinit();
+            gpa.destroy(self);
+            return null;
+        };
+        return self;
+    }
+
+    pub fn stop(self: *CodeIrBackgroundWarm) void {
+        self.canceled.store(true, .release);
+        self.lister.join();
+        if (self.prewarm) |prewarm| prewarm.stop();
+        self.warmer.deinit();
+        self.arena.deinit();
+        const gpa = self.gpa;
+        gpa.destroy(self);
+    }
+
+    fn list_main(self: *CodeIrBackgroundWarm) void {
+        var list_arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer list_arena.deinit();
+        const paths = self.list(list_arena.allocator()) catch return;
+        if (self.canceled.load(.acquire) or paths.len == 0) return;
+        const options: code_ir.prewarm.Options = .{ .workers = WORKERS };
+        const warmer = self.warmer.warmer();
+        self.prewarm = code_ir.prewarm.start(self.gpa, warmer, paths, options) catch null;
+    }
+
+    /// The code files of the checkout, under its ignore rules and read scope.
+    fn list(self: *CodeIrBackgroundWarm, arena: Allocator) Allocator.Error![]const []const u8 {
+        const scout = self.warmer.scout;
+        const filter: scout_query.PathFilter = .{
+            .ctx = self,
+            .enter_dir = still_listing,
+            .allow_dir = still_listing,
+            .allow_file = is_code_file,
+        };
+        const bounds: scout_query.Bounds = .{ .entries_max = ENTRIES_MAX };
+        const roots = [_][]const u8{"."};
+        const collected = try scout_query.collect_sources_filtered(
+            scout.io,
+            arena,
+            scout.access_tree(),
+            scout.finder,
+            bounds,
+            &roots,
+            false,
+            "",
+            filter,
+        );
+        var paths: std.ArrayList([]const u8) = .empty;
+        for (collected.sources) |source| {
+            if (source.kind == .file) try paths.append(arena, source.path);
+        }
+        return paths.items;
+    }
+
+    /// False after `stop`: the walk lists no more folders.
+    fn still_listing(context: *const anyopaque, _: []const u8) bool {
+        const self: *const CodeIrBackgroundWarm = @ptrCast(@alignCast(context));
+        return !self.canceled.load(.acquire);
+    }
+
+    fn is_code_file(_: *const anyopaque, path: []const u8) bool {
+        return universal.language_for_path(path).builtin != null;
+    }
+};
+
 /// The CodeIr buffers of the scout's store for one `dep_graph` call (`dep_graph.IrSource`). A
 /// miss lowers the file and caches the buffer, as a scan does. The plan lives in the arena
 /// that `init` takes; the source must not outlive it or the scout.
@@ -3770,6 +3881,7 @@ pub const CodeIrSource = struct {
         arena: Allocator,
         path: []const u8,
         content: []const u8,
+        stamp: ?tree_module.FileStamp,
         stop: ?Stop,
     ) ?[]align(8) const u8 {
         const self: *CodeIrSource = @ptrCast(@alignCast(context));
@@ -3782,7 +3894,7 @@ pub const CodeIrSource = struct {
             .root = path,
             .alone = true,
             .data = content,
-            .stamp = null,
+            .stamp = stamp,
             .measured = true,
         };
         const file_stop: Stop = stop orelse .{ .io = self.scout.io };
@@ -4105,8 +4217,9 @@ fn code_ir_approx_scan(
     );
 }
 
-/// Wanted names a file's name filter is probed with at most; more are not probed.
-const CODE_IR_FUSE_PROBES_MAX: usize = 256;
+/// Wanted names a file's name filter is probed with at most; more are not probed. A probe is
+/// one hash and a few loads, so a large `one_of` set (thousands of type names) still prunes.
+const CODE_IR_FUSE_PROBES_MAX: usize = 16 * 1024;
 
 /// True when the name filter of the buffer (design §5.4) proves that no row of `entity`
 /// matches `name_filter`, so no row is made. False: maybe. A call matches by its leaf, which

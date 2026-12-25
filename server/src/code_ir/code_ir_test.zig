@@ -1246,6 +1246,23 @@ test "code_ir: disk cache invalidation reaches a queued record" {
         return error.TestExpectedHit;
     try testing.expectEqualSlices(u8, buffer, hit);
 }
+test "code_ir: disk cache waits for room so a bulk enqueue drops no record" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cache = try open_test_cache(tmp.dir);
+    defer cache.close();
+    const buffer = try build_sample(arena, SAMPLE_CONTENTS[0]);
+    const count = 3 * DiskCache.QUEUE_MAX;
+    for (0..count) |index| {
+        const put: DiskCache.Put = .{ .path_hash = 5000 + index, .buffer = buffer };
+        try testing.expectEqual(DiskCache.Enqueued.queued, cache.enqueue(put));
+    }
+    cache.flush();
+    try testing.expectEqual(count, cache.stats().records);
+}
 test "code_ir: disk cache names lock file after options.name and starts with zero compactions" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
