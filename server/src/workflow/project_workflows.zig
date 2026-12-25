@@ -844,6 +844,42 @@ pub fn resolve_workflow(
     return .not_found;
 }
 
+/// Adds the `.callbacks` file names that the `.zon` workflows in `dir_path` declare: such a
+/// `.lua` file is a helper module of a workflow, not a workflow of its own (backlog #3532).
+fn collect_callbacks_names(
+    gpa: Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+    names: *std.ArrayList([]u8),
+) error{OutOfMemory}!void {
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var iter = dir.iterate();
+    var seen: usize = 0;
+    while (seen < LIST_MAX) : (seen += 1) {
+        const entry = (iter.next(io) catch break) orelse break;
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, WORKFLOW_ZON_EXT)) continue;
+        const limit: std.Io.Limit = .limited(run_module.WORKFLOW_CODE_MAX + 1);
+        const source = dir.readFileAlloc(io, entry.name, gpa, limit) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        defer gpa.free(source);
+        const name = (try zon_workflow.peek_callbacks_path(gpa, source)) orelse continue;
+        names.append(gpa, name) catch |err| {
+            gpa.free(name);
+            return err;
+        };
+    }
+}
+
+fn is_listed(names: []const []const u8, name: []const u8) bool {
+    for (names) |item| {
+        if (std.mem.eql(u8, item, name)) return true;
+    }
+    return false;
+}
+
 fn append_workflows_in_root(
     gpa: Allocator,
     io: std.Io,
@@ -879,6 +915,13 @@ fn append_workflows_in_root(
     var dir = cwd.openDir(io, real_workflows_dir, .{ .iterate = true }) catch return;
     defer dir.close(io);
 
+    var helpers: std.ArrayList([]u8) = .empty;
+    defer {
+        for (helpers.items) |item| gpa.free(item);
+        helpers.deinit(gpa);
+    }
+    try collect_callbacks_names(gpa, io, real_workflows_dir, &helpers);
+
     var iter = dir.iterate();
     var added: usize = 0;
     while (added < LIST_MAX) {
@@ -897,6 +940,8 @@ fn append_workflows_in_root(
         else
             continue;
         if (validate_name(stem) != null) continue;
+        if (std.mem.endsWith(u8, entry.name, WORKFLOW_EXT) and
+            is_listed(helpers.items, entry.name)) continue;
 
         if (entry.kind == .sym_link) {
             if (!try symlink_entry_contained(gpa, io, real_workflows_dir, entry.name)) {

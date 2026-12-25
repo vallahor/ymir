@@ -403,6 +403,14 @@ pub fn build(b: *std.Build) void {
     titan_index_check.addArg("--check");
     titan_index_check.setCwd(b.path("."));
     titan_index_check.has_side_effects = true;
+    // `zig build workflow_check`: the static check and seeded fuzz of every project and bundled
+    // workflow (`ymir-server workflow check --all`): no model, no process, no write.
+    const workflow_check = b.addRunArtifact(exe);
+    workflow_check.addArgs(&.{ "workflow", "check", "--all" });
+    workflow_check.setCwd(b.path("."));
+    workflow_check.has_side_effects = true;
+    b.step("workflow_check", "Check and fuzz every project and bundled workflow")
+        .dependOn(&workflow_check.step);
     const doc_check_step = b.step("doc_check", "Check the public docs");
     doc_check_step.dependOn(&doc_check.step);
     doc_check_step.dependOn(&titan_index_check.step);

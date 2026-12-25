@@ -12,6 +12,7 @@ const USAGE =
     "[--repeat N]] [--root DIR] [--state DIR]\n" ++
     \\       ymir-server plugin install|trust|enable|disable|config|inspect [ARG...] [--root DIR] [--state DIR]
     \\       ymir-server prompts export|check|trust [--user|--project] [--root DIR] [--state DIR]
+    \\       ymir-server workflow check [--all | PATH.zon...] [--fuzz N] [--seed S] [--report]
     \\       ymir-server pool [--state DIR] <action> [ARG...]
     \\       ymir-server storage-cleanup DIR [--prune-tools [DAYS]]
     \\       ymir-server usage [--window W] [--group G] [--scope S] [--project DIR] [--json]
@@ -35,6 +36,7 @@ const Command = enum {
     @"plugin-check",
     plugin,
     prompts,
+    workflow,
     pool,
     @"storage-cleanup",
     usage,
@@ -108,6 +110,7 @@ pub fn main(os_init: std.process.Init) !u8 {
         .@"plugin-check" => return ymir_server.plugin.check.run(init, rest, out, err),
         .plugin => return ymir_server.plugin.cli.run(init, rest, out, err),
         .prompts => return ymir_server.prompts.cli.run(init, rest, out, err),
+        .workflow => return ymir_server.workflow.cli.run(init, rest, out, err),
         .pool => return ymir_server.cli.pool.run(init, rest, out, err),
         .@"storage-cleanup" => return ymir_server.cli.storage.run(init, rest, out, err),
         .usage => return ymir_server.cli.usage.run(init, rest, out, err),

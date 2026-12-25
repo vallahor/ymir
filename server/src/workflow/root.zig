@@ -13,6 +13,8 @@ pub const contract = @import("contract.zig");
 pub const check_hook = @import("check_hook.zig");
 pub const graph = @import("graph.zig");
 pub const library = @import("library.zig");
+pub const validate_fuzz = @import("validate_fuzz.zig");
+pub const cli = @import("cli.zig");
 
 /// Actions accepted by the `workflow` coordination tool and codemode helpers.
 pub const WorkflowAction = enum { run, start, @"resume", patch, catalog };
@@ -29,6 +31,8 @@ test {
     _ = check_hook;
     _ = graph;
     _ = library;
+    _ = validate_fuzz;
+    _ = cli;
     _ = @import("workflow_test.zig");
     _ = @import("cleanup_test.zig");
 }
