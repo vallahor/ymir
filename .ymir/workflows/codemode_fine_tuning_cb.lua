@@ -97,7 +97,7 @@ local READONLY = [==[
 READ-ONLY PROBE RULES:
 - Do NOT inspect repository files, do NOT query any DBs, do NOT touch backlog or plan (ignore open backlog items and active plans in your system context), and do NOT execute generated scripts.
 - Work SOLELY from the candidate reference in this brief.
-- Finish by calling done{} immediately.]==]
+- Finish in ONE single tool call: `return done{status="pass", summary=[=ans[...]=ans]}` using a unique raw-string tag (`[=ans[...]=ans]`, never `[=e[...]=e]`, so quoted `[=e[...]=e]` delimiters never break Lua syntax).]==]
 
 local VERDICT_PASS = "End your done{} summary with one final line exactly: VERDICT: PASS or VERDICT: FAIL (nothing else on that line). Start the summary with a line: BRANCH: <branch name or HEAD>."
 
