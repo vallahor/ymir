@@ -149,11 +149,14 @@ pub fn draw(
         .access_text = mode_chip.text,
         .access_color = @backingInt(mode_chip.color),
     } });
+    const access_mode_icon = access_chip_icon(status, project_draft);
     const state_key = (@as(u64, @backingInt(submission)) << 1) | @intFromBool(recalled);
+    const icon_key: u64 = if (access_mode_icon) |ic| @as(u64, @backingInt(ic)) + 1 else 0;
     const controls_key = ((@as(u64, @backingInt(voice.state)) << 12) |
         (@as(u64, @intFromBool(model_known)) << 10) |
         (@as(u64, @intFromBool(project_draft)) << 9) |
-        (@as(u64, @intFromBool(attach_open != null)) << 8)) ^
+        (@as(u64, @intFromBool(attach_open != null)) << 8) |
+        (icon_key << 48)) ^
         (if (voice.state == .recording)
             (@as(u64, voice.elapsed_s) << 20) ^ (@as(u64, voice.level_gen) << 36)
         else
@@ -169,9 +172,13 @@ pub fn draw(
             std.mem.print(&model_buffer, "{s} · {s} ▾", .{ name, value }) catch unreachable
         else
             std.mem.print(&model_buffer, "{s} ▾", .{name}) catch unreachable;
+        const access_icon_pad: f32 = if (pixels and access_mode_icon != null)
+            @as(f32, @floatFromInt(ctx.metrics.space(.lg) + ctx.metrics.space(.xs)))
+        else
+            0;
         const widths = chip_widths(&ctx.metrics, width, .{
             .model = ctx.text_size(.small, model).width,
-            .access = ctx.text_size(.small, access).width,
+            .access = ctx.text_size(.small, access).width + access_icon_pad,
         });
         const hint = if (recalled)
             "Esc restores draft"
@@ -189,6 +196,7 @@ pub fn draw(
             .model = model,
             .access = access,
             .access_color = mode_chip.color,
+            .access_icon = access_mode_icon,
             .widths = widths,
         };
         try elements.mount(ctx, Footer, &footer, render);
@@ -219,6 +227,7 @@ const Footer = struct {
     model: []const u8,
     access: []const u8,
     access_color: ColorToken,
+    access_icon: ?Icon = null,
     widths: Widths,
     action: Action = .none,
     attach_toggled: bool = false,
@@ -240,7 +249,7 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
     _ = row.child(if (footer.attach) attach.on_click(cx.listener(toggle_attach)) else attach);
     if (footer.model.len != 0) {
         if (pixels) _ = row.child(gap(.attach_model, scale));
-        _ = row.child(chip(.model, footer.model, footer.widths.model, .muted)
+        _ = row.child(chip(.model, footer.model, footer.widths.model, .muted, null)
             .on_click(cx.listener_with(pick, @backingInt(Action.model))));
     }
     if (footer.voice.state == .recording) {
@@ -282,8 +291,14 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
             .tag("prompt_hint").text_role(.small).text_color(.faint_text).whitespace_nowrap()));
     } else _ = row.child(div().w_full().h_full());
     if (pixels) _ = row.child(gap(.hint_access, scale));
-    _ = row.child(chip(.access, footer.access, footer.widths.access, footer.access_color)
-        .on_click(cx.listener_with(pick, @backingInt(Action.access))));
+    const access_el = chip(
+        .access,
+        footer.access,
+        footer.widths.access,
+        footer.access_color,
+        footer.access_icon,
+    );
+    _ = row.child(access_el.on_click(cx.listener_with(pick, @backingInt(Action.access))));
     if (footer.voice.state == .recording) {
         if (pixels) _ = row.child(gap(.access_mic, scale));
         _ = row.child(glyph(.voice_cancel, .close, d, "Cancel dictation · Esc")
@@ -316,8 +331,66 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
         submission.tip();
     const icon: Icon = if (stop) .square else if (submission == .queue) .clock else .arrow_up;
     const action: Action = if (stop) .stop else .send;
-    return row.child(glyph(if (stop) .stop else .send, icon, d, tip).primary().disabled(!enabled)
+    const which: Control = if (stop) .stop else .send;
+    if (pixels) {
+        const sem = titan.themes.tokens_of(&window.context().options.theme);
+        const fill = if (!enabled)
+            sem.selection
+        else if (stop)
+            sem.btn_danger_bg
+        else
+            sem.btn_primary_bg;
+        const border_col = if (!enabled)
+            sem.border
+        else if (stop)
+            sem.btn_danger_border
+        else
+            sem.btn_primary_border;
+        const icon_color: ColorToken = if (!enabled)
+            .faint_text
+        else if (stop)
+            .danger
+        else
+            .strong;
+        const cta = div().id(@tagName(which)).tag(@tagName(which)).semantic(.button)
+            .accessible_label(tip).tooltip_with(tip, .{ .side = .above })
+            .w(.{ .fixed = d }).h(.{ .fixed = d }).rounded(.pill)
+            .justify_center().items_center()
+            .bg(if (!enabled) .off else if (stop) .danger else .selection)
+            .fill_override(fill).border(.thin).border_color(if (stop) .danger else .border_focus)
+            .border_override(border_col).overlay_border()
+            .focusable().focus(.{ .border_kind = .focus })
+            .disabled(!enabled)
+            .child(elements.text(icon.glyph()).icon(icon).text_color(icon_color)
+                .whitespace_nowrap())
+            .on_click(cx.listener_with(pick, @backingInt(action)));
+        return row.child(cta);
+    }
+    return row.child(glyph(which, icon, d, tip).primary().disabled(!enabled)
         .on_click(cx.listener_with(pick, @backingInt(action))));
+}
+
+fn access_icon(mode: status_file.Mode) Icon {
+    return switch (mode) {
+        .read_only => .lock,
+        .ask => .shield,
+        .auto => .circle_check,
+        .full => .triangle_alert,
+    };
+}
+
+/// Derives the leading icon for the access chip in lockstep with `status.mode_chip`.
+fn access_chip_icon(status: *const status_file.Status, project_draft: bool) ?Icon {
+    switch (status.gate_state) {
+        .no_gate, .unverified => return null,
+        .pending => return access_icon(status.pending_mode),
+        .ok => {},
+    }
+    if (status.policy_enabled == .off) return null;
+    if (status.current[status_file.MODE_SETTING]) |raw| {
+        return access_icon(@fromBackingInt(raw));
+    }
+    return if (project_draft) access_icon(.auto) else null;
 }
 
 fn gap(which: Gap, scale: f32) Element {
@@ -347,18 +420,38 @@ fn glyph(which: Control, icon: Icon, d: f32, tip: []const u8) Element {
 
 /// The model or the access chip. In pixels a text that does not fit is cut, and the tooltip
 /// gives the full label.
-fn chip(which: Control, label: []const u8, width: f32, color: ColorToken) Element {
+fn chip(
+    which: Control,
+    label: []const u8,
+    width: f32,
+    color: ColorToken,
+    lead_icon: ?Icon,
+) Element {
     const ctx = elements.active_window().context();
     const pixels = ctx.metrics.unit == .pixel;
     const padding: f32 = @floatFromInt(ctx.metrics.space(.md));
+    const icon_room: f32 = if (pixels and lead_icon != null)
+        @floatFromInt(ctx.metrics.space(.lg) + ctx.metrics.space(.xs))
+    else
+        0;
     var buffer: [menu.DETAIL_BYTES_MAX]u8 = undefined;
-    const visible = if (pixels) menu.fit_text(ctx, label, width - 2 * padding, &buffer) else label;
+    const visible = if (pixels)
+        menu.fit_text(ctx, label, @max(0, width - 2 * padding - icon_room), &buffer)
+    else
+        label;
     // fit_text returns the original slice when it fits. Byte length alone is ambiguous
     // when a three-byte ellipsis replaces the last one or two characters.
     const cut = visible.ptr != label.ptr;
     const box = control(which, width, if (cut) label else "").text_role(.small).text_color(color)
         .accessible_label(if (which == .model) "Model" else "Access")
-        .hover(HOVER).child(elements.fmt_text("{s}", .{visible}).whitespace_nowrap());
+        .hover(HOVER);
+    if (pixels) {
+        if (lead_icon) |ic| {
+            _ = box.gap(.xs).child(elements.text(ic.glyph()).icon(ic).icon_size(.small)
+                .text_color(color).whitespace_nowrap());
+        }
+    }
+    _ = box.child(elements.fmt_text("{s}", .{visible}).whitespace_nowrap());
     return if (pixels) box.px(.md).rounded(.group) else box.justify_center().rounded(.pill);
 }
 
@@ -402,4 +495,34 @@ test "prompt footer: cap long labels and share the remaining width in proportion
     const minimum = chip_widths(&metrics, 203, .{ .model = 600, .access = 600 });
     try std.testing.expectEqual(40, minimum.model);
     try std.testing.expectEqual(40, minimum.access);
+}
+
+test "prompt footer: access_chip_icon matches status.mode_chip for every gate and policy state" {
+    var s: status_file.Status = .{};
+    // Unset non-draft has no leading icon.
+    try std.testing.expectEqual(@as(?Icon, null), access_chip_icon(&s, false));
+    // Project draft with null mode labels "Auto" -> circle_check, not shield.
+    try std.testing.expectEqual(@as(?Icon, .circle_check), access_chip_icon(&s, true));
+    // Active modes map to their distinct icons.
+    s.set_setting(.{ .key = "mode", .value = .{ .string = "read-only" } });
+    try std.testing.expectEqual(@as(?Icon, .lock), access_chip_icon(&s, false));
+    s.set_setting(.{ .key = "mode", .value = .{ .string = "ask" } });
+    try std.testing.expectEqual(@as(?Icon, .shield), access_chip_icon(&s, false));
+    s.set_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
+    try std.testing.expectEqual(@as(?Icon, .circle_check), access_chip_icon(&s, false));
+    s.set_setting(.{ .key = "mode", .value = .{ .string = "full" } });
+    try std.testing.expectEqual(@as(?Icon, .triangle_alert), access_chip_icon(&s, false));
+    // Pending mode shows pending_mode icon, not stale current mode icon.
+    s.gate_state = .pending;
+    s.pending_mode = .read_only;
+    try std.testing.expectEqual(@as(?Icon, .lock), access_chip_icon(&s, false));
+    // No security gate and unverified omit any mode icon.
+    s.gate_state = .no_gate;
+    try std.testing.expectEqual(@as(?Icon, null), access_chip_icon(&s, false));
+    s.gate_state = .unverified;
+    try std.testing.expectEqual(@as(?Icon, null), access_chip_icon(&s, false));
+    // Policy off omits any active mode icon.
+    s.gate_state = .ok;
+    s.policy_enabled = .off;
+    try std.testing.expectEqual(@as(?Icon, null), access_chip_icon(&s, false));
 }

@@ -2266,3 +2266,70 @@ test "queue: a steer header and its bubble share both edges, for a short and a l
         try t.expectEqual(bubble.x + bubble.width, steer.x + steer.width);
     }
 }
+
+test "queue: draw_with renders working row when queue is empty and respects max_pixel_height" {
+    const Images = @import("../../../services/Images.zig");
+    const ImagePipeline = @import("../../../services/ImagePipeline.zig");
+    const ImagePreview = @import("../../../layouts/overlays/ImagePreview.zig");
+    const Host = struct {
+        q: queue.Queue = .{},
+        images: Images = .{},
+        pipeline: ImagePipeline = .{},
+        preview: ImagePreview = .{},
+        budget: u16 = 0,
+        max_h: ?f32 = null,
+        pub fn run(self: *@This(), ctx: *titan.Context) ImagePreview.DrawError!void {
+            const root = try titan.elements.open(ctx).begin_and_close(
+                ctx,
+                titan.elements.div().flex_col().tag("queue_host").w(.{ .fixed = 520 }),
+            );
+            defer root.end(ctx);
+            _ = try self.q.draw_with(
+                ctx,
+                @src(),
+                "s_test",
+                .local,
+                self.q.count,
+                self.budget,
+                0,
+                .none,
+                &self.images,
+                &self.preview,
+                .{ .gpa = gpa, .pipeline = &self.pipeline, .images_folded = false },
+                self.max_h,
+                .{ .working = .{ .phase = "Thinking", .elapsed_s = 12 } },
+            );
+        }
+    };
+    var host: Host = .{};
+    defer host.q.deinit(gpa);
+    defer host.images.deinit(gpa);
+    defer host.pipeline.deinit(gpa);
+    var ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var view = Testing.init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
+    defer view.deinit();
+
+    // Case 1: empty queue (budget == 0) still draws working_row with pulsing pixel dot.
+    _ = try titan.renderer.run_frame(ctx, &view, &host);
+    const work_id = ctx.find_tag("working_row") orelse return error.NoWorkingRow;
+    const work_box = ctx.box_of(work_id).?;
+    try t.expectApproxEqAbs(queue.working_row_height(ctx), work_box.height, 0.5);
+    try t.expect(ctx.find_tag("working_dot") != null);
+    try t.expect(std.mem.find(u8, view.recorded(), "Thinking") != null);
+
+    // Case 2: queued items + tight max_pixel_height subtracts working_row_height from cap.
+    try host.q.load(gpa, &.{
+        .{ .id = "q_1", .text = "First queued follow-up message", .mode = .queue },
+        .{ .id = "q_2", .text = "Second queued follow-up message", .mode = .queue },
+        .{ .id = "q_3", .text = "Third queued follow-up message", .mode = .queue },
+    });
+    host.budget = 6;
+    const limit: f32 = 120;
+    host.max_h = limit;
+    _ = try titan.renderer.run_frame(ctx, &view, &host);
+    const host_box = ctx.box_of(ctx.find_tag("queue_host").?).?;
+    try t.expect(ctx.find_tag("working_row") != null);
+    try t.expect(ctx.find_tag("queue_list") != null);
+    try t.expect(host_box.height <= limit + 0.5);
+}

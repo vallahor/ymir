@@ -126,6 +126,8 @@ pub const DrawResult = struct {
     focused: bool = false,
     /// A file, symbol or subagent chip activated by click or focused Enter.
     activated_chip: ?ActivatedChip = null,
+    /// Clicked "Cancel (Esc)" in the pending-edit strip.
+    cancel_edit: bool = false,
 };
 
 /// A big paste goes in as a chip (or pasted-text file mention) and a space.
@@ -663,6 +665,13 @@ pub const Composer = struct {
         composer.caret_to = @min(composer.stash_caret, composer.len);
         composer.editing = .none;
         composer.clear_notice();
+    }
+    /// True while editing a remote steer/queue row (`key == .none`) needing host cancel.
+    pub fn is_remote_edit(composer: *const Composer) bool {
+        return switch (composer.editing) {
+            .none => false,
+            .queue, .steer => |key| key == .none,
+        };
     }
 
     /// The text of the user, also while the box shows a queued message or an earlier prompt.
@@ -2109,6 +2118,7 @@ pub const Composer = struct {
         const wanted = pitch * @as(f32, @floatFromInt(lines)) + 2 * inner + top;
         const editor = std.math.clamp(wanted, minimum, cap);
         const footer_height = footer.height(metrics);
+        const edit_strip_h: f32 = if (composer.editing != .none) edit_strip_height(metrics) else 0;
         // `minimum` already reserves at least two lines; a small tolerance keeps `f32` rounding
         // at fractional UI scales (such as 1.05 or 1.15) from truncating `N.0` down to `N - 1`.
         const visible_lines: u16 = @intFromFloat(@max(
@@ -2117,9 +2127,14 @@ pub const Composer = struct {
         ));
         return .{
             // The window draws the notice above the status row, not in the composer.
-            .height = editor + footer_height,
+            .height = editor + footer_height + edit_strip_h,
             .visible_lines = visible_lines,
         };
+    }
+
+    pub fn edit_strip_height(metrics: *const titan.Metrics) f32 {
+        if (metrics.unit == .cell) return 0;
+        return metrics.control_height(.compact) + 2 * @as(f32, @floatFromInt(metrics.space(.xs)));
     }
     fn has_any_chip(composer: *const Composer) bool {
         const draft = composer.text();
@@ -2397,7 +2412,8 @@ pub const Composer = struct {
             null;
         const has_chips = pixels and composer.footer_first > 0;
         const activated_chip = if (has_chips) try composer.take_chip_activations(ctx) else null;
-        const editing = options.focused and !composer.chip_focused(ctx);
+        const image_focused = composer.image_preview.is_focused(ctx);
+        const editing = options.focused and !composer.chip_focused(ctx) and !image_focused;
         composer.next_chip_target_count = 0;
         const card_id = try ctx.make_id(@src(), .none);
         var card_tree = elements.open(ctx);
@@ -2407,12 +2423,52 @@ pub const Composer = struct {
             .border_color(if (editing) (if (pixels) .border_focus else .focus) else .border)
             .bg(if (pixels) .input else .background)
             .rounded(if (pixels) .card else .pill).overflow_y_hidden();
+        const is_editing_pending = composer.editing != .none;
         if (pixels) {
             card_box = card_box.fill_override(tokens.surface_2)
-                .border_override(if (editing) tokens.border_focus else tokens.border)
+                .border_override(if (is_editing_pending)
+                    tokens.accent
+                else if (editing)
+                    tokens.border_focus
+                else
+                    tokens.border)
                 .overlay_border();
         }
         const card = try card_tree.begin_free(ctx, card_box);
+        var cancel_edit_clicked = false;
+        if (pixels and is_editing_pending) {
+            const edit_label = switch (composer.editing) {
+                .steer => "Editing pending steer — Enter saves, Esc cancels",
+                .queue => "Editing queued message — Enter saves, Esc cancels",
+                .none => unreachable,
+            };
+            const strip_h = edit_strip_height(frame_metrics);
+            var strip_tree = elements.open(ctx);
+            const strip = try strip_tree.begin_free(ctx, div().at(@src()).tag("composer_edit_strip")
+                .w(.grow).h(.{ .fixed = strip_h }).px(.md).gap(.sm).items_center()
+                .bg(.surface).fill_override(tokens.badge_accent_bg)
+                .border(.thin).border_color(.border_variant)
+                .border_sides(.{ .left = false, .right = false, .top = false }));
+            defer strip.end(ctx);
+            _ = try titan.label(ctx, @src(), edit_label, .{
+                .role = .small,
+                .color = .accent_text,
+                .wrap = .none,
+            });
+            try titan.spacer(ctx, @src(), .none);
+            if (try titan.Button.draw(ctx, @src(), "Cancel (Esc)", .{
+                .tag = "composer_edit_cancel",
+                .variant = .subtle,
+                .size = .compact,
+            })) {
+                // Local edits (key != .none) end inline; remote edits (key == .none) defer via
+                // DrawResult.cancel_edit so callers route remote cancel_edit without orphaning
+                // remote_edit state.
+                if (!composer.is_remote_edit()) composer.end_edit();
+                ctx.refresh(@src());
+                cancel_edit_clicked = true;
+            }
+        }
         // In cells the field box has no padding: the field sits at its top, as over a spacer.
         var field_tree = elements.open(ctx);
         // A name, not a position: the footer row is the next positional box in the card.
@@ -2454,7 +2510,7 @@ pub const Composer = struct {
             .enter(.submit)
             .history_keys(true)
             .focus(if (composer.image_preview.menu != null or composer.attach_open or
-                options.menu_holds_focus)
+                options.menu_holds_focus or image_focused)
                 null
             else
                 editing)
@@ -2633,6 +2689,7 @@ pub const Composer = struct {
             .submitted = submitted,
             .focused = input.focused,
             .activated_chip = activated_chip,
+            .cancel_edit = cancel_edit_clicked,
         };
     }
 

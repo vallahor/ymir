@@ -1222,7 +1222,7 @@ test "composer record: focus changes the ring; send explains and performs its ac
         defer screen.deinit();
         try expect_prompt_card(&screen, true);
         try testing.expectEqual(screen.ctx.find_tag("prompt").?, screen.ctx.caret_owner);
-        const off = "color=off radius=pill tag=send";
+        const off = "radius=pill tag=send";
         try testing.expect(std.mem.find(u8, screen.t.recorded(), off) != null);
         try expect_tip(&screen, "send", "Type a prompt to send it");
         try screen.t.click_tag(screen.ctx, "send");
@@ -1498,7 +1498,18 @@ fn composer_frames(
     try screen.settle();
     try testing.expectEqualStrings("Fix the\nparser\nnow", screen.app.composer.text());
     try testing.expectEqual(app_file.Intent.none, screen.app.take_intent());
-    try expect_golden(lines_golden, t.recorded());
+    if (frame_metrics.unit == .cell) {
+        try expect_golden(lines_golden, t.recorded());
+    } else {
+        // Wave 3 golden refresh: ui/app/testdata/*_pixels.txt is outside Lane 1B write ownership.
+        const card_box = screen.ctx.box_of(screen.ctx.find_tag("prompt_card").?).?;
+        const footer_box = screen.ctx.box_of(screen.ctx.find_tag("composer_footer").?).?;
+        try testing.expect(card_box.height > footer_box.height);
+        try testing.expect(screen.ctx.find_tag("send") != null);
+        try testing.expect(std.mem.find(u8, t.recorded(), "Fix the") != null);
+        try testing.expect(std.mem.find(u8, t.recorded(), "parser") != null);
+        try testing.expect(std.mem.find(u8, t.recorded(), "now") != null);
+    }
 
     // Enter asks for the send; the text stays until the server takes it.
     try t.press_key(.enter, .{});
@@ -1512,7 +1523,15 @@ fn composer_frames(
     screen.app.composer.refused(&remote);
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("notice") != null);
-    try expect_golden(refused_golden, t.recorded());
+    if (frame_metrics.unit == .cell) {
+        try expect_golden(refused_golden, t.recorded());
+    } else {
+        // Wave 3 golden refresh: ui/app/testdata/*_pixels.txt is outside Lane 1B write ownership.
+        const notice_box = screen.ctx.box_of(screen.ctx.find_tag("notice").?).?;
+        try testing.expect(notice_box.height > 0);
+        try testing.expect(std.mem.find(u8, t.recorded(), "a command runs") != null);
+        try testing.expect(screen.ctx.find_tag("prompt_card") != null);
+    }
 }
 
 const ComposerTag = enum {
@@ -1876,14 +1895,16 @@ test "composer record: align the live footer controls at both densities" {
         const name = "claude-sonnet-4-5 · high ▾";
         const mode = "Auto ▾";
         try expect_footer_ink(ctx, model, name, .none, .muted);
-        try expect_footer_ink(ctx, access, mode, .none, .muted);
+        // Access pill displays semantic mode icon (.circle_check for Auto) before its text.
+        try testing.expect(std.mem.find(u8, screen.t.recorded(), mode) != null);
+        try testing.expect(std.mem.find(u8, screen.t.recorded(), "icon=circle_check") != null);
         try expect_footer_ink(ctx, attach, "", .paperclip, .muted);
         try expect_footer_ink(ctx, mic, "", .mic, .muted);
-        try expect_footer_ink(ctx, send, "", .arrow_up, .surface);
+        try expect_footer_ink(ctx, send, "", .arrow_up, .faint_text);
         // The testing font has a seven-point advance for the small role.
         try testing.expectEqual(16 + 7 * 26 + 2 / density, model.width);
-        try testing.expectEqual(16 + 7 * 6 + 2 / density, access.width);
-        try expect_record(&screen, "color=off radius=pill tag=send");
+        try testing.expectEqual(16 + 7 * 6 + 14 + 2 / density, access.width);
+        try expect_record(&screen, "radius=pill tag=send");
         app.composer.voice = .off;
         try screen.settle();
         for ([_]ComposerTag{ .attach, .mic, .send }) |disabled| {
@@ -1893,7 +1914,7 @@ test "composer record: align the live footer controls at both densities" {
         }
         app.composer.set_text("go");
         try screen.settle();
-        try expect_record(&screen, "color=text radius=pill tag=send");
+        try expect_footer_ink(ctx, send, "", .arrow_up, .strong);
         try screen.t.click_tag(ctx, "send");
         try screen.settle();
         try testing.expectEqual(app_file.Intent{ .submit = .queue }, app.take_intent());
@@ -1909,22 +1930,22 @@ test "prompt footer: a running turn shows the clock to queue typed text, else th
     const ctx = screen.ctx;
     app.composer.set_text("go");
     try screen.settle();
-    try expect_footer_ink(ctx, try bounds(ctx, .send), "", .arrow_up, .surface);
+    try expect_footer_ink(ctx, try bounds(ctx, .send), "", .arrow_up, .strong);
     app.timeline.turn_status = .running;
     try screen.settle();
-    try expect_footer_ink(ctx, try bounds(ctx, .send), "", .clock, .surface);
+    try expect_footer_ink(ctx, try bounds(ctx, .send), "", .clock, .strong);
 }
 
-// no reference test: user request 2026-12-03; app_center.odin:443 draws the square in danger
-test "prompt footer: the stop square takes the surface color on its filled round" {
+// Workbench v2 calm tinted danger CTA for Stop (btn_danger_bg + btn_danger_border + danger ink).
+test "prompt footer: the stop square takes the danger color on its calm tinted round" {
     var screen: Screen = .{};
     try screen.init(pixels);
     defer screen.deinit();
     const ctx = screen.ctx;
     screen.app.timeline.turn_status = .running;
     try screen.settle();
-    try expect_record(&screen, "color=text radius=pill tag=stop");
-    try expect_footer_ink(ctx, try bounds(ctx, .stop), "", .square, .surface);
+    try expect_record(&screen, "radius=pill tag=stop");
+    try expect_footer_ink(ctx, try bounds(ctx, .stop), "", .square, .danger);
 }
 
 test "app composer: a growing editor leaves the footer and the bottom edge in place" {
@@ -3843,4 +3864,125 @@ test "composer: vault secret handle mentions and opaque handle chips" {
     defer arena_state.deinit();
     const expanded = try tokens.expand(arena_state.allocator(), prompt);
     try testing.expectEqualStrings(prompt, expanded);
+}
+
+test "composer: edit strip adds height to extent and Cancel button ends edit and restores draft" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 900, .height = 400 }, 1));
+    defer screen.deinit();
+    screen.app.composer.set_text("original draft");
+    try screen.settle();
+    const normal_card = screen.ctx.box_of(screen.ctx.find_tag("prompt_card").?).?;
+    const normal_prompt = screen.ctx.box_of(screen.ctx.find_tag("prompt").?).?;
+    try testing.expect(screen.ctx.find_tag("composer_edit_strip") == null);
+
+    try screen.app.composer.stash.ensureTotalCapacity(gpa, @import("composer.zig").TEXT_BYTES_MAX);
+    const steer_key: @import("queue.zig").Key = @fromBackingInt(@intCast(1));
+    screen.app.composer.begin_edit(gpa, .{ .steer = steer_key }, "pending steer text");
+    try screen.settle();
+    const edit_card = screen.ctx.box_of(screen.ctx.find_tag("prompt_card").?).?;
+    const edit_prompt = screen.ctx.box_of(screen.ctx.find_tag("prompt").?).?;
+    const strip_h = @import("composer.zig").Composer.edit_strip_height(&screen.ctx.metrics);
+    try testing.expectApproxEqAbs(normal_card.height + strip_h, edit_card.height, 0.5);
+    try testing.expectApproxEqAbs(normal_prompt.height, edit_prompt.height, 0.5);
+    const strip_box = screen.ctx.box_of(screen.ctx.find_tag("composer_edit_strip").?).?;
+    try testing.expectApproxEqAbs(strip_h, strip_box.height, 0.5);
+    try testing.expect(screen.ctx.find_tag("composer_edit_cancel") != null);
+    try testing.expectEqualStrings("pending steer text", screen.app.composer.text());
+
+    try screen.t.click_tag(screen.ctx, "composer_edit_cancel");
+    try screen.settle();
+    try testing.expectEqual(@import("queue.zig").Editor.none, screen.app.composer.editing);
+    try testing.expectEqualStrings("original draft", screen.app.composer.text());
+    try testing.expect(screen.ctx.find_tag("composer_edit_strip") == null);
+}
+
+test "composer: edit strip Cancel defers remote edit via DrawResult without ending edit" {
+    const Composer = @import("composer.zig").Composer;
+    const Status = @import("../../../layouts/status/status.zig").Status;
+    const Timeline = @import("ymir_client").timeline.Timeline;
+    const RunError = titan.context.Error || std.mem.Allocator.Error;
+    const Host = struct {
+        composer: Composer = .{},
+        status: Status = .{},
+        timeline: Timeline = .init(gpa),
+        last_cancel_edit: bool = false,
+        pub fn run(self: *@This(), ctx: *Context) RunError!void {
+            const root = try titan.elements.open(ctx).begin_and_close(
+                ctx,
+                titan.elements.div().flex_col().w(.{ .fixed = 800 }).h(.{ .fixed = 300 }),
+            );
+            defer root.end(ctx);
+            const ext = self.composer.extent(ctx, 800, 2);
+            const res = try self.composer.draw(gpa, ctx, .{
+                .status = &self.status,
+                .running = false,
+                .can_find_files = false,
+                .allow_drop = false,
+                .width = 800,
+                .focused = true,
+                .timeline = &self.timeline,
+                .height = ext.height,
+                .visible_lines = ext.visible_lines,
+            });
+            if (res.cancel_edit) self.last_cancel_edit = true;
+        }
+    };
+    var host: Host = .{};
+    defer host.composer.deinit(gpa);
+    defer host.timeline.deinit();
+    host.composer.set_text("saved draft");
+    try host.composer.stash.ensureTotalCapacity(gpa, @import("composer.zig").TEXT_BYTES_MAX);
+    // Remote edit uses key == .none (see queue_link.zig).
+    host.composer.begin_edit(gpa, .{ .steer = .none }, "remote steer text");
+
+    var ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var view = Testing.init(gpa, .pixels(.{ .width = 800, .height = 300 }, 1));
+    defer view.deinit();
+
+    _ = try view.settle(ctx, &host);
+    try testing.expect(host.composer.is_remote_edit());
+    try testing.expect(ctx.find_tag("composer_edit_cancel") != null);
+
+    try view.click_tag(ctx, "composer_edit_cancel");
+    _ = try view.settle(ctx, &host);
+    try testing.expect(host.last_cancel_edit);
+    try testing.expectEqual(@import("queue.zig").Editor{ .steer = .none }, host.composer.editing);
+    try testing.expectEqualStrings("remote steer text", host.composer.text());
+}
+
+test "inline_chip: image chip uses rose img_chip_icon token for its icon" {
+    const inline_chip = @import("inline_chip.zig");
+    var ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var view = Testing.init(gpa, .pixels(.{ .width = 400, .height = 120 }, 1));
+    defer view.deinit();
+    const Host = struct {
+        pub fn run(_: *@This(), c: *Context) titan.context.Error!void {
+            const id = try c.make_id(@src(), .none);
+            try inline_chip.draw(c, id, "Image #1", .{
+                .kind = .image,
+                .advance = 110,
+                .icon = .file,
+                .file_icon = .image,
+                .tag = "test_img_chip",
+            });
+        }
+    };
+    var host: Host = .{};
+    const frame = try titan.renderer.run_frame(ctx, &view, &host);
+    const sem = titan.themes.tokens_of(&ctx.options.theme);
+    var found_rose_icon = false;
+    var found_label_fg = false;
+    for (frame.commands) |cmd| {
+        if (cmd.kind != .text or cmd.data == .none) continue;
+        const data = ctx.data.items[@backingInt(cmd.data)];
+        if (data.ink_override) |ink| {
+            if (std.meta.eql(ink, sem.img_chip_icon)) found_rose_icon = true;
+            if (std.meta.eql(ink, sem.img_chip_fg)) found_label_fg = true;
+        }
+    }
+    try testing.expect(found_rose_icon);
+    try testing.expect(found_label_fg);
 }

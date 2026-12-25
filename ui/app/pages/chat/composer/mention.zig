@@ -1953,9 +1953,30 @@ pub const Menu = struct {
         const line = ctx.metrics.line;
         const width = slash_menu_file.menu_width(ctx);
         const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        const pixels = ctx.metrics.unit == .pixel;
         const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
             .tag("mention_body").gap(.menu_row_gap).w(.{ .fixed = width }));
         defer body.end(ctx);
+        if (pixels) {
+            const hdr_title, const hdr_hint = menu.header_copy();
+            var hdr_tree = elements.open(ctx);
+            const hdr = try hdr_tree.begin_free(ctx, div().at(@src()).tag("mention_header")
+                .w(.grow).px(.sm).pb(.xs).items_center().gap(.sm)
+                .border(.thin).border_color(.border_variant)
+                .border_sides(.{ .left = false, .right = false, .top = false }));
+            defer hdr.end(ctx);
+            _ = try titan.label(ctx, @src(), hdr_title, .{
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+            try titan.spacer(ctx, @src(), .none);
+            _ = try titan.label(ctx, @src(), hdr_hint, .{
+                .role = .small,
+                .color = .faint_text,
+                .wrap = .none,
+            });
+        }
         if (menu.status(listed.len)) |status_text| {
             var tree = elements.open(ctx);
             defer tree.close();
@@ -1992,9 +2013,9 @@ pub const Menu = struct {
             const id = try ctx.make_id(@src(), .{ .number = @intCast(index) });
             const line_box = try elements.open(ctx).begin_and_close(ctx, div().with_id(id)
                 .tag(if (selected) "mention_selected" else "").w(.grow).h(.{ .fixed = line })
-                .items_center().gap(.sm).overflow_x_hidden()
+                .items_center().gap(.sm).px(if (pixels) .sm else .none).overflow_x_hidden()
                 .bg(if (selected) .selection else .none)
-                .rounded(if (ctx.metrics.unit == .pixel) .round else .none));
+                .rounded(if (pixels) .round else .none));
             defer line_box.end(ctx);
             menu.row_ids[menu.row_count] = id;
             menu.row_count += 1;
@@ -2146,6 +2167,18 @@ pub const Menu = struct {
                     .text_role(.small).text_color(.faint).whitespace_nowrap());
             }
         }
+    }
+
+    fn header_copy(menu: *const Menu) struct { []const u8, []const u8 } {
+        if (menu.kind_selector()) return .{ "Symbol Kinds ($)", "Enter deferred · @ eager" };
+        if (menu.in_selector) return .{ "Symbols", "Enter deferred · @ eager · $ kinds" };
+        if (menu.subagent_query() != null)
+            return .{ "Subagents (@subagent:)", "Enter inserts · Esc" };
+        if (menu.session_query() != null) return .{ "Sessions (@ymir:)", "Enter inserts · Esc" };
+        if (menu.secret_query() != null)
+            return .{ "Vault Secrets (@secret:)", "Masked ref · Esc" };
+        if (menu.in_forge) return .{ "Issues & PRs (#)", "Enter inserts · Esc" };
+        return .{ "Files & Mentions", "Enter inserts · : symbols · @: project" };
     }
 };
 

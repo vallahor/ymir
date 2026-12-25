@@ -368,17 +368,54 @@ pub const GrammarCard = struct {
     /// and a line of the keys; a notice has its buttons in place of the keys. Returns the
     /// answer of a button.
     pub fn draw(card: *GrammarCard, ctx: *Context) Error!?Answer {
+        const pixels = ctx.metrics.unit == .pixel;
         const char_width = ctx.text_size(.ui, "x").width;
         const width = @min(char_width * WIDTH_CHARS, ctx.metrics.size.width - 2 * char_width);
+        const sem = titan.themes.tokens_of(&ctx.options.theme);
         const column = try elements.open(ctx).begin_and_close(ctx, elements.div().at(@src())
             .flex_col().tag("grammar_card").gap(.menu_row_gap).w(.{ .fixed = width })
             .overflow_x_hidden());
         defer column.end(ctx);
-        _ = try titan.label(ctx, @src(), card.heading(), .{
-            .role = .bold,
-            .color = .warning,
-            .wrap = .none,
-        });
+        if (pixels) {
+            var hdr_tree = elements.open(ctx);
+            const hdr = try hdr_tree.begin_free(ctx, elements.div().at(@src()).tag("grammar_header")
+                .w(.grow).pb(.xs).gap(.sm).items_center()
+                .border(.thin).border_color(.border_variant).overlay_border()
+                .border_sides(.{ .left = false, .right = false, .top = false }));
+            defer hdr.end(ctx);
+            _ = try titan.label(ctx, @src(), titan.command.Icon.package.glyph(), .{
+                .icon = .package,
+                .color = .accent_text,
+                .wrap = .none,
+            });
+            _ = try titan.label(ctx, @src(), card.heading(), .{
+                .role = .bold,
+                .color = .strong,
+                .wrap = .none,
+            });
+            var chip_buf: [24]u8 = undefined;
+            const miss = card.installable_count();
+            const status_pill = if (card.mode == .progress)
+                (if (miss == 0) "installed" else "installing…")
+            else
+                std.mem.print(&chip_buf, "{d} missing", .{miss}) catch "missing";
+            var badge_tree = elements.open(ctx);
+            const badge_bg = if (miss == 0) sem.badge_success_bg else sem.badge_neutral_bg;
+            const badge_bd = if (miss == 0) sem.badge_success_border else sem.badge_neutral_border;
+            try badge_tree.lower(ctx, elements.div().at(@src()).px(.xs).rounded(.group)
+                .bg(.surface).fill_override(badge_bg)
+                .border(.thin).border_color(if (miss == 0) .success else .border)
+                .border_override(badge_bd).overlay_border()
+                .child(elements.text(status_pill).text_role(.small)
+                .text_color(if (miss == 0) .success else .muted).whitespace_nowrap()));
+            badge_tree.close();
+        } else {
+            _ = try titan.label(ctx, @src(), card.heading(), .{
+                .role = .bold,
+                .color = .warning,
+                .wrap = .none,
+            });
+        }
         _ = try titan.label(ctx, @src(), ABOUT, .{ .color = .muted, .wrap = .words });
         var position: u32 = 0;
         for (card.listed(), 0..) |*language, index| {
@@ -390,6 +427,45 @@ pub const GrammarCard = struct {
                     .selected = position == card.cursor,
                 });
                 position += 1;
+            } else if (pixels) {
+                var row_tree = elements.open(ctx);
+                const row_box = try row_tree.begin_free(ctx, elements.div().at(@src())
+                    .key(index).tag("grammar_row").w(.grow).px(.sm).py(.xs).gap(.sm)
+                    .items_center().bg(.input).border(.thin).border_color(.border_variant)
+                    .overlay_border().rounded(.group));
+                defer row_box.end(ctx);
+                const icon: titan.command.Icon = switch (language.status) {
+                    .builtin, .installed => .circle_check,
+                    .unknown => .package,
+                    .missing => switch (language.step) {
+                        .installed => .circle_check,
+                        .running => .loader_circle,
+                        .failed => .circle_alert,
+                        .none, .queued => .package,
+                    },
+                };
+                const icon_color: titan.command.ColorToken = switch (language.status) {
+                    .builtin, .installed => .success,
+                    .unknown => .faint_text,
+                    .missing => switch (language.step) {
+                        .installed => .success,
+                        .running => .accent_text,
+                        .failed => .danger,
+                        .none, .queued => .muted,
+                    },
+                };
+                _ = try titan.label(ctx, @src(), icon.glyph(), .{
+                    .key = .{ .number = @intCast(index) },
+                    .icon = icon,
+                    .color = icon_color,
+                    .wrap = .none,
+                });
+                _ = try titan.label(ctx, @src(), text, .{
+                    .key = .{ .number = @intCast(index) },
+                    .role = .mono,
+                    .color = .text,
+                    .wrap = .none,
+                });
             } else {
                 _ = try titan.label(ctx, @src(), text, .{
                     .key = .{ .number = @intCast(index) },
@@ -429,8 +505,10 @@ pub const GrammarCard = struct {
     fn draw_buttons(card: *GrammarCard, ctx: *Context) Error!?Answer {
         assert(card.notice());
         var answer: ?Answer = null;
+        const pixels = ctx.metrics.unit == .pixel;
         const row = try elements.open(ctx).begin_and_close(ctx, elements.div().at(@src())
-            .tag("grammar_buttons").gap(.sm));
+            .tag("grammar_buttons").w(.grow).pt(if (pixels) .xs else .none).gap(.sm)
+            .items_center());
         defer row.end(ctx);
         switch (card.mode) {
             .offer => {
@@ -439,10 +517,15 @@ pub const GrammarCard = struct {
                     if (!installable and (button.choice == .all or button.choice == .choose)) {
                         continue;
                     }
+                    const variant: titan.Button.Variant = switch (button.choice) {
+                        .all => .primary,
+                        .choose => .secondary,
+                        .later, .never => .subtle,
+                    };
                     const pressed = try titan.Button.wide(ctx, @src(), button.text, .{
                         .key = .{ .number = @backingInt(button.choice) },
                         .tag = button.tag,
-                        .variant = if (button.choice == .all) .secondary else .subtle,
+                        .variant = variant,
                     });
                     // One answer per frame: the first pressed button's.
                     if (pressed and answer == null and card.mode == .offer) {
@@ -451,7 +534,10 @@ pub const GrammarCard = struct {
                 }
             },
             .progress => {
-                if (try titan.Button.wide(ctx, @src(), "Close", .{ .tag = "grammar_close" })) {
+                if (try titan.Button.wide(ctx, @src(), "Close", .{
+                    .tag = "grammar_close",
+                    .variant = if (card.installable_count() == 0) .primary else .secondary,
+                })) {
                     card.mode = .hidden;
                 }
             },

@@ -75,12 +75,16 @@ pub fn draw(
     }
     const lead_tree = try chip.begin(ctx, lead_box);
     const icon: titan.command.Icon = if (look.remove == null) look.icon else .close;
+    const icon_ink: ?Rgba = if (look.remove == null)
+        look.kind.icon_color(sem)
+    else
+        ink;
     _ = try titan.label(ctx, @src(), icon.glyph(), .{
         .icon = icon,
         .file_icon = if (look.remove == null) look.file_icon else null,
         .icon_size = titan.Tag.ICON_SIZE,
         .color = style.text(),
-        .ink_override = if (look.remove == null) look.kind.icon_color(sem) else ink,
+        .ink_override = icon_ink,
         .wrap = .none,
     });
     lead_tree.end(ctx);

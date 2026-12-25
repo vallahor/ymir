@@ -291,6 +291,30 @@ pub const SlashMenu = struct {
         var choice: ?Choice = null;
         const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
             .tag("menu_body").gap(.menu_row_gap).w(.{ .fixed = width }));
+        if (pixel) {
+            const hdr_title = switch (menu.trigger) {
+                .slash => "Commands (/)",
+                .skill => if (menu.symbol == '$') "Skills ($)" else "Skills (/skill:)",
+                .workflow => "Workflows (/workflow:)",
+            };
+            var hdr_tree = elements.open(ctx);
+            const hdr = try hdr_tree.begin_free(ctx, div().at(@src()).tag("menu_header")
+                .w(.grow).px(.md).pb(.xs).items_center().gap(.sm)
+                .border(.thin).border_color(.border_variant)
+                .border_sides(.{ .left = false, .right = false, .top = false }));
+            defer hdr.end(ctx);
+            _ = try titan.label(ctx, @src(), hdr_title, .{
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+            try titan.spacer(ctx, @src(), .none);
+            _ = try titan.label(ctx, @src(), "Enter / Tab to select", .{
+                .role = .small,
+                .color = .faint_text,
+                .wrap = .none,
+            });
+        }
         for (listed, 0..) |row, index| {
             const selected = index == menu.cursor;
             const id = try ctx.make_id(@src(), .{ .number = index });
