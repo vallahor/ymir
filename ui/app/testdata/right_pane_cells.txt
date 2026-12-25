@@ -107,16 +107,15 @@ scissor_start 106,3 44x13
 scissor_start 106,3 44x1
 rectangle 106,3 44x1 color=raised radius=none tag=file_0
 text 107,3 1x1 role=ui color=muted "▾" icon=chevron_down
-text 109,3 1x1 role=ui color=muted "▯" icon=file
-scissor_start 111,3 9x1
-text 111,3 4x1 role=ui color=muted "src/"
-text 115,3 5x1 role=ui color=strong "x.lua"
+rectangle 109,3 3x1 color=raised radius=pill
+text 110,3 1x1 role=small color=warning "M"
+scissor_start 112,3 9x1
+text 112,3 4x1 role=ui color=muted "src/"
+text 116,3 5x1 role=ui color=strong "x.lua"
 scissor_end 0,0 0x0
-text 120,3 1x1 role=ui color=faint_text "⧉" icon=copy
-text 122,3 1x1 role=ui color=faint_text "▯" icon=file
-text 124,3 1x1 role=ui color=faint_text "✓" icon=check
-text 145,3 2x1 role=mono color=success "+1"
-text 147,3 2x1 role=mono color=danger "-1"
+text 121,3 1x1 role=ui color=faint_text "⧉" icon=copy
+text 123,3 1x1 role=ui color=faint_text "▯" icon=file
+text 147,3 2x1 role=mono color=warning "~1"
 scissor_end 0,0 0x0
 text 107,4 1x1 role=mono color=faint "1"
 rectangle 108,4 1x1 color=border radius=none
@@ -134,13 +133,13 @@ text 110,6 7x1 role=mono color=text "    new" code=keyword
 scissor_start 106,7 44x1
 rectangle 106,7 44x1 color=raised radius=none tag=file_1
 text 107,7 1x1 role=ui color=muted "▾" icon=chevron_down
-text 109,7 1x1 role=ui color=muted "▯" icon=file
-scissor_start 111,7 9x1
-text 111,7 9x1 role=ui color=success "notes.txt"
+rectangle 109,7 3x1 color=raised radius=pill
+text 110,7 1x1 role=small color=success "A"
+scissor_start 112,7 9x1
+text 112,7 9x1 role=ui color=success "notes.txt"
 scissor_end 0,0 0x0
-text 120,7 1x1 role=ui color=faint_text "⧉" icon=copy
-text 122,7 1x1 role=ui color=faint_text "▯" icon=file
-text 124,7 1x1 role=ui color=faint_text "✓" icon=check
+text 121,7 1x1 role=ui color=faint_text "⧉" icon=copy
+text 123,7 1x1 role=ui color=faint_text "▯" icon=file
 text 147,7 2x1 role=mono color=success "+1"
 scissor_end 0,0 0x0
 rectangle 106,8 44x1 color=diff_add radius=none tag=diff_line_3

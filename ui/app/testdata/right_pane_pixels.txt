@@ -110,52 +110,56 @@ scissor_start 858,98 540x800
 scissor_start 858,98 540x32
 rectangle 858,98 540x32 color=background radius=none tag=file_0
 text 866,106 16x16 role=ui color=muted "▾" icon=chevron_down
-text 882,106 16x16 role=ui color=muted "▯" icon=file
-scissor_start 904,106 161x16
-text 904,106 56x16 role=ui color=muted "ui/app/"
-text 960,106 104x16 role=ui color=strong "diff_view.zig"
+rectangle 882,105 23x18 color=raised radius=pill
+text 890,107 7x14 role=small color=warning "M"
+border 882,105 23x18 color=warning kind=thin radius=pill width=1,1,1,1
+scissor_start 911,106 161x16
+text 911,106 56x16 role=ui color=muted "ui/app/"
+text 967,106 104x16 role=ui color=strong "diff_view.zig"
 scissor_end 0,0 0x0
-text 1073,108 12x12 role=ui color=faint_text "⧉" icon=copy
-text 1097,108 12x12 role=ui color=faint_text "▯" icon=file
-text 1121,108 12x12 role=ui color=faint_text "✓" icon=check
+text 1080,108 12x12 role=ui color=faint_text "⧉" icon=copy
+text 1104,108 12x12 role=ui color=faint_text "▯" icon=file
 text 1353,106 32x16 role=mono color=success "+142"
 scissor_end 0,0 0x0
 scissor_start 858,130 540x32
 rectangle 858,130 540x32 color=background radius=none tag=file_1
 text 866,138 16x16 role=ui color=muted "▾" icon=chevron_down
-text 882,138 16x16 role=ui color=muted "▯" icon=file
-scissor_start 904,138 137x16
-text 904,138 56x16 role=ui color=muted "ui/app/"
-text 960,138 80x16 role=ui color=strong "toasts.zig"
+rectangle 882,137 23x18 color=raised radius=pill
+text 890,139 7x14 role=small color=warning "M"
+border 882,137 23x18 color=warning kind=thin radius=pill width=1,1,1,1
+scissor_start 911,138 137x16
+text 911,138 56x16 role=ui color=muted "ui/app/"
+text 967,138 80x16 role=ui color=strong "toasts.zig"
 scissor_end 0,0 0x0
-text 1049,140 12x12 role=ui color=faint_text "⧉" icon=copy
-text 1073,140 12x12 role=ui color=faint_text "▯" icon=file
-text 1097,140 12x12 role=ui color=faint_text "✓" icon=check
+text 1056,140 12x12 role=ui color=faint_text "⧉" icon=copy
+text 1080,140 12x12 role=ui color=faint_text "▯" icon=file
 text 1361,138 24x16 role=mono color=success "+61"
 scissor_end 0,0 0x0
 scissor_start 858,162 540x32
 rectangle 858,162 540x32 color=background radius=none tag=file_2
 text 866,170 16x16 role=ui color=muted "▾" icon=chevron_down
-text 882,170 16x16 role=ui color=muted "▯" icon=file
-scissor_start 904,170 145x16
-text 904,170 40x16 role=ui color=muted "docs/"
-text 944,170 104x16 role=ui color=strong "gui-parity.md"
+rectangle 882,169 23x18 color=raised radius=pill
+text 890,171 7x14 role=small color=warning "M"
+border 882,169 23x18 color=warning kind=thin radius=pill width=1,1,1,1
+scissor_start 911,170 145x16
+text 911,170 40x16 role=ui color=muted "docs/"
+text 951,170 104x16 role=ui color=strong "gui-parity.md"
 scissor_end 0,0 0x0
-text 1057,172 12x12 role=ui color=faint_text "⧉" icon=copy
-text 1081,172 12x12 role=ui color=faint_text "▯" icon=file
-text 1105,172 12x12 role=ui color=faint_text "✓" icon=check
+text 1064,172 12x12 role=ui color=faint_text "⧉" icon=copy
+text 1088,172 12x12 role=ui color=faint_text "▯" icon=file
 text 1361,170 24x16 role=mono color=success "+23"
 scissor_end 0,0 0x0
 scissor_start 858,194 540x32
 rectangle 858,194 540x32 color=background radius=none tag=file_3
 text 866,202 16x16 role=ui color=muted "▾" icon=chevron_down
-text 882,202 16x16 role=ui color=muted "▯" icon=file
-scissor_start 904,202 73x16
-text 904,202 72x16 role=ui color=strong "build.zig"
+rectangle 882,201 23x18 color=raised radius=pill
+text 890,203 7x14 role=small color=warning "M"
+border 882,201 23x18 color=warning kind=thin radius=pill width=1,1,1,1
+scissor_start 911,202 73x16
+text 911,202 72x16 role=ui color=strong "build.zig"
 scissor_end 0,0 0x0
-text 985,204 12x12 role=ui color=faint_text "⧉" icon=copy
-text 1009,204 12x12 role=ui color=faint_text "▯" icon=file
-text 1033,204 12x12 role=ui color=faint_text "✓" icon=check
+text 992,204 12x12 role=ui color=faint_text "⧉" icon=copy
+text 1016,204 12x12 role=ui color=faint_text "▯" icon=file
 text 1361,202 24x16 role=mono color=success "+12"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
