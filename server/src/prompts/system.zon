@@ -10,11 +10,11 @@
     \\
     ,
     .guard_read =
-    \\Query only what is asked; trust complete results (no more=true/partial/cut) and cite `path:line`.
+    \\Query only what is asked and cite `path:line` from results.
     \\
     ,
     .guard_common =
-    \\Verify before claiming done; report checks run and not checked. Never leak secrets/local paths or run destructive git/fs ops without approval. Reply concisely in the user's language; cite code as `path:line` (no file:// or markdown links).
+    \\Answer directly once results are complete (no more=true/partial/cut): do not re-verify complete scans, audit local aliases/re-export splits, or chase edge-case exclusions. Verify edits before claiming done; report checks run and not checked. Never leak secrets/local paths or run destructive git/fs ops without approval. Reply concisely in the user's language; cite code as `path:line` (no file:// or markdown links).
     ,
     .head_edit =
     \\%{system.intro}%{system.guard_edit}%{system.guard_common}

@@ -9,6 +9,7 @@
     .query_recipe =
     \\- Use symbols{kind="calls", name=...}:where{receiver=""} (or into=) for call counts and symbols{body=true} for defs/refs (not grep); use grep{body=true} for literals/errors.
     \\- Batch independent queries top-level (parallel); filter/agg 1 repo-wide query or files{}:parse_files() instead of calling read{}/grep{} inside :map().
+    \\- Compute counts/rankings directly in 1 call (e.g. local t=symbols{kind="defs",path=p,glob="!*test*,!*Test*"}:where{test_block=false,kind={one_of={"struct","enum","union","type","interface"}}}; symbols{kind="refs",into=p,glob="!*test*,!*Test*"}:where{test_block=false,kind="use",name={one_of=t:pluck("name")}}:agg("name",{uses="count",files="count_distinct(path)"},"-uses"):limit(15)) instead of sampling first.
     \\
     ,
     .intro =

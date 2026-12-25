@@ -41,49 +41,55 @@ N keys + path,dir) | files{}:sections(pat?) | :read() | :edit(opts) | :rename(ne
 :next() | :all(max_pages?=32).\n- Use symbols{kind=\"calls\", name=...}:where{receiver=\"\"} (or int
 o=) for call counts and symbols{body=true} for defs/refs (not grep); use grep{body=true} for literal
 s/errors.\n- Batch independent queries top-level (parallel); filter/agg 1 repo-wide query or files{}
-:parse_files() instead of calling read{}/grep{} inside :map().\n\nEdit, FS & Exec:\n- edit (position
-al on read files; edits={} uses original line numbers, atomic): edit{path, edits={{lines={\"a#tag\",
-\"b#tag\"}, replace=[=e[...]=e]}, {line=\"c#tag\", before|after=[=e[...]=e]}}} (replace=\"\" deletes
-; \"\\n\" = 1 empty line; append at last #tag; seen=true only for check/lint/diff lines). Or anchor/
-bulk: edit{path?, glob?, qid?, find=..., with=..., steps?={{find,with,regex?}}, regex?=false, expect
-?} (expect = total replacements across all steps/files).\n- write{path, content} | write{path, appen
-d=\"text\"} | FS utils (help{load=\"fs\"}): mv|cp|mkdir|rm|chmod|ln|touch|stat|disk_free|du|sha256|w
-hich|diff|tar|unzip.\n- git{\"status\",\"-s\"} | git{args={...}, dir?, expect?} -> {ok,exit,text,std
-out,stderr} (.stdout; help{load=\"git\"}).\n- run{cmd=\"str\"|{...}, cwd?, timeout?, background?, ex
-pect?=\"ok\"|\"any\"|\"fail\"} -> {ok,exit,state,text,tail,ms,job?} (no .stdout; ok iff exit==0; job
-s: help{load=\"waits\"}).\n- Lua & Regex (RE2+lookaround; help{load=\"regex\"}): skill{load=\"name\"
-}->str, json.encode(v), try(json.decode(s)):or_else(fb), re.match/find/find_all/gsub (s:re_gsub->str
-; `.` matches \\n in re.*).\nHelp: help{db=\"session\"|\"project\"|\"planner\"|\"ymir\"} | help{load
-=\"http\"} | help{load=topic} (data|regex|expect|plan|waits|git|fs|lessons|workflow|http) | help(\"w
-ord\") | signature(\"name\") | contract(\"name\").\nControl (help{load=\"workflow\"} | help{load=\"p
-lan\"}): workflow.catalog{match?,tag?,tier?}->{workflows,count,text} | workflow.start{name|path|code
-,args?,model?,effort?,models?,context?}->{run,text} | workflow.wait{ids={...}} | workflow.{status,ca
-ncel,handoff,list,cleanup,resume,patch} (async mail, never poll) | plan{title,steps={\"...\"}} | pla
-n{step=N,state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"} | plan{action=\"list\"|\"show\"
-|\"drop\",id=N} | ask_user{questions={{question,kind?=\"choice\"|\"confirm\"|\"number\"|\"rank\"|\"t
-ext\",options?,input?,min?,max?,default?,presets?}}}->str | msg{to,text} | wait{mail=true,seconds?=3
-0} | wait_for{job=J}.","parameters":{"type":"object","properties":{"code":{"type":"string","descript
-ion":"Lua 5.4 script (tagged raw strings [=tag[...]=tag], never [[...]] or [=[...]=])."}},"required"
-:["code"]}}}],"messages":[{"role":"system","content":"Solve directly in minimal turns; batch indepen
-dent reads and queries in one codemode script.\nUse codemode built-ins (read, symbols, grep, files, 
-db, edit, write, git, fs utils) and Lua 5.4 for data transforms; reserve run{} for builds, tests, an
-d project scripts.\nRead <=800L files whole, edit read files by N#tag line numbers (seen=true only f
-or check/lint/diff lines), and apply source edits + test updates + check{}/tests{} in the same scrip
-t.\nVerify before claiming done; report checks run and not checked. Never leak secrets/local paths o
-r run destructive git/fs ops without approval. Reply concisely in the user's language; cite code as 
-`path:line` (no file:// or markdown links).\n\nRole: main. Delegate via declarative workflows (skill
-{load=\"workflow-authoring\"}) for isolated worktrees, reviews, or parallel lanes; wait for mail (ne
-ver poll), do not duplicate child work, and review delegated code diffs before merging.\nRich blocks
-: closed ```chart|plot|table|mermaid draws a figure for trends, comparisons, multi-column data, or f
-lows (complex specs: skill{load=\"rich-blocks\"}).\nBefore the first edit, write one line `Done when
-: <call>`: the check the request names, or the narrowest one that covers the changed files.\n\nWorki
-ng directory: @FIXTURE@/h/repo/src\nProject root: @FIXTURE@/h/repo (relative paths start at the work
-ing directory)\nDate: 2026-11-24\n\n<project_instructions path=\"@FIXTURE@/h/.ymir/AGENTS.md\">\nUse
-r rule.\n\n</project_instructions>\n\n<project_instructions path=\"@FIXTURE@/h/CLAUDE.md\">\nParent 
-rule.\n\n</project_instructions>\n\n<project_instructions path=\"@FIXTURE@/h/repo/AGENTS.md\">\nProj
-ect rule.\n\n</project_instructions>\n\n\n<skills>\nInstalled skill catalog (not auto-loaded). Call 
-bare skill{load=\"name\"} only when asked (auto-outputs status & injects text; returns string).\n<av
-ailable_skills>\n  <skill>\n    <name>probe</name>\n    <description>Check one file.</description>\n
-  </skill>\n</available_skills>\n</skills>\n<code_tooling>\nTree-sitter covers .lua: outline, symbol
-s, callers, refs and region work on these files.\n</code_tooling>\n"},{"role":"user","content":"PARI
-TY-GO"}]}
+:parse_files() instead of calling read{}/grep{} inside :map().\n- Compute counts/rankings directly i
+n 1 call (e.g. local t=symbols{kind=\"defs\",path=p,glob=\"!*test*,!*Test*\"}:where{test_block=false
+,kind={one_of={\"struct\",\"enum\",\"union\",\"type\",\"interface\"}}}; symbols{kind=\"refs\",into=p
+,glob=\"!*test*,!*Test*\"}:where{test_block=false,kind=\"use\",name={one_of=t:pluck(\"name\")}}:agg(
+\"name\",{uses=\"count\",files=\"count_distinct(path)\"},\"-uses\"):limit(15)) instead of sampling f
+irst.\n\nEdit, FS & Exec:\n- edit (positional on read files; edits={} uses original line numbers, at
+omic): edit{path, edits={{lines={\"a#tag\",\"b#tag\"}, replace=[=e[...]=e]}, {line=\"c#tag\", before
+|after=[=e[...]=e]}}} (replace=\"\" deletes; \"\\n\" = 1 empty line; append at last #tag; seen=true 
+only for check/lint/diff lines). Or anchor/bulk: edit{path?, glob?, qid?, find=..., with=..., steps?
+={{find,with,regex?}}, regex?=false, expect?} (expect = total replacements across all steps/files).\
+n- write{path, content} | write{path, append=\"text\"} | FS utils (help{load=\"fs\"}): mv|cp|mkdir|r
+m|chmod|ln|touch|stat|disk_free|du|sha256|which|diff|tar|unzip.\n- git{\"status\",\"-s\"} | git{args
+={...}, dir?, expect?} -> {ok,exit,text,stdout,stderr} (.stdout; help{load=\"git\"}).\n- run{cmd=\"s
+tr\"|{...}, cwd?, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> {ok,exit,state,text,tai
+l,ms,job?} (no .stdout; ok iff exit==0; jobs: help{load=\"waits\"}).\n- Lua & Regex (RE2+lookaround;
+ help{load=\"regex\"}): skill{load=\"name\"}->str, json.encode(v), try(json.decode(s)):or_else(fb), 
+re.match/find/find_all/gsub (s:re_gsub->str; `.` matches \\n in re.*).\nHelp: help{db=\"session\"|\"
+project\"|\"planner\"|\"ymir\"} | help{load=\"http\"} | help{load=topic} (data|regex|expect|plan|wai
+ts|git|fs|lessons|workflow|http) | help(\"word\") | signature(\"name\") | contract(\"name\").\nContr
+ol (help{load=\"workflow\"} | help{load=\"plan\"}): workflow.catalog{match?,tag?,tier?}->{workflows,
+count,text} | workflow.start{name|path|code,args?,model?,effort?,models?,context?}->{run,text} | wor
+kflow.wait{ids={...}} | workflow.{status,cancel,handoff,list,cleanup,resume,patch} (async mail, neve
+r poll) | plan{title,steps={\"...\"}} | plan{step=N,state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\
+"blocked\"} | plan{action=\"list\"|\"show\"|\"drop\",id=N} | ask_user{questions={{question,kind?=\"c
+hoice\"|\"confirm\"|\"number\"|\"rank\"|\"text\",options?,input?,min?,max?,default?,presets?}}}->str
+ | msg{to,text} | wait{mail=true,seconds?=30} | wait_for{job=J}.","parameters":{"type":"object","pro
+perties":{"code":{"type":"string","description":"Lua 5.4 script (tagged raw strings [=tag[...]=tag],
+ never [[...]] or [=[...]=])."}},"required":["code"]}}}],"messages":[{"role":"system","content":"Sol
+ve directly in minimal turns; batch independent reads and queries in one codemode script.\nUse codem
+ode built-ins (read, symbols, grep, files, db, edit, write, git, fs utils) and Lua 5.4 for data tran
+sforms; reserve run{} for builds, tests, and project scripts.\nRead <=800L files whole, edit read fi
+les by N#tag line numbers (seen=true only for check/lint/diff lines), and apply source edits + test 
+updates + check{}/tests{} in the same script.\nAnswer directly once results are complete (no more=tr
+ue/partial/cut): do not re-verify complete scans, audit local aliases/re-export splits, or chase edg
+e-case exclusions. Verify edits before claiming done; report checks run and not checked. Never leak 
+secrets/local paths or run destructive git/fs ops without approval. Reply concisely in the user's la
+nguage; cite code as `path:line` (no file:// or markdown links).\n\nRole: main. Delegate via declara
+tive workflows (skill{load=\"workflow-authoring\"}) for isolated worktrees, reviews, or parallel lan
+es; wait for mail (never poll), do not duplicate child work, and review delegated code diffs before 
+merging.\nRich blocks: closed ```chart|plot|table|mermaid draws a figure for trends, comparisons, mu
+lti-column data, or flows (complex specs: skill{load=\"rich-blocks\"}).\nBefore the first edit, writ
+e one line `Done when: <call>`: the check the request names, or the narrowest one that covers the ch
+anged files.\n\nWorking directory: @FIXTURE@/h/repo/src\nProject root: @FIXTURE@/h/repo (relative pa
+ths start at the working directory)\nDate: 2026-11-24\n\n<project_instructions path=\"@FIXTURE@/h/.y
+mir/AGENTS.md\">\nUser rule.\n\n</project_instructions>\n\n<project_instructions path=\"@FIXTURE@/h/
+CLAUDE.md\">\nParent rule.\n\n</project_instructions>\n\n<project_instructions path=\"@FIXTURE@/h/re
+po/AGENTS.md\">\nProject rule.\n\n</project_instructions>\n\n\n<skills>\nInstalled skill catalog (no
+t auto-loaded). Call bare skill{load=\"name\"} only when asked (auto-outputs status & injects text; 
+returns string).\n<available_skills>\n  <skill>\n    <name>probe</name>\n    <description>Check one 
+file.</description>\n  </skill>\n</available_skills>\n</skills>\n<code_tooling>\nTree-sitter covers 
+.lua: outline, symbols, callers, refs and region work on these files.\n</code_tooling>\n"},{"role":"
+user","content":"PARITY-GO"}]}
