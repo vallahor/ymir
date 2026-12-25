@@ -151,7 +151,7 @@ pub fn draw(
                 .w(.{ .fixed = pad_w }).h(.grow));
         }
         if (pixels) {
-            // Workbench v2 main-hdr: left-aligned [sidebar toggle] [<] [>] [title · branch · project]
+            // Workbench v2 main-hdr: left-aligned sidebar toggle, nav buttons, and breadcrumbs.
             const left_shown = panels.shown(.left);
             const left_tip = if (left_shown) "Hide left panel (⌘B)" else "Show left panel (⌘B)";
             const left_hit = try icon_box(
@@ -274,7 +274,9 @@ pub fn draw(
         const right = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).size_full()
             .items_center());
         drag.middle = try grow(ctx, @src());
-        if (pixels and app.current() != null and app.subagent_tab_count() == 0 and !crumbs.btw_active) {
+        if (pixels and app.current() != null and
+            app.subagent_tab_count() == 0 and !crumbs.btw_active)
+        {
             const plus_hit = try icon_box(
                 ctx,
                 @src(),

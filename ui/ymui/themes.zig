@@ -1074,7 +1074,7 @@ const TARGINO_TOKENS: SemanticTokens = .{
     .img_chip_hover_bg = with_alpha(hex("#995464"), 56),
     .img_chip_border = hex("#4c2d37"),
     .img_chip_fg = hex("#c2adb0"), // Targino strong ink (>= 7.3:1 on img_chip_hover_bg)
-    .img_chip_icon = hex("#c07585"), // Targino accent rose (harmonizes with theme, never alien blue)
+    .img_chip_icon = hex("#c07585"), // Targino accent rose (never alien blue)
 };
 
 /// Targino, the owner's theme (no third-party licence applies). The code colors are the

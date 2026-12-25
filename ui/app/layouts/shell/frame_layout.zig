@@ -110,7 +110,10 @@ pub const Sizes = struct {
             .cell => CELLS,
             .pixel => scaled(frame_metrics.line / PIXEL_LINE),
         };
-        sizes.gap = if (frame_metrics.unit == .pixel) 0 else @floatFromInt(frame_metrics.space(.xs));
+        sizes.gap = if (frame_metrics.unit == .pixel)
+            0
+        else
+            @floatFromInt(frame_metrics.space(.xs));
         return sizes;
     }
 

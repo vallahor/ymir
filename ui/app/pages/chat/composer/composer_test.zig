@@ -1167,7 +1167,7 @@ fn expect_prompt_card(screen: *Screen, focused: bool) !void {
         if (data.id != card) continue;
         switch (cmd.kind) {
             .rectangle => |rect| {
-                // The pixel prompt card takes the elevated surface_2 colour (composer.zig prompt_card).
+                // The pixel prompt card takes surface_2 (composer.zig prompt_card).
                 try testing.expectEqual(titan.command.ColorToken.input, data.color);
                 try testing.expectEqual(sem.surface_2, rect.color);
                 fill_seen = true;
