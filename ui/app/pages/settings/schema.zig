@@ -47,6 +47,10 @@ pub const Entry = struct {
     key_len: u8 = 0,
     edit: Edit,
     scope: wire.WriteScope,
+    /// The key's default write scope before any Settings window scope override.
+    default_scope: wire.WriteScope = .session,
+    /// Writable scopes declared by `settings/schema` for this key.
+    allowed_scopes: std.EnumSet(wire.WriteScope) = .empty,
     /// The index in status.SETTINGS of a `choices` or `themes` key.
     known: u8 = 0,
     value_bytes: [VALUE_BYTES_MAX]u8 = @splat(0),
@@ -62,6 +66,12 @@ pub const Entry = struct {
 
     pub fn key(entry: *const Entry) []const u8 {
         return entry.key_bytes[0..entry.key_len];
+    }
+
+    /// Resolves `preferred` against this key's allowed scopes, falling back to `default_scope`.
+    pub fn write_scope_for(entry: *const Entry, preferred: wire.WriteScope) wire.WriteScope {
+        if (entry.allowed_scopes.contains(preferred)) return preferred;
+        return entry.default_scope;
     }
 
     pub fn value(entry: *const Entry) ?[]const u8 {
@@ -150,6 +160,13 @@ pub const Schema = struct {
         return schema.entries[index].scope;
     }
 
+    /// Restores every entry's active `scope` back to its schema `default_scope`.
+    pub fn restore_default_scopes(schema: *Schema) void {
+        for (schema.entries[0..schema.len]) |*entry| {
+            entry.scope = entry.default_scope;
+        }
+    }
+
     /// A value of `session/read`, `settings/read` or `settings.updated`; a key the list does not
     /// hold is left out.
     pub fn take(schema: *Schema, key: []const u8, json: wire.Value) void {
@@ -189,6 +206,7 @@ pub const Schema = struct {
             const scope = write_scope(setting.scopes) orelse continue;
             if (setting.key.len == 0 or setting.key.len > KEY_BYTES_MAX) continue;
             const entry = next.add(setting.key, edit, scope);
+            entry.allowed_scopes = allowed_write_scopes(setting.scopes);
             entry.set_value(setting.default);
             entry.set_default(setting.default);
             if (schema.find(setting.key)) |old| {
@@ -207,7 +225,14 @@ pub const Schema = struct {
         assert(schema.len < ENTRIES_MAX);
         assert(key.len <= KEY_BYTES_MAX);
         const entry = &schema.entries[schema.len];
-        entry.* = .{ .edit = edit, .scope = scope };
+        var allowed: std.EnumSet(wire.WriteScope) = .empty;
+        allowed.insert(scope);
+        entry.* = .{
+            .edit = edit,
+            .scope = scope,
+            .default_scope = scope,
+            .allowed_scopes = allowed,
+        };
         @memcpy(entry.key_bytes[0..key.len], key);
         entry.key_len = @intCast(key.len);
         if (status_file.setting_index(key)) |known| entry.known = known;
@@ -221,14 +246,20 @@ pub const Schema = struct {
 pub const KNOWN: Schema = known: {
     @setEvalBranchQuota(20_000);
     var schema: Schema = .{};
-    _ = schema.add("model", .models, .session);
-    _ = schema.add("fallback", .text, .session);
-    for (SETTINGS) |setting| {
+    const all_scopes = std.EnumSet(wire.WriteScope).initMany(&.{ .global, .project, .session });
+    const model_e = schema.add("model", .models, .session);
+    model_e.allowed_scopes = all_scopes;
+    const fallback_e = schema.add("fallback", .text, .session);
+    fallback_e.allowed_scopes = all_scopes;
+    for (SETTINGS, 0..) |setting, idx| {
         const wire_type: wire.SettingType = switch (setting.type) {
             .string => .string,
             .boolean => .boolean,
         };
-        _ = schema.add(setting.key, edit_of(setting.key, wire_type).?, setting.scope);
+        const e = schema.add(setting.key, edit_of(setting.key, wire_type).?, setting.scope);
+        if (idx == status_file.THINKING_SETTING or idx == status_file.MODE_SETTING) {
+            e.allowed_scopes = all_scopes;
+        }
     }
     break :known schema;
 };
@@ -269,6 +300,19 @@ fn write_scope(layers: []const wire.SettingLayer) ?wire.WriteScope {
         if (best == null or @backingInt(scope) < @backingInt(best.?)) best = scope;
     }
     return best;
+}
+
+fn allowed_write_scopes(layers: []const wire.SettingLayer) std.EnumSet(wire.WriteScope) {
+    var set: std.EnumSet(wire.WriteScope) = .empty;
+    for (layers) |layer| {
+        switch (layer) {
+            .session => set.insert(.session),
+            .project => set.insert(.project),
+            .global => set.insert(.global),
+            .default, .project_shared => {},
+        }
+    }
+    return set;
 }
 
 comptime {

@@ -96,6 +96,8 @@ pub const Devices = struct {
     lengths: [MAX]u8 = undefined,
     count: u8 = 0,
 };
+pub const UtilitySurface = enum(u8) { modal, tab };
+
 pub const ClientSettings = struct {
     mic_enabled: bool = true,
     mic_engine: SpeechEngine = .sherpa,
@@ -108,6 +110,7 @@ pub const ClientSettings = struct {
     notify_env: bool = false,
     notify_attention_only: bool = false,
     ask: state.AskMode = .on,
+    utility_surface: UtilitySurface = .modal,
     chat_width: state.ChatWidth = .comfortable,
     rail_hidden: bool = false,
     settings_w: f32 = SETTINGS_WIDTH_DEFAULT,
@@ -337,6 +340,27 @@ pub fn draw_general(
         .show(ctx, @src()))
     {
         cs.ask = @fromBackingInt(@intCast(@as(u8, @intCast(ask_idx))));
+        ctx.refresh(@src());
+    }
+    SettingsRow.end(ctx);
+    const surface_labels = [_][]const u8{ "Modal", "Center Tab" };
+    const surface_row = try SettingsRow.new("Settings, Usage & Profiler surface")
+        .description(
+            "Default presentation when opening utility surfaces; toggle any time from the header",
+        )
+        .dirty(cs.utility_surface != .modal)
+        .begin(ctx, @src());
+    if (surface_row.reset) {
+        cs.utility_surface = .modal;
+        ctx.refresh(@src());
+    }
+    var surface_idx: u32 = @backingInt(cs.utility_surface);
+    if (try titan.Segmented.new(&surface_idx, &surface_labels)
+        .tag("set_utility_surface")
+        .accessible_label("Settings, Usage and Profiler surface")
+        .show(ctx, @src()))
+    {
+        cs.utility_surface = @fromBackingInt(@as(u8, @intCast(surface_idx)));
         ctx.refresh(@src());
     }
     SettingsRow.end(ctx);

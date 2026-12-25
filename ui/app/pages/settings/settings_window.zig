@@ -229,10 +229,26 @@ const Sizes = struct {
     }
 };
 
+pub const SettingsScope = enum(u8) {
+    global,
+    project,
+    session,
+
+    pub fn label(scope: SettingsScope) []const u8 {
+        return switch (scope) {
+            .global => "Global",
+            .project => "Project",
+            .session => "Session",
+        };
+    }
+};
+
 pub const Window = struct {
     shown: bool = false,
     /// The page is a tab of the center, not a modal.
     popped: bool = false,
+    /// Active scope filter in the Scoped Settings header (Global -> Project -> Session).
+    scope: SettingsScope = .global,
     /// The modal size computed once by `Dialog.begin` for this frame.
     panel_size: titan.metrics.Size = .{ .width = 0, .height = 0 },
     /// About reads local credits and has no page in the editable schema.
@@ -264,8 +280,12 @@ pub const Window = struct {
     /// The open list of the page's select fields.
     /// Restore defaults is at work: the next schema row to look at.
     restoring: ?u8 = null,
+    /// Project-wide override reset is at work: the next schema row across all pages.
+    restoring_project: ?u8 = null,
     /// Restore defaults asks first: the bar under the title names what changes.
     confirm: bool = false,
+    /// Project-scope override reset asks first before clearing all project-layer overrides.
+    confirm_project_reset: bool = false,
     bytes: [palette_file.FILTER_BYTES_MAX]u8 = undefined,
     len: u32 = 0,
     cursor: u32 = 0,
@@ -475,6 +495,17 @@ pub const Window = struct {
         window.open_page(page);
         window.set_flash(row_title, now_ms);
     }
+    /// Wave 3 hook: opens Settings directly at `scope` and optional `page`.
+    pub fn open_scoped(window: *Window, scope: SettingsScope, page: ?Page) void {
+        window.open();
+        window.scope = scope;
+        if (page) |target| window.schema_page = target;
+    }
+
+    /// Wave 3 hook: switches Settings between modal and center-tab surface.
+    pub fn set_surface(window: *Window, as_tab: bool) void {
+        window.popped = as_tab;
+    }
 
     /// Records a timed flash for `title` starting at `now_ms`.
     /// reference: src/gui/app_settings_nav.odin:127 (set_jump).
@@ -494,6 +525,11 @@ pub const Window = struct {
 
     pub fn close(window: *Window, ctx: *Context, palette: *Palette) void {
         window.shown = false;
+        window.confirm = false;
+        window.confirm_project_reset = false;
+        window.restoring = null;
+        window.restoring_project = null;
+        palette.schema.restore_default_scopes();
         palette.close();
         ctx.focus = .none;
         ctx.refresh(@src());
@@ -506,7 +542,9 @@ pub const Window = struct {
         window.reveal = REVEAL_FRAMES;
         window.flash_at_ms = if (at != null) @max(@as(u64, 1), ctx.now_ms) else 0;
         window.restoring = null;
+        window.restoring_project = null;
         window.confirm = false;
+        window.confirm_project_reset = false;
         window.search_undo.clear();
         window.len = 0;
         window.cursor = 0;
@@ -556,6 +594,7 @@ pub const Window = struct {
         }
         // A schema refresh can remove the open field and take the old list back to its root.
         if (palette.shown and palette.level == .settings) palette.close();
+        if (!palette.shown) palette.schema.restore_default_scopes();
         const editing = palette.shown;
         const panel = if (window.panel_size.width > 0 and window.panel_size.height > 0)
             window.panel_size
@@ -577,6 +616,7 @@ pub const Window = struct {
                 .notify = client_settings.notify != .flash,
                 .notify_attention_only = client_settings.notify_attention_only,
                 .ask = client_settings.ask != .on,
+                .utility_surface = client_settings.utility_surface != .modal,
             },
             .appearance => .{
                 .chat_width = client_settings.chat_width != .comfortable,
@@ -650,8 +690,17 @@ pub const Window = struct {
             ctx.refresh(@src());
         }
         if (editing or !(local.any() or dirty)) window.confirm = false;
+        if (editing or count_overrides(palette, .project, main_session) == 0) {
+            window.confirm_project_reset = false;
+        }
         const restore = window.confirm and
             try window.restore_confirm(ctx, palette, local, main_session);
+        if (window.confirm_project_reset and
+            try window.project_reset_confirm(ctx, palette, main_session))
+        {
+            window.restoring_project = if (main_session) 0 else null;
+            ctx.refresh(@src());
+        }
         if (restore) {
             window.restoring = if (main_session) 0 else null;
             if (pixel_settings) switch (window.schema_page orelse .general) {
@@ -660,6 +709,7 @@ pub const Window = struct {
                     client_settings.notify = .flash;
                     client_settings.notify_attention_only = false;
                     client_settings.ask = .on;
+                    client_settings.utility_surface = .modal;
                     ctx.refresh(@src());
                 },
                 .appearance => {
@@ -726,6 +776,10 @@ pub const Window = struct {
         if (editing) {
             const keyed = palette.take_keys(ctx, status);
             if (palette.shown) {
+                var edit_tree = elements.open(ctx);
+                const edit_box = try edit_tree.begin_free(ctx, div().at(@src())
+                    .flex_col().w(.grow).h(.grow));
+                defer edit_box.end(ctx);
                 const rows = sizes.rows(3 * ctx.metrics.line, ctx.metrics.line);
                 return palette.draw_list(ctx, status, true, @min(rows, palette_file.ROWS_SHOWN));
             }
@@ -772,6 +826,9 @@ pub const Window = struct {
         const reading = try content_tree.begin_free(ctx, div().at(@src()).flex_col()
             .tag("settings_content").w(.grow).h(.grow));
         defer reading.end(ctx);
+        if (pixel and !searching and window.schema_page != null) {
+            try window.draw_scope_bar(ctx, palette, subagent_opts.project_root, main_session);
+        }
         // A clipped hit discloses its full label in the reading area, without another popup.
         if (clipped) |at| try disclosure(ctx, palette, at);
         if (searching and sizes.narrow) {
@@ -816,7 +873,9 @@ pub const Window = struct {
         );
         window.page_keys(ctx, palette, profiles, popup_open);
         if (!window.shown or window.schema_page != .github) pulls.draft.clear();
-        return restored orelse chosen;
+        const out = restored orelse chosen;
+        if (out) |act| window.apply_action_scope(palette, act);
+        return out;
     }
 
     /// "Settings > PAGE", then Default size, Restore defaults and Close.
@@ -899,9 +958,59 @@ pub const Window = struct {
         return restore;
     }
 
-    /// The reset of the next dirty row of the page while Restore defaults is at work; one write
-    /// per frame.
+    /// Confirm card for resetting all project-layer overrides across all pages.
+    fn project_reset_confirm(
+        window: *Window,
+        ctx: *Context,
+        palette: *const Palette,
+        main_session: bool,
+    ) Error!bool {
+        var buffer: [RESTORE_TEXT_BYTES_MAX]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        project_reset_text(&writer, palette, main_session) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .w(.grow).px(.lg).pb(.sm));
+        defer column.end(ctx);
+        _ = try Card.new().tag("settings_project_confirm").variant(.filled)
+            .accessible_label("Reset project overrides").begin(ctx, @src());
+        defer Card.end(ctx);
+        _ = try titan.label(ctx, @src(), writer.buffered(), .{});
+        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+            .gap(.sm).items_center().justify_end());
+        defer row.end(ctx);
+        if (try titan.Button.wide(ctx, @src(), "Cancel", .{ .tag = "project_reset_cancel" })) {
+            window.confirm_project_reset = false;
+            ctx.refresh(@src());
+        }
+        const ok = try titan.Button.wide(
+            ctx,
+            @src(),
+            "Reset overrides",
+            .{ .tag = "project_reset_ok" },
+        );
+        if (ok) {
+            window.confirm_project_reset = false;
+            ctx.refresh(@src());
+        }
+        return ok;
+    }
+
+    /// The reset of the next dirty row while Restore defaults or Project reset is at work; one
+    /// write per frame.
     fn restore_next(window: *Window, palette: *const Palette) ?Action {
+        if (window.restoring_project) |first_proj| {
+            const schema = &palette.schema;
+            var row: u8 = first_proj;
+            while (row < schema.len) : (row += 1) {
+                const entry = &schema.entries[row];
+                if (!entry_is_override(entry, .project)) continue;
+                window.restoring_project = row + 1;
+                return .{ .chosen = .{ .reset = .{ .entry = row, .scope = .project } } };
+            }
+            window.restoring_project = null;
+        }
         const first = window.restoring orelse return null;
         const page = window.schema_page orelse {
             window.restoring = null;
@@ -919,7 +1028,6 @@ pub const Window = struct {
         window.restoring = null;
         return null;
     }
-
     /// The keys that no element of the frame took. Call it after the content, so that a
     /// focused field, an open list and a dialog get each key first. Escape then ends the
     /// innermost step: the restore question, the page's edit, the focus of a field, the window.
@@ -937,8 +1045,9 @@ pub const Window = struct {
             const key = event.data.key;
             if (key.mods.ctrl or key.mods.super or key.mods.alt) continue;
             if (key.code != .escape) continue;
-            if (window.confirm) {
+            if (window.confirm or window.confirm_project_reset) {
                 window.confirm = false;
+                window.confirm_project_reset = false;
             } else if (switch (window.schema_page orelse .general) {
                 .subagents => !profiles.escape(),
                 .providers => !palette.providers.escape(),
@@ -1111,10 +1220,11 @@ pub const Window = struct {
         window.schema_page = page;
         window.anchor = null;
         window.restoring = null;
+        window.restoring_project = null;
         window.confirm = false;
+        window.confirm_project_reset = false;
         ctx.refresh(@src());
     }
-
     fn results(
         window: *Window,
         ctx: *Context,
@@ -1236,6 +1346,23 @@ pub const Window = struct {
         ctx.tab_group_begin(2, false);
         defer ctx.tab_group_end();
         const pixel = ctx.metrics.unit == .pixel;
+        var scope_action: ?Action = null;
+        if (pixel and window.scope == .project) {
+            try window.draw_project_scope_banner(
+                ctx,
+                palette,
+                subagent_opts.project_root,
+                main_session,
+            );
+        } else if (pixel and window.scope == .session) {
+            scope_action = try window.draw_session_overrides_card(
+                ctx,
+                palette,
+                status,
+                auto_skills.items.len,
+                main_session,
+            );
+        }
         if (page == .appearance and pixel) {
             try cached_client_section(
                 ctx,
@@ -1299,7 +1426,7 @@ pub const Window = struct {
                     try SettingsPages.draw_voice(c, cs);
                 }
             }.run);
-            return null;
+            return scope_action;
         }
         if (page == .chat and pixel) {
             try cached_client_section(ctx, "chat", client_settings, null, sizes.narrow, struct {
@@ -1313,9 +1440,9 @@ pub const Window = struct {
                 }
             }.run);
             if (main_session and page_has_schema_rows(palette, page)) {
-                return window.schema_rows(ctx, palette, status, page);
+                return scope_action orelse try window.schema_rows(ctx, palette, status, page);
             }
-            return null;
+            return scope_action;
         }
         if (page == .projects and pixel) {
             window.sync_project_thinking(
@@ -1361,16 +1488,16 @@ pub const Window = struct {
                 if (window.unhidden_project) |old| gpa.free(old);
                 window.unhidden_project = cwd;
             }
-            return action;
+            return scope_action orelse action;
         }
         if (page == .status_bar and pixel) {
             try status_format.draw(ctx);
             try SettingsPages.draw_status_hidden(ctx, gpa, hidden_status);
-            return null;
+            return scope_action;
         }
         if (page == .storage and pixel) {
             try storage_page.draw(ctx);
-            return null;
+            return scope_action;
         }
         if (page == .skills and pixel) {
             var skill_names: [256][]const u8 = undefined;
@@ -1390,7 +1517,7 @@ pub const Window = struct {
                 auto_skills_project,
             );
             if (install_skills.available) try install_skills.draw(gpa, ctx);
-            return null;
+            return scope_action;
         }
         if (page == .advanced and pixel) {
             const action = if (main_session and page_has_schema_rows(palette, page))
@@ -1398,7 +1525,7 @@ pub const Window = struct {
             else
                 null;
             try SettingsPages.draw_advanced_local(ctx, client_settings, toasts);
-            return action;
+            return scope_action orelse action;
         }
         if (page == .subagents and pixel) {
             window.sync_project_thinking(
@@ -1414,20 +1541,25 @@ pub const Window = struct {
             else
                 null;
             try profiles.draw(ctx, subagent_opts, palette, status);
-            return action;
+            return scope_action orelse action;
         }
         if (page == .github) {
             try @import("settings_github.zig").draw(pulls, ctx);
-            return null;
+            return scope_action;
         }
         // The host answers the Providers page with no session (`x-ymir/providers/list`).
         if (page == .providers) {
-            return try @import("settings_providers.zig").draw(ctx, palette, status);
+            const providers_action = try @import("settings_providers.zig").draw(
+                ctx,
+                palette,
+                status,
+            );
+            return scope_action orelse providers_action;
         }
         // The host answers the Plugins page with no session (`x-ymir/plugin/inspect`).
         if (page == .plugins) {
             try settings_plugins.draw(ctx, &window.plugins);
-            return null;
+            return scope_action;
         }
         if (page == .keyboard) {
             const keyboard = @import("settings_keyboard.zig");
@@ -1442,11 +1574,11 @@ pub const Window = struct {
                     .default => .default,
                 },
             );
-            return null;
+            return scope_action;
         }
         if (page == .code_checks) {
             try code_checks.draw(ctx, gpa);
-            return null;
+            return scope_action;
         }
         if (!main_session) {
             if (page == .general and pixel) {
@@ -1577,7 +1709,7 @@ pub const Window = struct {
         };
         if (page == .advanced)
             try @import("../../layouts/shell/toasts.zig").draw_recent_errors(toasts, ctx);
-        return result;
+        return scope_action orelse result;
     }
 
     fn rich_blocks_row(ctx: *Context, enabled: *bool) Error!void {
@@ -1674,6 +1806,65 @@ pub const Window = struct {
             .dirty(tokens != null)
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
+        var slider_value: ?i64 = null;
+        if (ctx.metrics.unit == .pixel) {
+            var ctrl_tree = elements.open(ctx);
+            const ctrl = try ctrl_tree.begin_free(ctx, div().at(@src())
+                .flex_row().items_center().gap(.sm));
+            defer ctrl.end(ctx);
+
+            const default_k: i32 = switch (limit) {
+                .at => 180,
+                .keep => 15,
+            };
+            const min_k: f64 = switch (limit) {
+                .at => 20,
+                .keep => 10,
+            };
+            const max_k: f64 = switch (limit) {
+                .at => 800,
+                .keep => 100,
+            };
+            var k_val: i32 = if (tokens) |size|
+                @intCast(std.math.clamp(
+                    @divTrunc(size, 1000),
+                    @as(i64, @intFromFloat(min_k)),
+                    @as(i64, @intFromFloat(max_k)),
+                ))
+            else
+                default_k;
+            const slider_tag = switch (limit) {
+                .at => "ctx_at_slider",
+                .keep => "ctx_keep_slider",
+            };
+            if (try titan.Slider.new(.{ .number = @backingInt(limit) })
+                .value_int(&k_val)
+                .min(min_k)
+                .max(max_k)
+                .step(10)
+                .width(.{ .fixed = ctx.metrics.px(120, 12) })
+                .tag(slider_tag)
+                .show(ctx, @src()))
+            {
+                slider_value = @as(i64, k_val) * 1000;
+            }
+            var chosen_idx: u32 = selected orelse std.math.maxInt(u32);
+            const picked = try titan.components.Select.new(&chosen_idx, labels)
+                .tag(key)
+                .value_label(shown)
+                .tab_navigates(true)
+                .show(ctx, @src());
+            const value = if (row.reset)
+                null
+            else if (slider_value) |sv|
+                sv
+            else if (picked.changed and chosen_idx < steps.len)
+                steps[chosen_idx]
+            else
+                return null;
+            if (value == tokens) return null;
+            return .{ .chosen = .{ .context = .{ .limit = limit, .value = value } } };
+        }
         var chosen_idx: u32 = selected orelse std.math.maxInt(u32);
         const picked = try titan.components.Select.new(&chosen_idx, labels)
             .tag(key)
@@ -1688,6 +1879,370 @@ pub const Window = struct {
             return null;
         if (value == tokens) return null;
         return .{ .chosen = .{ .context = .{ .limit = limit, .value = value } } };
+    }
+
+    fn write_scope(window: *const Window) wire.WriteScope {
+        return switch (window.scope) {
+            .global => .global,
+            .project => .project,
+            .session => .session,
+        };
+    }
+
+    fn entry_is_override(entry: *const Entry, scope: SettingsScope) bool {
+        return switch (scope) {
+            .project => entry.layer == .project or entry.layer == .project_shared,
+            .session => entry.layer == .session,
+            .global => if (entry.layer) |layer| layer == .global else entry.dirty(),
+        };
+    }
+
+    fn reset_scope_for(window: *const Window, entry: *const Entry) wire.WriteScope {
+        return switch (window.scope) {
+            .project => if (entry_is_override(entry, .project)) .project else reset_scope(entry),
+            .session => if (entry_is_override(entry, .session)) .session else reset_scope(entry),
+            .global => if (entry.layer == .global) .global else reset_scope(entry),
+        };
+    }
+
+    fn apply_action_scope(window: *const Window, palette: *Palette, action: Action) void {
+        const chosen = switch (action) {
+            .chosen => |c| c,
+            else => return,
+        };
+        const preferred = window.write_scope();
+        switch (chosen) {
+            .toggle => |t| if (t.entry < palette.schema.len) {
+                const e = &palette.schema.entries[t.entry];
+                e.scope = e.write_scope_for(preferred);
+            },
+            .number => |n| if (n.entry < palette.schema.len) {
+                const e = &palette.schema.entries[n.entry];
+                e.scope = e.write_scope_for(preferred);
+            },
+            .text => |idx| if (idx < palette.schema.len) {
+                const e = &palette.schema.entries[idx];
+                e.scope = e.write_scope_for(preferred);
+            },
+            .setting => |s| {
+                if (s.setting < status_file.SETTINGS.len) {
+                    const key = status_file.SETTINGS[s.setting].key;
+                    if (palette.schema.find(key)) |idx| {
+                        const e = &palette.schema.entries[idx];
+                        e.scope = e.write_scope_for(preferred);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn count_overrides(palette: *const Palette, scope: SettingsScope, main_session: bool) usize {
+        if (!main_session) return 0;
+        var total: usize = 0;
+        for (palette.schema.slice()) |entry| {
+            if (entry_is_override(&entry, scope)) total += 1;
+        }
+        return total;
+    }
+    fn project_basename(project_root: []const u8) []const u8 {
+        if (project_root.len == 0) return "Workspace";
+        const trimmed = std.mem.trimEnd(u8, project_root, "/\\");
+        if (trimmed.len == 0) return "Workspace";
+        if (std.mem.findScalarLast(u8, trimmed, '/')) |idx| {
+            if (idx + 1 < trimmed.len) return trimmed[idx + 1 ..];
+        }
+        return trimmed;
+    }
+
+    fn draw_scope_badge(ctx: *Context, is_override: bool, label_text: []const u8) Error!void {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        var b_tree = elements.open(ctx);
+        const b = try b_tree.begin_free(ctx, div().at(@src())
+            .px(.xs).rounded(.inner).border_1()
+            .fill_override(if (is_override) tokens.badge_accent_bg else tokens.badge_neutral_bg)
+            .border_rgba(
+            if (is_override) tokens.badge_accent_border else tokens.badge_neutral_border,
+        ));
+        defer b.end(ctx);
+        _ = try titan.label(ctx, @src(), label_text, .{
+            .role = .small,
+            .ink_override = if (is_override) tokens.badge_accent_fg else tokens.badge_neutral_fg,
+            .wrap = .none,
+        });
+    }
+
+    fn draw_scope_bar(
+        window: *Window,
+        ctx: *Context,
+        palette: *const Palette,
+        project_root: []const u8,
+        main_session: bool,
+    ) Error!void {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        const overrides = count_overrides(palette, window.scope, main_session);
+        var bar_tree = elements.open(ctx);
+        const bar = try bar_tree.begin_free(ctx, div().at(@src())
+            .tag("settings_scope_bar").flex_row().w(.grow).items_center()
+            .px(.md).py(.xs).gap(.sm).border_1().border_sides(.{ .bottom = true })
+            .fill_override(tokens.surface_2).border_rgba(tokens.border_soft));
+        defer bar.end(ctx);
+
+        // Scope pills switcher (Global -> Project -> Session)
+        {
+            var pills_tree = elements.open(ctx);
+            const pills = try pills_tree.begin_free(ctx, div().at(@src())
+                .tag("settings_scope_pills").flex_row().items_center().p(.xs).gap(.xs)
+                .rounded(.field).border_1()
+                .fill_override(tokens.canvas).border_rgba(tokens.border_soft));
+            defer pills.end(ctx);
+
+            var proj_buf: [48]u8 = undefined;
+            const proj_lbl = std.mem.print(&proj_buf, "Project: {s}", .{
+                project_basename(project_root),
+            }) catch "Project";
+
+            const scopes = [_]struct {
+                scope: SettingsScope,
+                tag: []const u8,
+                label: []const u8,
+            }{
+                .{ .scope = .global, .tag = "settings_scope_global", .label = "Global ~/.ymir" },
+                .{ .scope = .project, .tag = "settings_scope_project", .label = proj_lbl },
+                .{ .scope = .session, .tag = "settings_scope_session", .label = "Session" },
+            };
+
+            for (scopes, 0..) |item, idx| {
+                const active = window.scope == item.scope;
+                const pill_id = try ctx.make_id(@src(), .{ .number = idx });
+                const hit = try titan.element.interact(ctx, @src(), pill_id, .{ .tab = null });
+                const bg = if (active)
+                    tokens.raised
+                else if (hit.hovered)
+                    tokens.hover
+                else
+                    tokens.canvas;
+                {
+                    var p_tree = elements.open(ctx);
+                    const p = try p_tree.begin_free(ctx, div().at(@src()).with_id(pill_id)
+                        .hit(hit).tag(item.tag).semantic(.button).accessible_label(item.label)
+                        .px(.sm).py(.xs).rounded(.inner)
+                        .fill_override(bg));
+                    defer p.end(ctx);
+                    _ = try titan.label(ctx, @src(), item.label, .{
+                        .role = .small,
+                        .ink_override = if (active) tokens.strong else tokens.muted,
+                        .wrap = .none,
+                    });
+                }
+                if (hit.fired()) {
+                    window.scope = item.scope;
+                    ctx.refresh(@src());
+                }
+            }
+        }
+
+        try titan.spacer(ctx, @src(), .none);
+
+        var badge_buf: [32]u8 = undefined;
+        const badge_txt = if (overrides > 0)
+            std.mem.print(&badge_buf, "{d} override{s}", .{
+                overrides,
+                if (overrides == 1) "" else "s",
+            }) catch "Overrides"
+        else
+            "Inherited";
+        try draw_scope_badge(ctx, overrides > 0, badge_txt);
+    }
+
+    fn draw_project_scope_banner(
+        window: *Window,
+        ctx: *Context,
+        palette: *const Palette,
+        project_root: []const u8,
+        main_session: bool,
+    ) Error!void {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        const overrides = count_overrides(palette, .project, main_session);
+        var card_tree = elements.open(ctx);
+        const card = try card_tree.begin_free(ctx, div().at(@src())
+            .tag("settings_project_scope_card").flex_row().w(.grow).items_center()
+            .p(.sm).gap(.sm).rounded(.card).border_1()
+            .fill_override(tokens.surface_2).border_rgba(tokens.border_soft));
+        defer card.end(ctx);
+
+        {
+            var t_tree = elements.open(ctx);
+            const t = try t_tree.begin_free(ctx, div().at(@src()).flex_col().w(.grow));
+            defer t.end(ctx);
+            var title_buf: [64]u8 = undefined;
+            const title = std.mem.print(&title_buf, "Project Scope · {s}", .{
+                project_basename(project_root),
+            }) catch "Project Scope";
+            _ = try titan.label(ctx, @src(), title, .{
+                .role = .small,
+                .ink_override = tokens.strong,
+            });
+            const desc = "Overrides stored in .ymir/settings.zon win over Global defaults. " ++
+                "Click ↺ on any row to reset to inherited.";
+            _ = try titan.label(ctx, @src(), desc, .{
+                .role = .small,
+                .ink_override = tokens.muted,
+            });
+        }
+
+        if (overrides > 0) {
+            if (try titan.Button.draw(ctx, @src(), "↺ Reset overrides", .{
+                .tag = "settings_scope_reset",
+                .variant = .subtle,
+                .size = .compact,
+                .role = .small,
+            })) {
+                window.confirm_project_reset = true;
+                ctx.refresh(@src());
+            }
+        }
+    }
+    fn draw_session_overrides_card(
+        window: *Window,
+        ctx: *Context,
+        palette: *const Palette,
+        status: *const Status,
+        auto_skills_count: usize,
+        main_session: bool,
+    ) Error!?Action {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        var chosen: ?Action = null;
+        const model_val = if (palette.schema.find("model")) |r|
+            palette.schema.entries[r].value() orelse "Default"
+        else
+            "Default";
+        const thinking_val = if (palette.schema.find("thinking")) |r|
+            palette.schema.entries[r].value() orelse "adaptive"
+        else
+            "adaptive";
+        const mode_val = if (palette.schema.find("mode")) |r|
+            palette.schema.entries[r].value() orelse "default"
+        else if (status.current[status_file.MODE_SETTING]) |m_idx|
+            status_file.SETTINGS[status_file.MODE_SETTING].values[m_idx]
+        else
+            "default";
+
+        var card_tree = elements.open(ctx);
+        const card = try card_tree.begin_free(ctx, div().at(@src())
+            .tag("settings_session_overrides_card").flex_col().w(.grow).p(.md).gap(.xs)
+            .rounded(.card).border_1()
+            .fill_override(tokens.surface_2).border_rgba(tokens.border_soft));
+        defer card.end(ctx);
+
+        _ = try titan.label(ctx, @src(), "Session Overrides", .{
+            .role = .small,
+            .ink_override = tokens.strong,
+        });
+        _ = try titan.label(ctx, @src(), "Temporary overrides for this chat thread only. " ++
+            "Project credential isolation cannot be bypassed by a session.", .{
+            .role = .small,
+            .ink_override = tokens.muted,
+        });
+
+        // Row 1: Active Model & Reasoning
+        {
+            var r1_tree = elements.open(ctx);
+            const r1 = try r1_tree.begin_free(ctx, div().at(@src())
+                .flex_row().w(.grow).items_center().py(.xs).gap(.sm)
+                .border_1().border_sides(.{ .top = true }).border_rgba(tokens.border_soft));
+            defer r1.end(ctx);
+            var mv_buf: [96]u8 = undefined;
+            const mv = std.mem.print(
+                &mv_buf,
+                "Model & Reasoning: {s} · {s}",
+                .{ model_val, thinking_val },
+            ) catch model_val;
+            _ = try titan.label(ctx, @src(), mv, .{ .role = .small, .ink_override = tokens.text });
+            try titan.spacer(ctx, @src(), .none);
+            const model_row = palette.schema.find("model");
+            const thinking_row = palette.schema.find("thinking");
+            const model_sess = if (model_row) |r|
+                entry_is_override(&palette.schema.entries[r], .session)
+            else
+                false;
+            const thinking_sess = if (thinking_row) |r|
+                entry_is_override(&palette.schema.entries[r], .session)
+            else
+                false;
+            const mr_override = model_sess or thinking_sess;
+            try draw_scope_badge(ctx, mr_override, if (mr_override) "Override" else "Inherited");
+            if (main_session and mr_override) {
+                const reset_row = if (model_sess) model_row.? else thinking_row.?;
+                if (try titan.Button.draw(ctx, @src(), "↺", .{
+                    .tag = "settings_session_reset_model",
+                    .variant = .subtle,
+                    .size = .compact,
+                    .role = .small,
+                })) {
+                    chosen = .{ .chosen = .{
+                        .reset = .{ .entry = reset_row, .scope = .session },
+                    } };
+                }
+            }
+        }
+
+        // Row 2: Execution Policy
+        {
+            var r2_tree = elements.open(ctx);
+            const r2 = try r2_tree.begin_free(ctx, div().at(@src())
+                .flex_row().w(.grow).items_center().py(.xs).gap(.sm)
+                .border_1().border_sides(.{ .top = true }).border_rgba(tokens.border_soft));
+            defer r2.end(ctx);
+            var pm_buf: [64]u8 = undefined;
+            const pm = std.mem.print(&pm_buf, "Execution Policy: {s}", .{mode_val}) catch mode_val;
+            _ = try titan.label(ctx, @src(), pm, .{ .role = .small, .ink_override = tokens.text });
+            try titan.spacer(ctx, @src(), .none);
+            const mode_row = palette.schema.find("mode");
+            const mode_sess = if (mode_row) |r|
+                entry_is_override(&palette.schema.entries[r], .session)
+            else
+                false;
+            try draw_scope_badge(ctx, mode_sess, if (mode_sess) "Override" else "Inherited");
+            if (main_session and mode_sess) {
+                if (try titan.Button.draw(ctx, @src(), "↺", .{
+                    .tag = "settings_session_reset_mode",
+                    .variant = .subtle,
+                    .size = .compact,
+                    .role = .small,
+                })) {
+                    chosen = .{ .chosen = .{
+                        .reset = .{ .entry = mode_row.?, .scope = .session },
+                    } };
+                }
+            }
+        }
+        // Row 3: Active Skills
+        {
+            var r3_tree = elements.open(ctx);
+            const r3 = try r3_tree.begin_free(ctx, div().at(@src())
+                .flex_row().w(.grow).items_center().py(.xs).gap(.sm)
+                .border_1().border_sides(.{ .top = true }).border_rgba(tokens.border_soft));
+            defer r3.end(ctx);
+            var sk_buf: [48]u8 = undefined;
+            const sk = std.mem.print(
+                &sk_buf,
+                "Active Session Skills ({d})",
+                .{auto_skills_count},
+            ) catch "Active Session Skills";
+            _ = try titan.label(ctx, @src(), sk, .{ .role = .small, .ink_override = tokens.text });
+            try titan.spacer(ctx, @src(), .none);
+            if (try titan.Button.draw(ctx, @src(), "Manage Skills…", .{
+                .tag = "settings_session_manage_skills",
+                .variant = .subtle,
+                .size = .compact,
+                .role = .small,
+            })) {
+                window.schema_page = .skills;
+                ctx.refresh(@src());
+            }
+        }
+        return chosen;
     }
 
     /// The sections and rows of the schema on `page`, or a line that says there are none.
@@ -1781,11 +2336,13 @@ pub const Window = struct {
         const field = palette.catalog.field_of(row);
         if (field == .model) return window.model_rows(ctx, palette, row, anchored, models);
         const lit = window.anchor_lit(ctx, anchored);
+        const is_override = entry_is_override(entry, window.scope);
+        const row_dirty = if (window.scope == .global) entry.dirty() else is_override;
         const line = try SettingsRow.new(palette.catalog.title(&palette.schema, .{ .row = row }))
             .key(.{ .number = row })
             .tag("settings_row")
             .description(field.description())
-            .dirty(entry.dirty())
+            .dirty(row_dirty)
             .lit(lit)
             .title_tag(if (anchored) "settings_anchor" else "")
             // The thinking select is wide: a narrow window puts it below the title, as
@@ -1794,13 +2351,22 @@ pub const Window = struct {
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
         if (anchored) window.anchor_id = line.id;
+        if (ctx.metrics.unit == .pixel and (window.scope != .global or is_override)) {
+            const dirty_lbl = if (is_override) "Override" else "Inherited";
+            try draw_scope_badge(ctx, is_override, dirty_lbl);
+        }
         const picked = switch (field) {
-            .model, .fallback => try window.model_select(ctx, palette, row, .{}),
+            .model, .fallback => try window.model_select(ctx, palette, row, .{
+                .scope = entry.write_scope_for(window.write_scope()),
+            }),
             .thinking => try window.thinking_choice(ctx, entry, row),
             else => try window.value_control(ctx, palette, status, row),
         };
         if (line.reset) {
-            return .{ .chosen = .{ .reset = .{ .entry = row, .scope = reset_scope(entry) } } };
+            return .{ .chosen = .{ .reset = .{
+                .entry = row,
+                .scope = window.reset_scope_for(entry),
+            } } };
         }
         return picked;
     }
@@ -1891,6 +2457,7 @@ pub const Window = struct {
                 if (!try value_field(ctx, key, name, value)) return null;
                 ctx.focus = .none;
                 ctx.refresh(@src());
+                entry.scope = entry.write_scope_for(window.write_scope());
                 return palette.edit_field(row, status);
             },
         }
@@ -2051,14 +2618,14 @@ pub const Window = struct {
     /// A select of the session's models ("NAME · provider"), with an item first that resets
     /// the key. A pick writes at once.
     fn model_select(
-        _: *Window,
+        window: *Window,
         ctx: *Context,
         palette: *const Palette,
         row: u8,
         options: ModelOptions,
     ) Error!?Action {
         const entry = &palette.schema.entries[row];
-        const scope = options.scope orelse entry.scope;
+        const scope = options.scope orelse entry.write_scope_for(window.write_scope());
         var bytes: [MODELS_MAX * MODEL_LABEL_BYTES_MAX]u8 = undefined;
         var labels: [MODELS_MAX + 2][]const u8 = undefined;
         var models: [MODELS_MAX + 2]?u32 = undefined;
@@ -2156,6 +2723,7 @@ const LocalDiffs = struct {
     notify: bool = false,
     notify_attention_only: bool = false,
     ask: bool = false,
+    utility_surface: bool = false,
     chat_width: bool = false,
     rail_hidden: bool = false,
     ui_scale: bool = false,
@@ -2201,6 +2769,7 @@ const LocalDiffs = struct {
         "When the agent needs you or is done",
         "Only when attention is needed",
         "Questions",
+        "Settings, Usage & Profiler surface",
         "Layout",
         "Turn outline",
         "UI scale",
@@ -2250,6 +2819,7 @@ const LocalDiffs = struct {
             diffs.notify,
             diffs.notify_attention_only,
             diffs.ask,
+            diffs.utility_surface,
             diffs.chat_width,
             diffs.rail_hidden,
             diffs.ui_scale,
@@ -2318,6 +2888,25 @@ fn restore_text(
         if (count > 0) try writer.writeAll(", ");
         try writer.writeAll(label);
         count += 1;
+    }
+    try writer.writeAll("?");
+}
+
+fn project_reset_text(
+    writer: *std.Io.Writer,
+    palette: *const Palette,
+    main_session: bool,
+) std.Io.Writer.Error!void {
+    try writer.writeAll("Reset project overrides for: ");
+    var count: u32 = 0;
+    if (main_session) {
+        for (palette.schema.slice(), 0..) |*entry, row| {
+            if (!Window.entry_is_override(entry, .project)) continue;
+            const item: Location = .{ .row = @intCast(row) };
+            if (count > 0) try writer.writeAll(", ");
+            try writer.writeAll(palette.catalog.title(&palette.schema, item));
+            count += 1;
+        }
     }
     try writer.writeAll("?");
 }

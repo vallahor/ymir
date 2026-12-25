@@ -1605,19 +1605,253 @@ test "settings fonts: the size rows explain what they change" {
     s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
     s.app.settings_window.open_page(.appearance);
     try s.settle();
-    try testing.expect(try s.shows_wrapped("Text size in the sidebar, the chat and the menus, " ++
-        "in points. Interface size scales everything at once"));
-    const note = "Text size of code blocks, diffs and file views, in points";
+    const ui_note = "Text size in the sidebar, the chat and the menus, " ++
+        "in points. Interface size scales everything at once";
+    const code_note = "Text size of code blocks, diffs and file views, in points";
     const rows = try s.rect("settings_rows");
     for (0..NAV_WHEELS_MAX) |_| {
-        if (try s.shows_wrapped(note)) break;
+        if (try s.shows_wrapped(ui_note)) break;
         try s.renderer.push(.{ .wheel = .{
             .position = rows.center(),
             .delta = .{ .x = 0, .y = 1 },
         } });
         try s.settle();
     }
-    try testing.expect(try s.shows_wrapped(note));
+    try testing.expect(try s.shows_wrapped(ui_note));
+    for (0..NAV_WHEELS_MAX) |_| {
+        if (try s.shows_wrapped(code_note)) break;
+        try s.renderer.push(.{ .wheel = .{
+            .position = rows.center(),
+            .delta = .{ .x = 0, .y = 1 },
+        } });
+        try s.settle();
+    }
+    try testing.expect(try s.shows_wrapped(code_note));
+}
+
+test "settings status bar: visual customizer presets, zones, and advanced template" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1400 }, 1);
+    s.app.settings_window.open_page(.status_bar);
+    try s.settle();
+    try testing.expect(s.has("sfmt_preview_stage"));
+    try testing.expect(s.has("sfmt_preview_composer"));
+    try testing.expect(s.has("sfmt_zone_left"));
+    try testing.expect(s.has("sfmt_zone_center"));
+    try testing.expect(s.has("sfmt_zone_right"));
+    try testing.expect(s.has("sfmt_palette"));
+    try testing.expect(!s.has("settings_status_format"));
+
+    // Preset pill updates format bidirectionally
+    try s.click("sfmt_preset_compact");
+    try testing.expectEqualStrings(
+        "{ctx%} · {cost} {fill} {more} {fill} {usage:5h}",
+        s.app.status_format.value(),
+    );
+
+    // Expand collapsible Advanced · Format Template
+    try s.click("sfmt_adv_toggle");
+    try testing.expect(s.has("settings_status_format"));
+    try testing.expect(s.shows("\"Fields\""));
+    try testing.expect(try s.shows_wrapped("Empty = inherit: a project's format wins over a " ++
+        "model's, which wins over the default."));
+}
+
+test "settings scoped: Global -> Project -> Session switcher and appearance theme presets" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1000 }, 1);
+    s.app.settings_window.open_page(.general);
+    try s.settle();
+    try testing.expect(s.has("settings_scope_bar"));
+    try testing.expect(s.has("set_utility_surface"));
+
+    try s.click("settings_scope_project");
+    try testing.expectEqual(.project, s.app.settings_window.scope);
+    try testing.expect(s.has("settings_project_scope_card"));
+
+    try s.click("settings_scope_session");
+    try testing.expectEqual(.session, s.app.settings_window.scope);
+    try testing.expect(s.has("settings_session_overrides_card"));
+
+    try s.click("settings_scope_global");
+    try testing.expectEqual(.global, s.app.settings_window.scope);
+
+    s.app.settings_window.open_page(.appearance);
+    try s.settle();
+    try testing.expect(s.has("theme_preset_grid"));
+    try s.click("theme_preset_nord");
+    try testing.expectEqual(.nord, s.app.window_themes.selected.get(.interface).preset);
+}
+
+test "settings scoped: project reset, scoped writes, and utility_surface restore" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1000 }, 1);
+    try s.app.palette.fill(gpa, .{}, .{}, &.{
+        .{
+            .key = "auto_download",
+            .type = .boolean,
+            .scopes = &.{ .global, .project, .session },
+            .default = .{ .bool = false },
+        },
+        .{
+            .key = "mode",
+            .type = .string,
+            .scopes = &.{ .global, .project, .session },
+            .default = .{ .string = "default" },
+        },
+    });
+    s.app.palette.schema.take_layer("mode", .{ .string = "plan" }, .project);
+    s.app.settings_window.open_page(.general);
+    try s.settle();
+
+    // 1. utility_surface is tracked by LocalDiffs and restored by General Restore defaults
+    s.app.client_settings.utility_surface = .tab;
+    try s.settle();
+    try s.click("settings_restore");
+    try testing.expect(s.has("settings_confirm"));
+    try testing.expect(s.shows("Settings, Usage & Profiler surface"));
+    try s.click("restore_ok");
+    try testing.expectEqual(.modal, s.app.client_settings.utility_surface);
+
+    // 2. Project Scope banner resets cross-page project-layer overrides on a clean page
+    try s.click("settings_scope_project");
+    try testing.expect(s.has("settings_scope_reset"));
+    try s.click("settings_scope_reset");
+    // Must stay open on the next frame (never wiped by page-dirty check)
+    try s.settle();
+    try testing.expect(s.has("settings_project_confirm"));
+    try testing.expect(s.has("project_reset_ok"));
+    try s.click("project_reset_ok");
+    const proj_reset = try s.take_write();
+    try testing.expectEqualStrings("mode", proj_reset.key);
+    try testing.expectEqual(.project, proj_reset.scope);
+    try testing.expect(proj_reset.value == .null);
+
+    // 3. Writes route through the active window.scope when allowed by the schema
+    try s.nav("advanced");
+    try s.settle();
+    try s.scroll_to("auto_download");
+    try s.click("auto_download");
+    const proj_toggle = try s.take_write();
+    try testing.expectEqualStrings("auto_download", proj_toggle.key);
+    try testing.expectEqual(.project, proj_toggle.scope);
+    try testing.expect(proj_toggle.value.bool);
+
+    // 4. Session overrides card inspects entry.layer == .session with 1-click reset
+    s.app.palette.schema.take_layer("mode", .{ .string = "plan" }, .project);
+    try s.click("settings_scope_session");
+    try testing.expect(!s.has("settings_session_reset_mode"));
+    s.app.palette.schema.take_layer("mode", .{ .string = "ask" }, .session);
+    try s.settle();
+    try testing.expect(s.has("settings_session_reset_mode"));
+    try s.scroll_to("settings_session_reset_mode");
+    try s.click("settings_session_reset_mode");
+    const sess_reset = try s.take_write();
+    try testing.expectEqualStrings("mode", sess_reset.key);
+    try testing.expectEqual(.session, sess_reset.scope);
+    try testing.expect(sess_reset.value == .null);
+}
+
+test "settings scoped: default scopes restore while open and number/text edits use active scope" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1000 }, 1);
+    try s.app.palette.fill(gpa, .{}, .{}, &.{
+        .{
+            .key = "auto_download",
+            .type = .boolean,
+            .scopes = &.{ .global, .project, .session },
+            .default = .{ .bool = false },
+        },
+        .{
+            .key = "max_steps",
+            .type = .integer,
+            .scopes = &.{ .global, .project, .session },
+            .default = .{ .integer = 10 },
+        },
+        .{
+            .key = "custom_note",
+            .type = .string,
+            .scopes = &.{ .global, .project, .session },
+            .default = .{ .string = "hi" },
+        },
+    });
+    s.app.settings_window.open_page(.advanced);
+    try s.settle();
+
+    // Pop Settings into a Center Tab and select Project scope
+    try s.click("settings_pop_out");
+    try testing.expect(s.app.settings_window.popped);
+    try s.click("settings_scope_project");
+
+    // 1. Toggle writes with .project; next frame restores default_scope while Settings stays open
+    const toggle_idx = s.app.palette.schema.find("auto_download").?;
+    const toggle_default = s.app.palette.schema.entries[toggle_idx].default_scope;
+    try testing.expectEqual(.session, toggle_default);
+    try s.scroll_to("auto_download");
+    try s.click("auto_download");
+    const toggle_write = try s.take_write();
+    try testing.expectEqualStrings("auto_download", toggle_write.key);
+    try testing.expectEqual(.project, toggle_write.scope);
+
+    // Next frame with Settings still open/popped restores default_scope (no palette/composer leak)
+    try s.settle();
+    try testing.expectEqual(toggle_default, s.app.palette.schema.entries[toggle_idx].scope);
+    const external_write = s.app.palette.write_of(.{
+        .toggle = .{ .entry = toggle_idx, .on = false },
+    }).?;
+    try testing.expectEqual(toggle_default, external_write.scope);
+
+    // 2. Number row (.number) edits route through the active Project scope via palette.edit_field
+    const num_idx = s.app.palette.schema.find("max_steps").?;
+    const num_default = s.app.palette.schema.entries[num_idx].default_scope;
+    try s.scroll_to("max_steps");
+    try s.click("max_steps");
+    try testing.expect(s.app.palette.shown);
+    try testing.expectEqual(.project, s.app.palette.schema.entries[num_idx].scope);
+    try s.settle();
+    // Scope stays .project while the field editor popup is open
+    try testing.expectEqual(.project, s.app.palette.schema.entries[num_idx].scope);
+    s.app.palette.filter_len = 0;
+    try s.renderer.write_text("42");
+    try s.settle();
+    try s.renderer.press_key(.enter, .{});
+    _ = try titan.renderer.run_frame(s.ctx, &s.renderer, &s.app);
+    const num_write = try s.take_write();
+    try testing.expectEqualStrings("max_steps", num_write.key);
+    try testing.expectEqual(@as(i64, 42), num_write.value.integer);
+    try testing.expectEqual(.project, num_write.scope);
+    // After the editor closes, default scope is restored on the next frame
+    try s.settle();
+    try testing.expect(!s.app.palette.shown);
+    try testing.expectEqual(num_default, s.app.palette.schema.entries[num_idx].scope);
+
+    // 3. Text row (.text) edits route through the active Global scope via palette.edit_field
+    try s.click("settings_scope_global");
+    const text_idx = s.app.palette.schema.find("custom_note").?;
+    const text_default = s.app.palette.schema.entries[text_idx].default_scope;
+    try s.scroll_to("custom_note");
+    try s.click("custom_note");
+    try testing.expect(s.app.palette.shown);
+    try testing.expectEqual(.global, s.app.palette.schema.entries[text_idx].scope);
+    s.app.palette.filter_len = 0;
+    try s.renderer.write_text("global-val");
+    try s.settle();
+    try s.renderer.press_key(.enter, .{});
+    _ = try titan.renderer.run_frame(s.ctx, &s.renderer, &s.app);
+    const text_write = try s.take_write();
+    try testing.expectEqualStrings("custom_note", text_write.key);
+    try testing.expectEqualStrings("global-val", text_write.value.string);
+    try testing.expectEqual(.global, text_write.scope);
+    try s.settle();
+    try testing.expectEqual(text_default, s.app.palette.schema.entries[text_idx].scope);
 }
 
 // reference: src/gui/app_statusrow.odin:527-556 (settings_status_row), :584 (sfmt_inherit);
@@ -1626,12 +1860,12 @@ test "settings status bar: the format note, fields list and inherit note" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
-    // The zone rows are above the note: the whole page needs a tall window.
     s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1400 }, 1);
+    s.app.status_format.adv_open = true;
     s.app.settings_window.open_page(.status_bar);
     try s.settle();
     try testing.expect(try s.shows_wrapped("What the line above the composer shows. {field} " ++
-        "shows a piece (click one below to insert it at the caret); {fill} takes the free " ++
+        "shows a piece (click one above to insert it at the caret); {fill} takes the free " ++
         "width, so what follows goes right (several fills share it, {fill:2} takes twice as " ++
         "much; | is short for {fill}). A field with nothing to show disappears with one · " ++
         "next to it. \\| and \\{ write the characters themselves. Other text is shown as typed."));
@@ -1654,16 +1888,14 @@ test "GUI status format: End and typing keep the field on one line" {
     var screen: Screen = undefined;
     try screen.init();
     defer screen.deinit();
-    screen.renderer.frame_metrics = .pixels(.{ .width = 800, .height = 800 }, 1);
+    screen.renderer.frame_metrics = .pixels(.{ .width = 1000, .height = 1200 }, 1);
+    screen.app.status_format.adv_open = true;
     screen.app.settings_window.open_page(.status_bar);
     try screen.settle();
     const field = try screen.rect("settings_status_format");
-    const rows = try screen.rect("settings_rows");
-    const label = try screen.text_rect("Default", rows);
-    const click_at: titan.metrics.Point = .{ .x = 500, .y = label.center().y };
+    const click_at: titan.metrics.Point = field.center();
     const prefix = @import("../../layouts/status/status_format.zig").DEFAULT;
     try testing.expect(screen.shows(prefix));
-    try testing.expect(field.contains(click_at));
     try screen.renderer.click(click_at);
     try screen.settle();
     try screen.press(.end);
@@ -3030,6 +3262,16 @@ test "settings theme color editor: rows, live pick, save custom theme, and reset
 
     // Open the editor: rows draw for theme tokens with swatch and hex.
     try s.click("theme_customize");
+    const rows = try s.rect("settings_rows");
+    for (0..8) |_| {
+        const box = try s.rect("theme_color_surface");
+        if (box.y + box.height + 24 < rows.y + rows.height) break;
+        try s.renderer.push(.{ .wheel = .{
+            .position = rows.center(),
+            .delta = .{ .x = 0, .y = 1 },
+        } });
+        try s.settle();
+    }
     try testing.expect(s.has("theme_color_canvas"));
     try testing.expect(s.has("theme_color_surface"));
     try testing.expect(s.has("theme_color_text"));
@@ -3517,16 +3759,39 @@ test "settings window: the zones keep a custom status format until Convert or Re
     s.app.status_format.restore(CUSTOM_FORMAT);
     s.app.settings_window.open_page(.status_bar);
     try s.settle();
-    try expect_lock_fits(&s);
-    try expect_zones_locked(&s);
+    try testing.expect(s.has("sfmt_custom_banner"));
+    try testing.expect(s.shows("Custom format: zones drop parts of it"));
+    const banner = try s.rect("sfmt_custom_banner");
+    const note = try s.rect("status_zones_note");
+    const convert = try s.rect("status_zones_convert");
+    const reset = try s.rect("status_zones_reset");
+    try testing.expect(note.x + note.width <= convert.x);
+    try testing.expectEqual(convert.y, reset.y);
+    try testing.expect(convert.x + convert.width <= reset.x);
+    try testing.expect(reset.x + reset.width <= banner.x + banner.width);
+
+    // Zone pills, separator toggle, and Widget Palette stay locked on custom formats.
+    for ([_][]const u8{
+        "sfmt_pal_model",
+        "sfmt_pal_branch",
+        "sfmt_pal_context",
+        "sfmt_sep_toggle",
+        "sfmt_rm_left_0",
+        "sfmt_right_left_0",
+    }) |tag| {
+        if (s.has(tag)) try s.click(tag);
+        try testing.expectEqualStrings(CUSTOM_FORMAT, s.app.status_format.value());
+    }
+
     try s.click("status_zones_convert");
     try testing.expectEqualStrings(CONVERTED_FORMAT, s.app.status_format.value());
+    try testing.expect(!s.has("status_zones_convert"));
 
     s.app.status_format.restore(CUSTOM_FORMAT);
     try s.settle();
     try s.click("status_zones_reset");
     try testing.expectEqualStrings("", s.app.status_format.value());
-    try s.click("status_zone_model_right");
+    try s.click("sfmt_pal_model");
     try testing.expect(s.app.status_format.value().len > 0);
 }
 

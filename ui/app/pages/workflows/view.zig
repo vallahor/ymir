@@ -4,6 +4,7 @@ const titan = @import("titan");
 const ymir_client = @import("ymir_client");
 const page_tabs = @import("../settings/page_tabs.zig");
 const Studio = @import("Studio.zig");
+const board_view = @import("board_view.zig");
 
 const wire = ymir_client.wire;
 const elements = titan.elements;
@@ -87,9 +88,29 @@ pub fn draw(
         });
     }
     const narrow = size.width < ctx.metrics.px(NARROW_WIDTH, NARROW_CELLS);
+    const show_sidebar = ctx.metrics.unit == .pixel and !narrow;
+    var shell_tree = elements.open(ctx);
+    const shell = try shell_tree.begin_free(ctx, div().at(@src())
+        .flex_row().w(.grow).h(.grow).min_w(0).min_h(0).gap(.sm));
+    defer shell.end(ctx);
+
+    if (show_sidebar) {
+        try board_view.draw_sidebar(studio, ctx, gpa);
+    }
+
+    var main_tree = elements.open(ctx);
+    const main = try main_tree.begin_free(ctx, div().at(@src())
+        .flex_col().w(.grow).h(.grow).min_w(0).min_h(0).gap(.sm));
+    defer main.end(ctx);
+
+    if (studio.visual.create_open) {
+        try board_view.draw_create_panel(studio, ctx, gpa);
+        return;
+    }
+
     switch (studio.tab) {
         .catalog => try draw_catalog(studio, ctx, gpa),
-        .builder => try draw_builder(studio, ctx, size, narrow),
+        .builder => try draw_builder(studio, ctx, gpa, size, narrow),
         .runs => try draw_runs(studio, ctx, now_ms, narrow),
     }
 }
@@ -449,6 +470,7 @@ fn source_lines(ctx: *const Context, pane_id: titan.Id) ?u16 {
 fn draw_builder(
     studio: *Studio,
     ctx: *Context,
+    gpa: Allocator,
     size: titan.metrics.Size,
     narrow: bool,
 ) Error!void {
@@ -457,19 +479,60 @@ fn draw_builder(
         if (studio.busy(.open)) {
             return components.LoadingRow.show(ctx, @src(), "Reading the workflow…", .{});
         }
-        return small(ctx, @src(), "Press Edit on a workflow of the catalog to open it here.");
+        try small(
+            ctx,
+            @src(),
+            "Press Edit on a workflow of the catalog to open it here, or create a new .zon.",
+        );
+        if (try titan.Button.draw(ctx, @src(), "+ New Workflow", .{
+            .tag = "workflows_empty_new",
+            .variant = .primary,
+        })) {
+            studio.visual.open_create();
+            ctx.refresh(@src());
+        }
+        return;
     }
     try draw_builder_bar(studio, ctx);
+    const pixel_zon = ctx.metrics.unit == .pixel and builder.format == .zon;
+    if (pixel_zon) {
+        try board_view.draw_board_toolbar(studio, ctx, gpa);
+    }
+    const split_mode = if (pixel_zon) studio.visual.split_mode else .code;
     const box = try body(ctx, @src(), narrow);
     defer box.end(ctx);
-    {
+
+    // Left / Visual Lanes + Nodes Board + Stage Inspector (in Graph or Split mode)
+    if (pixel_zon and split_mode != .code) {
+        var left_tree = elements.open(ctx);
+        const left = try left_tree.begin_free(ctx, div().at(@src())
+            .flex_col().w(.grow).h(.grow).min_w(0).min_h(0).gap(.sm));
+        defer left.end(ctx);
+
+        try board_view.draw_visual_board(studio, ctx, gpa);
+        if (studio.visual.stage_count > 0) {
+            try board_view.draw_stage_inspector(studio, ctx, gpa);
+        }
+    }
+
+    var source_changed = false;
+    // Right / Live `.zon` Source Pane (in Split or Code mode)
+    if (!pixel_zon or split_mode != .graph) {
+        const zon_width: titan.element.Sizing = if (pixel_zon and split_mode == .split and !narrow)
+            .{ .fixed = ctx.metrics.px(360, 36) }
+        else
+            .grow;
         const pane_id = try ctx.make_id(@src(), .none);
         const lines = source_lines(ctx, pane_id);
         if (lines == null or !std.meta.eql(builder.drawn_size, size)) ctx.refresh(@src());
         builder.drawn_size = size;
         const pane = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-            .with_id(pane_id).flex_col().w(.grow).h(.grow).min_w(0).min_h(0));
+            .with_id(pane_id).tag("workflows_zon_pane")
+            .flex_col().w(zon_width).h(.grow).min_w(0).min_h(0).gap(.xs));
         defer pane.end(ctx);
+
+        if (pixel_zon) try draw_diagnostics(studio, ctx);
+
         const read_only = builder.read_only() or studio.busy(.open);
         // Cmd+S saves to the place of the file; a bundled one tells where to fork.
         for (ctx.frame_events()) |*event| {
@@ -487,24 +550,33 @@ fn draw_builder(
         if (builder.focus_source) editor = editor.focus(true);
         builder.focus_source = false;
         const typed = try editor.show(ctx, @src());
-        if (studio.validate_due(ctx.now_ms, typed.changed)) |due_ms| ctx.wake_at(due_ms, @src());
+        source_changed = typed.changed;
+        if (typed.changed) {
+            studio.sync_visual_from_source(gpa);
+            ctx.refresh(@src());
+        }
     }
-    const side = try side_column(ctx, @src(), "workflows_check", narrow);
-    defer side.end(ctx);
-    try draw_diagnostics(studio, ctx);
-    const graph = builder.graph() orelse {
-        return small(ctx, @src(), "No graph: the source has no valid stages.");
-    };
-    if (builder.broken != null) {
-        try small(ctx, @src(), "This is the graph of the last valid source.");
-    }
-    for (graph.stages, 0..) |stage, index| {
-        try draw_node(ctx, .{
-            .index = index,
-            .id = stage.id,
-            .kind = stage.kind,
-            .role = stage.role,
-        }, graph.edges);
+    if (studio.validate_due(ctx.now_ms, source_changed)) |due_ms| ctx.wake_at(due_ms, @src());
+
+    // Non-pixel or Lua fallback graph column
+    if (!pixel_zon) {
+        const side = try side_column(ctx, @src(), "workflows_check", narrow);
+        defer side.end(ctx);
+        try draw_diagnostics(studio, ctx);
+        const graph = builder.graph() orelse {
+            return small(ctx, @src(), "No graph: the source has no valid stages.");
+        };
+        if (builder.broken != null) {
+            try small(ctx, @src(), "This is the graph of the last valid source.");
+        }
+        for (graph.stages, 0..) |stage, index| {
+            try draw_node(ctx, .{
+                .index = index,
+                .id = stage.id,
+                .kind = stage.kind,
+                .role = stage.role,
+            }, graph.edges);
+        }
     }
 }
 

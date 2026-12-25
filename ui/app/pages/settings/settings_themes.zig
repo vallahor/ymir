@@ -74,6 +74,7 @@ pub fn draw(
     base: ThemeId,
 ) Error!void {
     try SectionHeader.new("Themes").show(ctx, @src());
+    if (ctx.metrics.unit == .pixel) try draw_preset_cards(ctx, themes, base);
     try row(ctx, themes, .interface);
     try row(ctx, themes, .code);
     {
@@ -135,6 +136,161 @@ pub fn draw(
             .key = .{ .number = @intCast(index) },
             .color = .warning,
         });
+    }
+}
+const PresetCard = struct {
+    id: []const u8,
+    tag: []const u8,
+    name: []const u8,
+    tone: []const u8,
+    selection: WindowThemes.Selection,
+    swatches: [3]Rgba,
+};
+
+const VISUAL_PRESETS = [_]PresetCard{
+    .{
+        .id = "targino",
+        .tag = "theme_preset_targino",
+        .name = "Targino Dark",
+        .tone = "Dark",
+        .selection = .{ .preset = .targino },
+        .swatches = .{ rgb(0x12, 0x11, 0x12), rgb(0x19, 0x13, 0x19), rgb(0xc0, 0x75, 0x85) },
+    },
+    .{
+        .id = "classic",
+        .tag = "theme_preset_classic",
+        .name = "Classic Dark",
+        .tone = "Dark",
+        .selection = .classic,
+        .swatches = .{ rgb(0x06, 0x07, 0x06), rgb(0x0f, 0x15, 0x16), rgb(0x6c, 0xa0, 0xe0) },
+    },
+    .{
+        .id = "light",
+        .tag = "theme_preset_light",
+        .name = "Ymir Light",
+        .tone = "Light",
+        .selection = .{ .preset = .github_light },
+        .swatches = .{ rgb(0xeb, 0xee, 0xe8), rgb(0xf7, 0xf9, 0xf6), rgb(0x2c, 0x6c, 0xb8) },
+    },
+    .{
+        .id = "nord",
+        .tag = "theme_preset_nord",
+        .name = "Nord Dusk",
+        .tone = "Dark",
+        .selection = .{ .preset = .nord },
+        .swatches = .{ rgb(0x13, 0x18, 0x20), rgb(0x18, 0x1f, 0x29), rgb(0x88, 0xc0, 0xd0) },
+    },
+    .{
+        .id = "paper",
+        .tag = "theme_preset_paper",
+        .name = "Warm Paper",
+        .tone = "Light",
+        .selection = .{ .preset = .flexoki_light },
+        .swatches = .{ rgb(0xf6, 0xf4, 0xef), rgb(0xfc, 0xfb, 0xf8), rgb(0xa3, 0x6a, 0x35) },
+    },
+};
+
+fn selection_matches(
+    current: WindowThemes.Selection,
+    target: WindowThemes.Selection,
+    base: ThemeId,
+) bool {
+    if (std.meta.eql(current, target)) return true;
+    return current == .inherit and switch (target) {
+        .preset => |id| id == base,
+        else => false,
+    };
+}
+
+fn draw_preset_cards(
+    ctx: *titan.Context,
+    themes: *WindowThemes,
+    base: ThemeId,
+) Error!void {
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
+    const current = themes.selected.get(.interface);
+    const swatch_h = ctx.metrics.px(18, 1);
+    const accent_w = ctx.metrics.px(18, 2);
+
+    var wrap_tree = elements.open(ctx);
+    const wrap = try wrap_tree.begin_free(ctx, div().at(@src())
+        .tag("theme_preset_grid").flex_col().w(.grow).p(.sm).gap(.sm)
+        .rounded(.card).border_1().fill_override(tokens.surface_2)
+        .border_rgba(tokens.border_soft));
+    defer wrap.end(ctx);
+
+    _ = try titan.label(ctx, @src(), "Theme Presets", .{
+        .role = .small,
+        .ink_override = tokens.strong,
+    });
+
+    const narrow = controls.column_width(ctx) < ctx.metrics.px(520, 40);
+    const per_row: usize = if (narrow) 2 else VISUAL_PRESETS.len;
+    var start: usize = 0;
+    while (start < VISUAL_PRESETS.len) : (start += per_row) {
+        const end = @min(start + per_row, VISUAL_PRESETS.len);
+        var r_tree = elements.open(ctx);
+        const r = try r_tree.begin_free(ctx, div().at(@src()).key(start)
+            .flex_row().w(.grow).gap(.xs));
+        defer r.end(ctx);
+
+        for (VISUAL_PRESETS[start..end], start..) |card, idx| {
+            const active = selection_matches(current, card.selection, base);
+            const card_id = try ctx.make_id(@src(), .{ .number = idx });
+            const hit = try titan.element.interact(ctx, @src(), card_id, .{ .tab = null });
+            const card_bg = if (active)
+                tokens.selection
+            else if (hit.hovered)
+                tokens.hover
+            else
+                tokens.canvas;
+            const card_border = if (active)
+                tokens.border_focus
+            else if (hit.hovered)
+                tokens.border
+            else
+                tokens.border_soft;
+
+            {
+                var c_tree = elements.open(ctx);
+                const c = try c_tree.begin_free(ctx, div().at(@src()).with_id(card_id)
+                    .hit(hit).tag(card.tag).semantic(.button).accessible_label(card.name)
+                    .flex_col().w(.grow).p(.xs).gap(.xs)
+                    .rounded(.field).border_1()
+                    .fill_override(card_bg).border_rgba(card_border));
+                defer c.end(ctx);
+
+                // 3-band live color swatch bar
+                {
+                    var sw_tree = elements.open(ctx);
+                    const sw = try sw_tree.begin_free(ctx, div().at(@src())
+                        .flex_row().w(.grow).h(.{ .fixed = swatch_h })
+                        .rounded(.inner).border_1().overflow_hidden()
+                        .border_rgba(tokens.border_soft)
+                        .child(div().w(.grow).h(.grow).fill_override(card.swatches[0]))
+                        .child(div().w(.grow).h(.grow).fill_override(card.swatches[1]))
+                        .child(
+                        div().w(.{ .fixed = accent_w }).h(.grow).fill_override(card.swatches[2]),
+                    ));
+                    defer sw.end(ctx);
+                }
+
+                _ = try titan.label(ctx, @src(), card.name, .{
+                    .role = .small,
+                    .ink_override = tokens.strong,
+                    .wrap = .none,
+                });
+                _ = try titan.label(ctx, @src(), if (active) "Active" else card.tone, .{
+                    .role = .small,
+                    .ink_override = if (active) tokens.accent else tokens.muted,
+                    .wrap = .none,
+                });
+            }
+            if (hit.fired()) {
+                themes.select(.interface, card.selection);
+                ctx.refresh(@src());
+            }
+        }
     }
 }
 

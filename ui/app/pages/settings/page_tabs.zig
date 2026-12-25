@@ -91,7 +91,7 @@ pub fn pop_icon(popped: bool) titan.command.Icon {
 }
 
 pub fn pop_label(popped: bool) []const u8 {
-    return if (popped) "Dock to modal" else "Pop out to tab";
+    return if (popped) "Pop into modal" else "Expand to tab";
 }
 
 /// The header button that moves a page between its modal and its tab.

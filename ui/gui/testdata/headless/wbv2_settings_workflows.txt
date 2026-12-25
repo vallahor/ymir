@@ -1,0 +1,108 @@
+# Workbench v2 Lane 2C visual & structural audit:
+# Scoped Settings (Global -> Project -> Session, Appearance Theme Presets, Status Bar #3360,
+# Subagents Icon Picker) and Workflows Studio (Sidebar, Creation Flow, Lanes/Nodes Board, Inspector, .zon).
+size 1440 960
+density 1
+wait "Send a prompt to start"
+
+# 1. Scoped Settings Modal: Global -> Project -> Session
+key cmd+,
+wait "Search settings"
+expect "Global ~/.ymir"
+wheel "Start at" -8
+settle
+expect "Center Tab"
+audit-frame
+shot build/headless-shots/wbv2_2c_settings_general.png
+
+click "Project:"
+settle
+expect "Project Scope"
+audit-frame
+
+click "=Session"
+settle
+expect "Session Overrides"
+audit-frame
+shot build/headless-shots/wbv2_2c_settings_session.png
+
+click "Global ~/.ymir"
+settle
+
+# 2. Appearance Theme Presets
+click "=Appearance"
+wait "=Appearance" #2
+expect "Theme Presets"
+expect "Targino Dark"
+expect "Classic Dark"
+expect "Ymir Light"
+audit-frame
+shot build/headless-shots/wbv2_2c_settings_appearance.png
+
+# 3. Status Bar Visual Customizer (#3360)
+click "=Status bar"
+wait "=Status bar" #2
+expect "Live Preview"
+expect "Ask Ymir anything"
+expect "Layout Zones"
+expect "Advanced · Format Template"
+click "=Compact"
+settle
+audit-frame
+shot build/headless-shots/wbv2_2c_settings_status_bar.png
+
+# Expand collapsible bidirectional Advanced · Format Template
+click "Advanced · Format Template"
+settle
+expect "Template"
+audit-frame
+
+# 4. Reusable Icon Picker in Subagents
+click "=Subagents"
+wait "=Subagents" #2
+wheel "Subagent limits" -16
+settle
+expect "Profile agent icon"
+click "Inherit role icon"
+settle
+expect "Spark"
+audit-frame
+shot build/headless-shots/wbv2_2c_settings_icon_picker.png
+
+# Close Settings and open Workflows Studio
+click "=Close (Esc)"
+wait-gone "Search settings"
+
+# 5. Workflows Studio: Sidebar + Creation Flow + Lanes/Nodes Board + Inspector + Live .zon
+key cmd+k
+settle
+type "workflows"
+settle
+key enter
+wait "Workflows Studio"
+expect "+ New"
+audit-frame
+shot build/headless-shots/wbv2_2c_workflows_sidebar.png
+
+click "=+ New"
+settle
+expect "New Workflow (.zon)"
+expect "Template Preset"
+click "=Fanout"
+settle
+audit-frame
+shot build/headless-shots/wbv2_2c_workflows_create.png
+
+click "=Create & Edit"
+settle
+expect "Execution Lane"
+expect "Parallel Fanout Lane"
+expect "Graph valid"
+expect "Copy .zon"
+click "=+ Gate"
+settle
+expect "Approval & Gate Lane"
+audit-frame
+shot build/headless-shots/wbv2_2c_workflows_board.png
+
+quit

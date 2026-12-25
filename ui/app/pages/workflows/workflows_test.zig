@@ -521,3 +521,207 @@ test "workflows: a gate answer goes over the link and its reply comes back" {
     try testing.expect(!studio.busy(.run));
     try testing.expect(std.mem.startsWith(u8, studio.notice.text.get(), "Could not read the run"));
 }
+test "workflows studio v2: sidebar, creation flow, lanes board, inspector, live zon" {
+    var screen: Screen = undefined;
+    try screen.init(1280);
+    defer screen.deinit();
+    const studio = &screen.app.workflows;
+    try screen.open(.catalog);
+    try screen.answer(.catalog, CATALOG);
+
+    // Workflows sidebar rail + `+ New` creation flow
+    try testing.expect(screen.has("workflows_sidebar"));
+    try testing.expect(screen.has("workflows_new_btn"));
+    try screen.click("workflows_new_btn");
+    try testing.expect(studio.visual.create_open);
+    try testing.expect(screen.has("workflows_create_panel"));
+
+    // Pick Fanout template and create workflow
+    try screen.click("workflows_tpl_fanout");
+    try testing.expectEqual(.fanout, studio.visual.create_template);
+    try screen.click("workflows_create_submit");
+    try testing.expect(!studio.visual.create_open);
+    try testing.expectEqual(.builder, studio.tab);
+    try testing.expect(studio.builder.loaded);
+    try testing.expectEqual(@as(usize, 3), studio.visual.stage_count);
+
+    // Visual board, validation banner, stage inspector, and live .zon pane all render
+    try testing.expect(screen.has("workflows_board"));
+    try testing.expect(screen.has("workflows_validation_banner"));
+    try testing.expect(screen.has("workflows_inspector"));
+    try testing.expect(screen.has("workflows_zon_pane"));
+    try testing.expect(std.mem.find(u8, studio.builder.source.text(), ".id = \"workers\"") != null);
+    try testing.expect(std.mem.find(u8, studio.builder.source.text(), ".kind = .parallel") != null);
+    try testing.expect(std.mem.find(u8, studio.builder.source.text(), ".branches = .{") != null);
+
+    // Add a Gate stage and verify live .zon updates
+    try screen.click("workflows_add_gate");
+    try testing.expectEqual(@as(usize, 4), studio.visual.stage_count);
+    try testing.expect(std.mem.find(u8, studio.builder.source.text(), ".kind = .gate") != null);
+
+    // Zoom controls update zoom percentage and Fit resets to 100%
+    try screen.click("workflows_zoom_in");
+    try testing.expectEqual(@as(u16, 110), studio.visual.zoom_pct);
+    try screen.click("workflows_zoom_fit");
+    try testing.expectEqual(@as(u16, 100), studio.visual.zoom_pct);
+}
+
+test "workflows studio v2: opening zon hydrates losslessly and locks advanced files" {
+    var screen: Screen = undefined;
+    try screen.init(1280);
+    defer screen.deinit();
+    const studio = &screen.app.workflows;
+    try screen.open(.catalog);
+    try screen.answer(.catalog, CATALOG);
+
+    // 1. Open a standard editable .zon workflow (with inputs, tags, when, task, check .of)
+    const standard_reply =
+        "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{" ++
+        " \"name\":\"lane\",\"tier\":\"project\",\"path\":\".ymir/workflows/lane.zon\"," ++
+        " \"format\":\"zon\"," ++
+        " \"source\":\".{\\n .name = \\\"lane\\\",\\n .description = \\\"Ship safely\\\",\\n" ++
+        " .when = \\\"Feature change\\\",\\n .tags = .{ \\\"zig\\\", \\\"lane\\\" },\\n" ++
+        " .inputs = .{ .{ .name = \\\"task\\\", .required = true } },\\n" ++
+        " .entry = \\\"code\\\",\\n .stages = .{\\n" ++
+        "  .{ .id = \\\"code\\\", .kind = .agent, .role = .code, .worktree = true," ++
+        " .task = \\\"Keep this prompt: {task}\\\", .on_ok = \\\"verify\\\"," ++
+        " .on_fail = \\\"block\\\" },\\n" ++
+        "  .{ .id = \\\"verify\\\", .kind = .check, .of = \\\"code\\\"," ++
+        " .on_ok = \\\"done\\\", .on_fail = \\\"code\\\" },\\n },\\n}\\n\",\n" ++
+        \\ "diagnostics":[],
+        \\ "graph":{"entry":"code","max_revisions":2,
+        \\  "stages":[{"id":"code","kind":"agent","role":"code"},
+        \\   {"id":"verify","kind":"check","role":""}],
+        \\  "edges":[{"from":"code","to":"verify","label":"ok"},
+        \\   {"from":"verify","to":"done","label":"ok"}]}
+        \\}}
+        ;
+    studio.request_open("lane", .project);
+    try screen.settle();
+    try screen.answer(.open, standard_reply);
+    try testing.expect(studio.visual.lossless);
+    try testing.expectEqualStrings("Keep this prompt: {task}", studio.visual.stages[0].task.get());
+    try testing.expectEqualStrings("code", studio.visual.stages[1].of.get());
+
+    // Visual edit preserves existing task, check .of, tags, when, and inputs
+    try screen.click("workflows_add_gate");
+    const std_src = studio.builder.source.text();
+    try testing.expect(std.mem.find(u8, std_src, "Keep this prompt: {task}") != null);
+    try testing.expect(std.mem.find(u8, std_src, ".of = \"code\"") != null);
+    try testing.expect(std.mem.find(u8, std_src, ".when = \"Feature change\"") != null);
+    try testing.expect(std.mem.find(u8, std_src, ".tags = .{ \"zig\", \"lane\" }") != null);
+
+    // 2. Open an advanced .zon workflow with callbacks: visual board locks to preview-only
+    const advanced_reply =
+        "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{" ++
+        " \"name\":\"adv\",\"tier\":\"project\",\"path\":\".ymir/workflows/adv.zon\"," ++
+        " \"format\":\"zon\"," ++
+        " \"source\":\".{\\n .name = \\\"adv\\\",\\n .callbacks = \\\"adv_cb.lua\\\",\\n" ++
+        " .entry = \\\"work\\\",\\n .stages = .{\\n" ++
+        "  .{ .id = \\\"work\\\", .kind = .agent, .role = .code," ++
+        " .task = \\\"Never wipe this\\\" },\\n },\\n}\\n\",\n" ++
+        \\ "diagnostics":[],
+        \\ "graph":{"entry":"work","max_revisions":2,
+        \\  "stages":[{"id":"work","kind":"agent","role":"code"}],
+        \\  "edges":[{"from":"work","to":"done","label":"ok"}]}
+        \\}}
+        ;
+    studio.request_open("adv", .project);
+    try screen.settle();
+    try screen.answer(.open, advanced_reply);
+    try testing.expect(!studio.visual.lossless);
+    try testing.expect(screen.has("workflows_visual_locked"));
+    try testing.expect(!screen.has("workflows_add_gate"));
+    const adv_src = studio.builder.source.text();
+    try testing.expect(std.mem.find(u8, adv_src, ".callbacks = \"adv_cb.lua\"") != null);
+    try testing.expect(std.mem.find(u8, adv_src, "Never wipe this") != null);
+
+    // Duplicating a non-lossless workflow preserves builder.source verbatim
+    try studio.duplicate_current(std.testing.allocator);
+    const dup_src = studio.builder.source.text();
+    try testing.expect(std.mem.find(u8, dup_src, ".callbacks = \"adv_cb.lua\"") != null);
+    try testing.expect(std.mem.find(u8, dup_src, "Never wipe this") != null);
+}
+
+test "workflows studio v2: manual zon edits after visual edit sync immediately and never wipe" {
+    var screen: Screen = undefined;
+    try screen.init(1280);
+    defer screen.deinit();
+    const studio = &screen.app.workflows;
+    try screen.open(.catalog);
+    try screen.answer(.catalog, CATALOG);
+
+    // Create a lossless workflow and perform a visual edit in Graph mode
+    try screen.click("workflows_new_btn");
+    try screen.click("workflows_create_submit");
+    try testing.expect(studio.visual.lossless);
+    try testing.expectEqual(@as(?u64, studio.builder.source.version), studio.visual_source_version);
+
+    studio.visual.split_mode = .graph;
+    try screen.settle();
+    try screen.click("workflows_add_gate");
+    try testing.expectEqual(@as(?u64, studio.builder.source.version), studio.visual_source_version);
+    // Graph mode still schedules validation on visual edits
+    try testing.expect(studio.builder.validate_at_ms > 0 or studio.wanted.contains(.validate));
+
+    // Switch to Split mode and manually edit .zon with a valid lossless description change
+    studio.visual.split_mode = .split;
+    try screen.settle();
+    const valid_manual =
+        ".{\n .name = \"my_workflow\",\n .description = \"Manual edit kept\",\n" ++
+        " .entry = \"code\",\n .stages = .{\n" ++
+        "  .{ .id = \"code\", .kind = .agent, .role = .code," ++
+        " .task = \"Keep manual task\", .on_ok = \"done\" },\n },\n}\n";
+    try studio.builder.source.set(valid_manual);
+    studio.sync_visual_from_source(std.testing.allocator);
+    try testing.expectEqual(@as(?u64, null), studio.visual_source_version);
+    try testing.expect(studio.visual.lossless);
+    try testing.expectEqualStrings("Manual edit kept", studio.visual.description.get());
+
+    // Clicking a visual control BEFORE VALIDATE_DELAY_MS preserves the manual .zon edit
+    try screen.settle();
+    try screen.click("workflows_add_gate");
+    const after_visual = studio.builder.source.text();
+    try testing.expect(std.mem.find(u8, after_visual, "Manual edit kept") != null);
+    try testing.expect(std.mem.find(u8, after_visual, "Keep manual task") != null);
+
+    // Manually typing an unparseable edit in the code editor immediately locks visual controls
+    try screen.click("workflows_source");
+    try screen.t.write_text("broken_syntax");
+    try screen.settle();
+    try testing.expectEqual(@as(?u64, null), studio.visual_source_version);
+    try testing.expect(!studio.visual.lossless);
+    try testing.expect(screen.has("workflows_visual_locked"));
+    try testing.expect(!screen.has("workflows_add_gate"));
+
+    // Editing .zon to add .callbacks after a visual edit: .validate syncs and keeps lossless=false
+    try studio.builder.source.set(valid_manual);
+    studio.sync_visual_from_source(std.testing.allocator);
+    try screen.settle();
+    try screen.click("workflows_add_gate");
+    try testing.expectEqual(@as(?u64, studio.builder.source.version), studio.visual_source_version);
+
+    const with_callbacks =
+        ".{\n .name = \"my_workflow\",\n .callbacks = \"hooks.lua\",\n" ++
+        " .entry = \"code\",\n .stages = .{\n" ++
+        "  .{ .id = \"code\", .kind = .agent, .role = .code, .task = \"Keep me\" },\n },\n}\n";
+    try studio.builder.source.set(with_callbacks);
+    // Even before typed.changed fires, source.version != visual_source_version so .validate syncs
+    try testing.expect(studio.visual_source_version != studio.builder.source.version);
+    studio.builder.validated_version = studio.builder.source.version;
+    studio.in_flight.set(.validate, 77);
+    const validate_reply =
+        \\{"jsonrpc":"2.0","id":77,"result":{
+        \\ "ok":true,"diagnostics":[],
+        \\ "graph":{"entry":"code","max_revisions":2,
+        \\  "stages":[{"id":"code","kind":"agent","role":"code"}],
+        \\  "edges":[{"from":"code","to":"done","label":"ok"}]}
+        \\}}
+    ;
+    try studio.receive(std.testing.allocator, 77, validate_reply, 0);
+    try testing.expect(!studio.visual.lossless);
+    try screen.settle();
+    try testing.expect(screen.has("workflows_visual_locked"));
+    const kept = studio.builder.source.text();
+    try testing.expect(std.mem.find(u8, kept, ".callbacks = \"hooks.lua\"") != null);
+}
