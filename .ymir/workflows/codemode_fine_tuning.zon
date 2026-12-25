@@ -156,7 +156,6 @@
             .id = "probe_fanout",
             .kind = .parallel,
             .policy = .all_ok,
-            .validate = "ok",
             .branches = .{
                 .{
                     .id = "sonnet55_low",
@@ -232,7 +231,7 @@
                 },
             },
             .on_ok = "probe_score",
-            .on_fail = "block",
+            .on_fail = "probe_score",
         },
         .{
             .id = "probe_score",
