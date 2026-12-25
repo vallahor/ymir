@@ -22,6 +22,8 @@ const backlog = @import("../subagent/backlog.zig");
 pub const ASK_TITLE = "ymir.ask_user ";
 /// The questions of one card.
 pub const QUESTIONS_MAX = 20;
+/// The quick-pick values of one number question.
+pub const PRESETS_MAX = 6;
 /// The options of one question that the answer text reads.
 pub const OPTIONS_MAX = 500;
 /// The bytes of one card's questions and of one answer.
@@ -218,11 +220,17 @@ pub const Card = struct {
 
 pub const Kind = enum { choice, confirm, number, rank, text };
 
+/// How a number is entered: a slider, a typed field, or the two together.
+pub const NumberInputMode = enum { slider, input, both };
+
 /// What the answer text needs of one question.
 pub const Question = struct {
     text: []const u8,
     key: []const u8 = "",
     kind: Kind = .choice,
+    /// A number question only: how the user enters it, and its quick picks.
+    input: NumberInputMode = .both,
+    presets: []const f64 = &.{},
     unit: []const u8 = "",
     labels: []const []const u8 = &.{},
     /// Per label: the model's pick. A single choice keeps only the first.
@@ -271,10 +279,74 @@ pub fn read_question(arena: Allocator, value: std.json.Value) Allocator.Error!Qu
         .text = text,
         .key = std.mem.trim(u8, string_of(field_of(value, "key")), " \t\r\n"),
         .kind = kind,
+        .input = if (kind == .number) input_of(value) orelse .both else .both,
+        .presets = if (kind == .number) try presets_of(arena, value) else &.{},
         .unit = std.mem.trim(u8, string_of(field_of(value, "unit")), " \t\r\n"),
         .labels = labels.items,
         .recommended = recommended.items,
     };
+}
+
+/// The `input` of a number question; null: not a known mode. Absent is `.both`.
+fn input_of(value: std.json.Value) ?NumberInputMode {
+    const given = field_of(value, "input") orelse return .both;
+    if (given == .null) return .both;
+    if (given != .string) return null;
+    return std.meta.stringToEnum(NumberInputMode, given.string);
+}
+
+/// The quick picks that are finite numbers; `number_refusal` tells what is wrong with the others.
+fn presets_of(arena: Allocator, value: std.json.Value) Allocator.Error![]const f64 {
+    const list = field_of(value, "presets") orelse return &.{};
+    if (list != .array) return &.{};
+    const count = @min(list.array.items.len, PRESETS_MAX);
+    var presets: std.ArrayList(f64) = try .initCapacity(arena, count);
+    for (list.array.items[0..count]) |item| {
+        if (finite_of(item)) |preset| presets.appendAssumeCapacity(preset);
+    }
+    return presets.items;
+}
+
+fn finite_of(value: std.json.Value) ?f64 {
+    const number: f64 = switch (value) {
+        .integer => |n| @floatFromInt(n),
+        .float => |f| f,
+        else => return null,
+    };
+    return if (std.math.isFinite(number)) number else null;
+}
+
+/// Why the card refuses the number fields of `value`; null: it takes them. Only a number
+/// question has these fields.
+fn number_refusal(arena: Allocator, value: std.json.Value) Allocator.Error!?[]const u8 {
+    if ((try read_question(arena, value)).kind != .number) return null;
+    if (input_of(value) == null) {
+        const given = field_of(value, "input").?;
+        if (given != .string) return "input must be \"slider\", \"input\" or \"both\"";
+        return try arena.print(
+            "input \"{s}\" is unknown; use \"slider\", \"input\" or \"both\"",
+            .{given.string[0..@min(given.string.len, 40)]},
+        );
+    }
+    const list = field_of(value, "presets") orelse return null;
+    if (list == .null) return null;
+    // An empty Lua table arrives as an empty object.
+    if (list == .object and list.object.count() == 0) return null;
+    if (list != .array) return "presets must be an array of numbers";
+    if (list.array.items.len > PRESETS_MAX)
+        return std.fmt.comptimePrint("presets has at most {d} numbers", .{PRESETS_MAX});
+    var min = if (field_of(value, "min")) |bound| finite_of(bound) else null;
+    var max = if (field_of(value, "max")) |bound| finite_of(bound) else null;
+    // The card swaps bounds in the wrong order, so the check does too.
+    if (min != null and max != null and max.? < min.?) std.mem.swap(?f64, &min, &max);
+    for (list.array.items) |item| {
+        const preset = finite_of(item) orelse return "each preset must be a finite number";
+        if (min) |low| if (preset < low)
+            return try arena.print("preset {d} is below min {d}", .{ preset, low });
+        if (max) |high| if (preset > high)
+            return try arena.print("preset {d} is above max {d}", .{ preset, high });
+    }
+    return null;
 }
 
 /// One question's answer: its text ("": skipped) and whether the user asked to remember it.
@@ -462,6 +534,11 @@ pub fn ask_user(
     };
     if (list.len > QUESTIONS_MAX)
         return .{ .text = "ask_user: at most 20 questions on one card", .failed = true };
+    for (list, 1..) |value, position| {
+        const why = try number_refusal(arena, value) orelse continue;
+        const text = try arena.print("ask_user: question {d}: {s}", .{ position, why });
+        return .{ .text = text, .failed = true };
+    }
     var questions: std.ArrayList(Question) = try .initCapacity(arena, list.len);
     for (list) |value| questions.appendAssumeCapacity(try read_question(arena, value));
     // The user answered these in the backlog already: no card asks them again.
@@ -756,6 +833,70 @@ test "ask card: the answer text names the picks, the typed text, a number, an or
         try reply_of(arena, questions[0..1], "{\"cancelled\":true}"),
     );
     try testing.expectEqual(@as(?Reply, null), try reply_of(arena, questions[0..1], "not json"));
+}
+
+test "ask card: a number question has an input mode and presets, and a bad one is refused" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const questions = try questions_of_text(arena,
+        \\{"questions":[
+        \\{"question":"Rate?","kind":"number"},
+        \\{"question":"Rate?","kind":"number","input":"slider"},
+        \\{"question":"Port?","kind":"number","input":"input","min":1,"max":65535,
+        \\ "presets":[80,8080]},
+        \\{"question":"Rate?","kind":"number","input":"both","presets":[0.25,-1,2e3]},
+        \\{"question":"Name?","kind":"text","input":"slider","presets":[1]}]}
+    );
+    const modes = [_]NumberInputMode{ .both, .slider, .input, .both, .both };
+    for (modes, questions) |mode, question| try testing.expectEqual(mode, question.input);
+    try testing.expectEqualSlices(f64, &.{}, questions[0].presets);
+    try testing.expectEqualSlices(f64, &.{ 80, 8080 }, questions[2].presets);
+    try testing.expectEqualSlices(f64, &.{ 0.25, -1, 2000 }, questions[3].presets);
+    try testing.expectEqualSlices(f64, &.{}, questions[4].presets);
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1 };
+    const place: Place = .{
+        .card = null,
+        .answers = null,
+        .cwd = "/repo",
+        .session = "s",
+        .clock = fake_clock.clock(),
+    };
+    for ([_][2][]const u8{
+        .{
+            "\"input\":\"dial\"",
+            "input \"dial\" is unknown; use \"slider\", \"input\" or \"both\"",
+        },
+        .{ "\"input\":3", "input must be \"slider\", \"input\" or \"both\"" },
+        .{ "\"presets\":5", "presets must be an array of numbers" },
+        .{ "\"presets\":[1,2,3,4,5,6,7]", "presets has at most 6 numbers" },
+        .{ "\"presets\":[1e999]", "each preset must be a finite number" },
+        .{ "\"presets\":[\"1\"]", "each preset must be a finite number" },
+        .{ "\"min\":1,\"presets\":[0]", "preset 0 is below min 1" },
+        .{ "\"max\":10,\"presets\":[5,11]", "preset 11 is above max 10" },
+    }) |case| {
+        const args = try arena.print(
+            "{{\"questions\":[{{\"question\":\"A?\"}}," ++
+                "{{\"question\":\"B?\",\"kind\":\"number\",{s}}}]}}",
+            .{case[0]},
+        );
+        const result = try ask_user(arena, place, args, &stop);
+        try testing.expect(result.failed);
+        const expected = try arena.print("ask_user: question 2: {s}", .{case[1]});
+        try testing.expectEqualStrings(expected, result.text);
+    }
+    // The fields are for a number question only, and an empty preset list is no list.
+    for ([_][]const u8{
+        \\{"questions":[{"question":"A?","kind":"text","input":"dial"}]}
+        ,
+        \\{"questions":[{"question":"A?","kind":"number","presets":{}}]}
+        ,
+    }) |args| {
+        try testing.expectEqualStrings(NO_CARD, (try ask_user(arena, place, args, &stop)).text);
+    }
 }
 
 /// A call to ask_user{} on its own thread, as the agent's codemode call.
