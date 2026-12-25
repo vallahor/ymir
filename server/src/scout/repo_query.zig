@@ -8609,7 +8609,9 @@ const AggSpec = struct {
 fn unquote_agg_lit(raw: []const u8) ?[]const u8 {
     const t = std.mem.trim(u8, raw, " \t");
     if (t.len >= 2 and ((t[0] == '\'' and t[t.len - 1] == '\'') or (t[0] == '"' and t[t.len - 1] == '"'))) {
-        return t[1 .. t.len - 1];
+        const inner = t[1 .. t.len - 1];
+        if (std.mem.findScalar(u8, inner, t[0]) != null) return null;
+        return inner;
     }
     return null;
 }

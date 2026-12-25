@@ -4333,6 +4333,15 @@ test "repo_query: agg supports count_if (including negated methods and unquoted 
     try std.testing.expectEqual(@as(i64, 3), rows[0].object.get("is_div").?.integer);
     try std.testing.expect(rows[0].object.get("sample_path").?.string.len > 0);
 }
+
+test "repo_query: parse_count_if_expr rejects compound expressions with embedded quotes" {
+    const parse = repo_query.parse_count_if_expr;
+    try std.testing.expect(parse("kind=='function'") != null);
+    try std.testing.expect(parse("path:starts_with('ui/')") != null);
+    try std.testing.expect(parse("kind=='function' or kind=='method'") == null);
+    try std.testing.expect(parse("kind==\"function\" and kind!=\"test\"") == null);
+    try std.testing.expect(parse("path:starts_with('a') or path:starts_with('b')") == null);
+}
 test "repo_query: test_block selects by the syntax tree and notes where no file has a test form" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
