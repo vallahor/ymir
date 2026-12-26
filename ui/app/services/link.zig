@@ -1130,6 +1130,7 @@ fn waits_for_late_reply(
 
 fn subscribe_wanted(app: *App, id: []const u8) bool {
     if (opening_wanted(app, id)) return true;
+    if (subagent_subscribe_wanted(app, id)) return true;
     if (app.current()) |current| if (std.mem.eql(u8, current, id)) return true;
     const keep = @import("../state/session_views.zig").RELEASE_KEEP;
     return kept_subscribed(app, id, keep);
@@ -1219,6 +1220,7 @@ fn open_warm(
         app.seed_subagents_from_background(subagent_owner);
     }
     app.subagents_refresh_due = true;
+    open_pending_subagent(app, false);
 
     _ = try client.begin_warm_subscribe(.{
         .session = id,
@@ -1320,6 +1322,7 @@ fn finish_opening(
     }
     const line = reply_line(client, request) orelse {
         app.opening = null;
+        app.side.pending = null;
         app.warm_sessions.complete_cold_switch(id);
         if (client.take_async(arena, request, .@"session/subscribe")) |_| {
             try report_with(app, client, .user_action, .main, .open_session, error.BadMessage);
@@ -1331,6 +1334,7 @@ fn finish_opening(
     assert(app.snapshot_job == null);
     app.snapshot_job = SnapshotJob.start(app.gpa, client.io, line, request, id) catch |err| {
         app.opening = null;
+        app.side.pending = null;
         app.warm_sessions.complete_cold_switch(id);
         client.cancel_async_id(request);
         try report_with(app, client, .user_action, .main, .open_session, err);
@@ -1359,6 +1363,7 @@ fn finish_snapshot(app: *App, client: *Client, arena: Allocator, wait: SnapshotW
     if (reply_line(client, request) == null) {
         if (opening_wanted(app, id)) {
             app.opening = null;
+            app.side.pending = null;
             app.warm_sessions.complete_cold_switch(id);
         }
         return true;
@@ -1381,13 +1386,20 @@ fn finish_snapshot(app: *App, client: *Client, arena: Allocator, wait: SnapshotW
                 .background,
                 ready.subscribed,
                 &ready.timeline,
-            ) catch |err| try report_with(app, client, .user_action, .main, .open_session, err);
+            ) catch |err| {
+                app.side.pending = null;
+                try report_with(app, client, .user_action, .main, .open_session, err);
+            };
         },
         // The client decodes the error reply: `last_error` has its kind.
-        .refused => if (client.take_async(arena, request, .@"session/subscribe")) |_| {
-            try report_with(app, client, .user_action, .main, .open_session, error.BadMessage);
-        } else |err| try report_with(app, client, .user_action, .main, .open_session, err),
+        .refused => {
+            app.side.pending = null;
+            if (client.take_async(arena, request, .@"session/subscribe")) |_| {
+                try report_with(app, client, .user_action, .main, .open_session, error.BadMessage);
+            } else |err| try report_with(app, client, .user_action, .main, .open_session, err);
+        },
         .failed => |err| {
+            app.side.pending = null;
             client.cancel_async_id(request);
             try report_with(app, client, .user_action, .main, .open_session, err);
         },
@@ -1515,10 +1527,20 @@ fn show_opened(
             app.composer.set_notice(.info, "Subagent list is partial", .{});
         }
     }
+    open_pending_subagent(app, !app.subagents_refresh_due);
     if (details == .background) {
         app.open_details = .of(id);
         if (client.serves(.@"model/list")) try client.begin_catalog(id);
     }
+}
+fn open_pending_subagent(app: *App, clear_if_missing: bool) void {
+    const pending = app.side.pending orelse return;
+    if (app.subagents.find(pending.get())) |subagent| {
+        app.side.pending = null;
+        app.open_subagent(@backingInt(subagent));
+        return;
+    }
+    if (clear_if_missing) app.side.pending = null;
 }
 
 /// The left session goes on in the background (src/gui/app_sessions.odin:251 show_open): its
@@ -1554,59 +1576,104 @@ fn leave_subagent(app: *App, client: *Client, arena: Allocator, next: ?[]const u
     app.subagent_timeline.clear();
     if (next == null) app.subagent_view.reset() else app.subagent_view.reset_content();
     if (app.current()) |root| if (std.mem.eql(u8, root, old)) return;
+    if (client.has_async_tag(.session_subscribe, old) and !opening_wanted(app, old)) {
+        client.cancel_async_tag(.session_subscribe, old);
+        _ = try client.unsubscribe(old);
+        return;
+    }
     if (client.delivered_seq(old) == null) return;
     _ = try client.unsubscribe(old);
 }
 
-/// Subscribes to the subagent on screen with the snapshot tail (or full when `session/items` is
-/// not served) into its own timeline; its events follow while it runs
-/// (app_subagents.odin:867 load_subagent, 902 subagent_tick). A timeline already read stays:
-/// the events kept it current.
-/// `run`: the subagent is a run read from its run folder; no event of it comes on its own.
-fn load_subagent(
+/// Starts a non-blocking `session/subscribe` for the active subagent tab with the snapshot tail
+/// (or full when `session/items` is not served). The reply completes asynchronously in
+/// `finish_subagent_subscribe`. When a cached timeline was restored as `.ready`, it stays visible
+/// without flicker while an un-polled tab refreshes and restores `SubagentLoad.polled`.
+fn begin_subagent_subscribe(app: *App, client: *Client, id: []const u8) Error!void {
+    const ready = if (app.subagent_loaded()) |shown|
+        std.mem.eql(u8, shown, id) and app.subagent_load.state == .ready
+    else
+        false;
+    if (ready) {
+        if (app.subagent_load.polled or app.subagent_load.end_read) return;
+    } else {
+        app.set_subagent_load(id, .loading);
+    }
+    // The tail opens the subagent; the older items come by page as the list reaches its top.
+    const mode: wire.SnapshotMode = if (client.serves(.@"session/items")) .auto else .full;
+    if (!client.has_async_tag(.session_subscribe, id)) {
+        _ = try client.begin_subscribe(.{ .session = id, .snapshot = mode });
+    }
+}
+
+fn subagent_subscribe_wanted(app: *const App, id: []const u8) bool {
+    const tab = app.active_subagent_tab() orelse return false;
+    if (!std.mem.eql(u8, app.subagent_tab_id(tab), id)) return false;
+    const loaded = app.subagent_loaded() orelse return false;
+    if (!std.mem.eql(u8, loaded, id)) return false;
+    return app.subagent_load.state == .loading or
+        (app.subagent_load.state == .ready and !app.subagent_load.polled and !app.subagent_load.end_read);
+}
+
+fn finish_subagent_subscribe(
     app: *App,
     client: *Client,
     arena: Allocator,
-    id: []const u8,
-    run: bool,
-) Error!void {
-    if (app.subagent_loaded()) |shown| {
-        if (std.mem.eql(u8, shown, id) and app.subagent_load.state == .ready) {
-            app.subagent_load.polled = run;
-            return;
-        }
-    }
-    app.set_subagent_load(id, .loading);
-    // The tail opens the subagent; the older items come by page as the list reaches its top.
-    const mode: wire.SnapshotMode = if (client.serves(.@"session/items")) .auto else .full;
-    const params: wire.SubscribeParams = .{ .session = id, .snapshot = mode };
-    const subscribed = client.subscribe(arena, params) catch |err| {
+    request: i64,
+    tag: []const u8,
+) Error!bool {
+    const id = try arena.dupe(u8, tag);
+    const subscribed = client.take_async(arena, request, .@"session/subscribe") catch |err| {
         if (err == error.Remote and client.last_error.kind == .not_found) {
-            return app.set_subagent_load(id, .missing);
+            app.set_subagent_load(id, .missing);
+            return true;
         }
-        app.set_subagent_load(id, .failed);
-        return err;
+        if (err == error.Timeout) _ = try client.unsubscribe(id);
+        if (app.subagent_load.state != .ready) app.set_subagent_load(id, .failed);
+        try report_with(app, client, .user_action, .main, .{ .intent = .subagent_read }, err);
+        return true;
     };
     const snapshot = subscribed.snapshot orelse {
-        app.set_subagent_load(id, .failed);
-        return error.NoSnapshot;
+        if (app.subagent_load.state != .ready) app.set_subagent_load(id, .failed);
+        try report_with(app, client, .user_action, .main, .{ .intent = .subagent_read }, error.NoSnapshot);
+        return true;
     };
     if (!std.mem.eql(u8, snapshot.session.id, id)) {
-        app.set_subagent_load(id, .failed);
-        return error.BadMessage;
+        if (app.subagent_load.state != .ready) app.set_subagent_load(id, .failed);
+        try report_with(app, client, .user_action, .main, .{ .intent = .subagent_read }, error.BadMessage);
+        return true;
     }
-    try app.subagent_timeline.load(arena, snapshot);
-    app.subagent_view.reset_content();
+    const unchanged = app.subagent_load.state == .ready and
+        snapshot.snapshot_seq != 0 and
+        snapshot.snapshot_seq == app.subagent_timeline.last_seq and
+        app.subagent_timeline.row_count() >= snapshot.items.len;
+    if (!unchanged) {
+        try app.subagent_timeline.load(arena, snapshot);
+        app.subagent_view.reset_content();
+    }
     app.set_subagent_load(id, .ready);
-    app.subagent_load.polled = run;
+    // A run read from its run folder has no session settings and pushes no live events.
+    app.subagent_load.polled = snapshot.settings.len == 0;
     // The recorded diff of a subagent tab lists the edits of the timeline just read.
     if (app.diff.pick.recorded()) app.diff_pending = true;
-    // A run's session/read finds no session; its own title names it until a live title.
-    const subagent = app.subagents.find(id) orelse return;
-    const named = (app.subagents.identities[@backingInt(subagent)].name_len orelse 0) > 0;
-    if (!named and snapshot.session.title.len > 0) {
-        app.subagents.set_name(subagent, snapshot.session.title);
+    if (app.subagents.find(id)) |subagent| {
+        const named = (app.subagents.identities[@backingInt(subagent)].name_len orelse 0) > 0;
+        const has_title = snapshot.session.title.len > 0 and
+            !std.mem.eql(u8, snapshot.session.title, id);
+        if (snapshot.settings.len > 0) {
+            if (has_title) app.subagents.set_name(subagent, snapshot.session.title);
+            app.subagents.set_display(subagent, .null);
+            for (snapshot.settings) |setting| {
+                if (std.mem.eql(u8, setting.key, "x-ymir/state")) {
+                    app.subagents.set_display(subagent, setting.value);
+                    break;
+                }
+            }
+        } else if (!named and has_title) {
+            app.subagents.set_name(subagent, snapshot.session.title);
+        }
     }
+    return true;
 }
 
 /// An event of the subagent on screen goes into its own timeline. A gap reads it again.
@@ -2073,6 +2140,8 @@ fn finish_open(app: *App, client: *Client, arena: Allocator, intent: app_file.In
     {
         app.subagents_refresh_due = false;
         try begin_subagents_list_async(app, client, app.btw.parent_of(id), id);
+    } else if (app.side.pending != null) {
+        app.side.pending = null;
     }
     app.offer_grammars();
     app.ask_diff();
@@ -2093,22 +2162,15 @@ fn perform_intent(
     switch (intent) {
         .none => try queue_link.advance_parked(app, client, arena),
         .open => |index| {
-            const pending = app.side.pending;
-            app.side.pending = null;
-            if (index >= app.session_count()) return;
+            if (index >= app.session_count()) {
+                app.side.pending = null;
+                return;
+            }
             const id = try arena.dupe(u8, app.session_id(index));
             const group = app.sessions.items[index].project;
-            if (pending == null) {
-                try open_sidebar(app, client, arena, id);
-            } else {
-                try open_or_wait(app, client, arena, id);
-            }
+            try open_sidebar(app, client, arena, id);
             // A session of another group makes that group's folder the app's folder.
             try sidebar.use_project_folder(app, group);
-            if (pending) |run| {
-                if (app.subagents.find(run.get())) |subagent|
-                    app.open_subagent(@backingInt(subagent));
-            }
             return; // Draw the snapshot before any auxiliary session RPC.
         },
         .restart_session => {
@@ -2120,29 +2182,9 @@ fn perform_intent(
         },
         .subagent_read => {
             const tab = app.active_subagent_tab() orelse return;
-            const subagent = app.subagents.opened[tab];
-            const id = app.subagent_tab_id(tab);
+            const id = try arena.dupe(u8, app.subagent_tab_id(tab));
             try leave_subagent(app, client, arena, id);
-            const read = client.call(arena, .@"session/read", .{ .session = id }) catch |err| {
-                // A subagent run has no session folder, so session/read finds none. Its
-                // subscribe reads the run folder and sets `.missing` when that is gone too.
-                if (err == error.Remote and client.last_error.kind == .not_found) {
-                    return load_subagent(app, client, arena, id, true);
-                }
-                return err;
-            };
-            if (!std.mem.eql(u8, read.session.id, id)) return error.BadMessage;
-            if (read.session.title.len > 0 and !std.mem.eql(u8, read.session.title, id)) {
-                app.subagents.set_name(subagent, read.session.title);
-            }
-            app.subagents.set_display(subagent, .null);
-            for (read.settings) |setting| {
-                if (std.mem.eql(u8, setting.key, "x-ymir/state")) {
-                    app.subagents.set_display(subagent, setting.value);
-                    break;
-                }
-            }
-            try load_subagent(app, client, arena, id, false);
+            try begin_subagent_subscribe(app, client, id);
         },
         .subagent_poll => {
             if (app.subagent_load.state != .ready) return;
@@ -6894,6 +6936,7 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
     if (app.opening) |*opening| {
         if (!client.has_async_tag(.session_subscribe, opening.text())) {
             app.opening = null;
+            app.side.pending = null;
             app.warm_sessions.cancel_hold();
         }
     }
@@ -6993,6 +7036,9 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                         .{ .method = .@"subagents/list" },
                         err,
                     );
+                    if (app.current()) |cur| {
+                        if (std.mem.eql(u8, app.btw.parent_of(cur), tag)) app.side.pending = null;
+                    }
                     changed = true;
                     continue;
                 };
@@ -7027,6 +7073,12 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                 };
             },
             .session_subscribe => {
+                if (!opening_wanted(app, tag) and subagent_subscribe_wanted(app, tag)) {
+                    if (try finish_subagent_subscribe(app, client, arena, view.id, tag)) {
+                        changed = true;
+                    }
+                    continue;
+                }
                 if (try finish_opening(app, client, arena, view.id, tag)) changed = true;
                 // Its slot stays until the decode ends; the other replies wait with it.
                 if (app.snapshot_job != null) return changed;
@@ -8077,6 +8129,7 @@ fn apply_subagents_list(
             if (app.load_subagents(rows)) {
                 app.composer.set_notice(.info, "Subagent list is partial", .{});
             }
+            open_pending_subagent(app, true);
         } else if (owner.len > 0) {
             replace_roster(app, owner, rows);
         }
@@ -8089,6 +8142,7 @@ fn apply_subagents_list(
                 partial = true;
             };
         }
+        open_pending_subagent(app, true);
     } else if (owner.len > 0) {
         for (rows) |row| {
             app.merge_stale_background_subagent(owner, row) catch {
@@ -8106,6 +8160,7 @@ pub fn freeze_deliveries(app: *App) void {
     app.open_details = null;
     app.open_palette_due = false;
     app.subagents_refresh_due = false;
+    app.side.pending = null;
     app.warm_sessions.cancel_hold();
     app.diff.request = null;
     app.status.usage.connected(false);
