@@ -5582,7 +5582,7 @@ pub const View = struct {
                 .piece_start = shown_code,
                 .piece_end = total_code,
                 .block_start = preview_code,
-                .patch = true,
+                .patch = allow_bulk,
             });
         }
         if (allow_bulk and view.diff_full.isSet(row.index) and
@@ -11362,7 +11362,16 @@ fn part_of(line: Line, row: RowView) []const u8 {
         if (line.display or line.start + line.len > src.len) return "";
         return src[line.start..][0..line.len];
     }
-    return if (line.patch) row.patch[line.start..][0..line.len] else switch (line.kind) {
+    switch (line.kind) {
+        // A count or bar, never a byte slice of row.patch or row.body.
+        .more, .rich_failure, .card_head, .card_node => return "",
+        .bulk_diff_bar => return "",
+        .section, .nested, .output_bar, .no_output, .section_rest => return "",
+        .turn_fold, .empty_response => return "",
+        else => {},
+    }
+    if (line.patch) return row.patch[line.start..][0..line.len];
+    return switch (line.kind) {
         .diff_add,
         .diff_remove,
         .diff_context,
@@ -11370,11 +11379,6 @@ fn part_of(line: Line, row: RowView) []const u8 {
         .patch_path,
         => block_of(row)[line.start..][0..line.len],
         .failure => row.extra[line.start..][0..line.len],
-        // A count, not a part of a text.
-        .more, .rich_failure, .card_head, .card_node => "",
-        .bulk_diff_bar => "",
-        .section, .nested, .output_bar, .no_output, .section_rest => "",
-        .turn_fold, .empty_response => "",
         else => row.body[line.start..][0..line.len],
     };
 }
@@ -12458,7 +12462,8 @@ fn draw_script_head(
     const pixels = ctx.metrics.unit == .pixel;
     const failure = phase_now.is_failure();
     const has_body = view.open.isSet(row.index) or
-        script_card.Phase.of(row).is_failure();
+        script_card.Phase.of(row).is_failure() or
+        (row.index < view.rows.items.len and view.rows.items[row.index].count > 1);
     const cm_head: ?kit.ScriptCard.Scope = if (pixels)
         try kit.ScriptCard.begin_header(ctx, @src(), failure, has_body)
     else

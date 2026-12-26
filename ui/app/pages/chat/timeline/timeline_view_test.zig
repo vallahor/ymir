@@ -11224,9 +11224,6 @@ test "timeline workbench v2: inline diff footer counts code lines accurately acr
 }
 
 test "timeline workbench v2: selected diff add/remove line numbers use accent_text and light preset uses theme diff ink" {
-    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 40 };
-    defer f.deinit();
-    f.renderer.frame_metrics = .pixels(.{ .width = 640, .height = 600 }, 1);
     const json =
         \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":2},"items":[
         \\ {"id":"u1","turn":"t1","kind":"user_message","status":"completed","data":{"text":"diff"}},
@@ -11238,11 +11235,64 @@ test "timeline workbench v2: selected diff add/remove line numbers use accent_te
         \\   ],"complete":true}}
         \\ }}]}
     ;
-    try f.load(json);
-    f.view.groups_open.set(1);
-    _ = try f.record();
-    // Click gutter on the added line (line 10) to select it.
-    try click(&f, try label_center(&try f.frame(), "10"));
-    const selected = try f.record();
-    try testing.expect(std.mem.find(u8, selected, "color=accent_text \"10\"") != null);
+    // 1. Dark Targino preset: unselected add/remove line numbers use theme diff inks,
+    //    and clicking either removed or added gutter switches its line number to accent_text.
+    {
+        var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 40 };
+        defer f.deinit();
+        f.ctx.options.theme = titan.themes.theme(.targino);
+        f.renderer.frame_metrics = .pixels(.{ .width = 640, .height = 600 }, 1);
+        try f.load(json);
+        f.view.groups_open.set(1);
+        var rest_frame = try f.frame();
+        var saw_dark_remove = false;
+        var saw_dark_add = false;
+        const targino = titan.themes.theme(.targino);
+        for (rest_frame.commands) |cmd| {
+            if (cmd.kind != .text or cmd.data == .none) continue;
+            const txt = rest_frame.bytes(cmd.kind.text.text);
+            if (!std.mem.eql(u8, txt, "10")) continue;
+            const ink = f.ctx.data.items[@backingInt(cmd.data)].ink_override orelse continue;
+            if (targino.diff_remove_ink) |want| {
+                if (std.meta.eql(ink, want)) saw_dark_remove = true;
+            }
+            if (targino.diff_add_ink) |want| {
+                if (std.meta.eql(ink, want)) saw_dark_add = true;
+            }
+        }
+        try testing.expect(saw_dark_remove);
+        try testing.expect(saw_dark_add);
+
+        // Select first line-10 gutter (.diff_remove) -> accent_text.
+        try click(&f, try label_center(&rest_frame, "10"));
+        const sel_remove = try f.record();
+        try testing.expect(std.mem.find(u8, sel_remove, "color=accent_text \"10\"") != null);
+    }
+
+    // 2. Light preset (`tone == .light`): unselected add/remove line numbers use light diff inks.
+    {
+        var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 40 };
+        defer f.deinit();
+        const light = titan.themes.theme(.github_light);
+        try testing.expectEqual(.light, light.tone);
+        f.ctx.options.theme = light;
+        f.renderer.frame_metrics = .pixels(.{ .width = 640, .height = 600 }, 1);
+        try f.load(json);
+        f.view.groups_open.set(1);
+        const light_frame = try f.frame();
+        const want_add = light.diff_add_ink orelse titan.command.Rgba{ .r = 0x15, .g = 0x80, .b = 0x3d, .a = 255 };
+        const want_rem = light.diff_remove_ink orelse titan.command.Rgba{ .r = 0xb9, .g = 0x1c, .b = 0x1c, .a = 255 };
+        var saw_light_remove = false;
+        var saw_light_add = false;
+        for (light_frame.commands) |cmd| {
+            if (cmd.kind != .text or cmd.data == .none) continue;
+            const txt = light_frame.bytes(cmd.kind.text.text);
+            if (!std.mem.eql(u8, txt, "10")) continue;
+            const ink = f.ctx.data.items[@backingInt(cmd.data)].ink_override orelse continue;
+            if (std.meta.eql(ink, want_rem)) saw_light_remove = true;
+            if (std.meta.eql(ink, want_add)) saw_light_add = true;
+        }
+        try testing.expect(saw_light_remove);
+        try testing.expect(saw_light_add);
+    }
 }
