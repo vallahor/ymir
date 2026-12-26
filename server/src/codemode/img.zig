@@ -1505,6 +1505,8 @@ fn run_view(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
                 try set_str(ev, item, "path", raw_path);
                 try set_int(ev, item, "width", blk.w);
                 try set_int(ev, item, "height", blk.h);
+                try set_int(ev, item, "orig_width", file.width);
+                try set_int(ev, item, "orig_height", file.height);
                 try set_str(ev, item, "mime", blk.mime);
                 try set_int(ev, item, "bytes", blk.bytes.len);
                 const out_label = if (blocks.len > 1) blk.label else explicit_label;
@@ -1540,6 +1542,8 @@ fn run_view(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
             try set_str(ev, item, "path", raw_path);
             try set_int(ev, item, "width", file.width);
             try set_int(ev, item, "height", file.height);
+            try set_int(ev, item, "orig_width", file.width);
+            try set_int(ev, item, "orig_height", file.height);
             try set_str(ev, item, "mime", file.format.mime());
             try set_int(ev, item, "bytes", file.bytes.len);
             try set_str(ev, item, "label", explicit_label);
@@ -1659,6 +1663,8 @@ fn run_crops(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
                 try set_str(ev, item, "path", raw_path);
                 try set_int(ev, item, "width", blk.w);
                 try set_int(ev, item, "height", blk.h);
+                try set_int(ev, item, "orig_width", decoded.w);
+                try set_int(ev, item, "orig_height", decoded.h);
                 try set_str(ev, item, "mime", blk.mime);
                 try set_int(ev, item, "bytes", blk.bytes.len);
                 try set_str(ev, item, "label", blk.label);
@@ -1690,6 +1696,8 @@ fn run_crops(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
             try set_str(ev, item, "path", raw_path);
             try set_int(ev, item, "width", encoded.w);
             try set_int(ev, item, "height", encoded.h);
+            try set_int(ev, item, "orig_width", decoded.w);
+            try set_int(ev, item, "orig_height", decoded.h);
             try set_str(ev, item, "mime", "image/png");
             try set_int(ev, item, "bytes", encoded.png.len);
             try set_str(ev, item, "label", label);
@@ -1772,7 +1780,7 @@ pub fn compute_compare_metrics(
     var max_x: u32 = 0;
     var max_y: u32 = 0;
 
-    const thresh: u16 = @intCast(threshold);
+    const thresh: u16 = @intCast(@min(threshold, 255));
     var y: u32 = 0;
     while (y < cmp_h) : (y += 1) {
         const ref_row = @as(usize, y) * @as(usize, ref_w) * 4;
@@ -1862,7 +1870,7 @@ pub fn compute_changed_regions(
     const cells = try arena.alloc(RegionCell, total_cells);
     @memset(cells, RegionCell{});
 
-    const thresh: u16 = @intCast(threshold);
+    const thresh: u16 = @intCast(@min(threshold, 255));
     var any_diff = false;
     var y: u32 = 0;
     while (y < cmp_h) : (y += 1) {
@@ -2135,16 +2143,19 @@ fn run_compare(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
         act_img.h,
         parsed.threshold,
     );
-    const changed_regions = try compute_changed_regions(
-        ev.arena,
-        ref_img.rgba,
-        ref_img.w,
-        ref_img.h,
-        act_img.rgba,
-        act_img.w,
-        act_img.h,
-        parsed.threshold,
-    );
+    const changed_regions = if (m.diff_pixels > 0)
+        try compute_changed_regions(
+            ev.arena,
+            ref_img.rgba,
+            ref_img.w,
+            ref_img.h,
+            act_img.rgba,
+            act_img.w,
+            act_img.h,
+            parsed.threshold,
+        )
+    else
+        &.{};
     const size_mismatch = ref_img.w != act_img.w or ref_img.h != act_img.h;
     var attached_count: usize = 0;
     var index_line: std.ArrayList(u8) = .empty;
@@ -2431,6 +2442,12 @@ pub fn wcag_contrast_ratio(fg_r: u8, fg_g: u8, fg_b: u8, bg_r: u8, bg_g: u8, bg_
     const lo = @min(l_fg, l_bg);
     return (hi + 0.05) / (lo + 0.05);
 }
+fn composite_over(fg: u8, bg: u8, alpha: u8) u8 {
+    if (alpha == 255) return fg;
+    const a: u32 = alpha;
+    const inv: u32 = 255 - a;
+    return @intCast((@as(u32, fg) * a + @as(u32, bg) * inv + 127) / 255);
+}
 
 fn read_sample_pixel(
     ev: *Eval,
@@ -2476,7 +2493,10 @@ fn append_contrasts(
         const bg_lbl = try ev.arena.print("img.contrast[{d}].bg", .{i + 1});
         const fg = try read_sample_pixel(ev, decoded, pair.fg, fg_lbl);
         const bg = try read_sample_pixel(ev, decoded, pair.bg, bg_lbl);
-        const ratio = wcag_contrast_ratio(fg.r, fg.g, fg.b, bg.r, bg.g, bg.b);
+        const eff_r = composite_over(fg.r, bg.r, fg.a);
+        const eff_g = composite_over(fg.g, bg.g, fg.a);
+        const eff_b = composite_over(fg.b, bg.b, fg.a);
+        const ratio = wcag_contrast_ratio(eff_r, eff_g, eff_b, bg.r, bg.g, bg.b);
         const aa = ratio >= 4.5;
         const aa_large = ratio >= 3.0;
         const aaa = ratio >= 7.0;
@@ -2509,6 +2529,7 @@ fn append_contrasts(
         try set_bool(ev, entry, "aaa", aaa);
         try set_idx(ev, out_tbl, i + 1, table_val(entry));
 
+        if (i > 0) try text_buf.append(ev.arena, ';');
         if (pair.label.len > 0) {
             try text_buf.appendSlice(ev.arena, try ev.arena.print(" [{s}]", .{pair.label}));
         }
@@ -3382,7 +3403,22 @@ test "img{}: sample tuple shorthand, WCAG contrast, compare ROI crop, and change
     try testing.expect(std.mem.find(u8, r.text, "roi_reg_n: 1") != null);
     try testing.expect(std.mem.find(u8, r.text, "bad_ok: false") != null);
 
-    // Direct WCAG ratio sanity: black vs white == 21.0.
+    // Multi-path orig_width/orig_height + multi-pair contrast ';' separator + alpha compositing.
+    const r_extra = try run_img_script(arena, root,
+        \\local mp = img{paths={"ref.png", "act.png"}, attach=false}
+        \\local cl = img{path="act.png", contrast={{fg={10, 10}, bg={0, 0}, label="a"}, {fg={100, 100}, bg={0, 0}, label="b"}}}
+        \\return {ow = mp.images[1].orig_width, oh = mp.images[1].orig_height, sep = cl.text:find(";", 1, true) ~= nil}
+    , true, null);
+    try testing.expect(!r_extra.failed);
+    try testing.expect(std.mem.find(u8, r_extra.text, "ow: 128") != null);
+    try testing.expect(std.mem.find(u8, r_extra.text, "oh: 128") != null);
+    try testing.expect(std.mem.find(u8, r_extra.text, "sep: true") != null);
+
+    // Direct WCAG ratio sanity: black vs white == 21.0, and 50% alpha white over black composites to mid-gray.
     const bw = wcag_contrast_ratio(0, 0, 0, 255, 255, 255);
     try testing.expectApproxEqAbs(@as(f64, 21.0), bw, 0.01);
+    const half_w = composite_over(255, 0, 128);
+    try testing.expectEqual(@as(u8, 128), half_w);
+    const semi_ratio = wcag_contrast_ratio(half_w, half_w, half_w, 0, 0, 0);
+    try testing.expect(semi_ratio > 5.0 and semi_ratio < 6.0);
 }

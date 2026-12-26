@@ -798,11 +798,16 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "sample?:{{x=N,y=N}|{N,N},...}, " ++
         "contrast?:{fg:pt,bg:pt,label?}|table[], " ++
         "palette?:boolean|integer|{x?,y?,w?,h?,top?:integer (6)}} -> " ++
-        "{images?, width?, height?, diff_pct?, mae?, ref_size?, actual_size?, changed_bbox?, changed_regions?, " ++
-        "samples?, contrast?, palette?, attached, text}: view/crop/compare images, sample exact pixel hex/RGBA, " ++
-        "check WCAG contrast ratios, and extract dominant palette colors " ++
-        "(sample/contrast/palette coords are in original image space; crop composes with compare/sample/contrast/palette; " ++
-        "pass tile=false when batching multiple img{} calls; max 6 images / 12 MiB per codemode call)." },
+        "{images?[{path,width,height,orig_width,orig_height,mime,bytes,label,attached,crop?}], " ++
+        "width?, height?, diff_pct?, mae?, ref_size?, actual_size?, changed_bbox?, " ++
+        "changed_regions?[{x,y,w,h,diff_pct,pixels}], samples?, " ++
+        "contrast?[{fg,bg,ratio,aa,aa_large,aaa,label?}], palette?, attached, text}: " ++
+        "view/crop/compare images, sample exact pixel hex/RGBA, check WCAG contrast ratios " ++
+        "(compositing fg alpha over bg), and extract dominant palette colors " ++
+        "(sample/contrast points accept {x=N,y=N} or {x,y} tuples; sample/contrast/palette coords " ++
+        "are in original image space; compare ROI crops return ROI-relative sizes & regions; " ++
+        "crop composes with compare/sample/contrast/palette; pass tile=false when batching multiple " ++
+        "img{} calls; max 6 images / 12 MiB per codemode call)." },
     .{ "help", "help(query?:string, " ++
         "opts?:{kind?:\"builtin\"|\"mcp\"|\"plugin\", limit?:integer}) | " ++
         "help{load:string|string[], full?:boolean} | help{db:string|string[], full?:boolean} | " ++
