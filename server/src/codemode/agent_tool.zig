@@ -792,6 +792,7 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
         .outcome = tool.outcome,
         .bash_preferred = tool.bash_preference(),
         .loop_notes = true,
+        .reject_loops = true,
         .kept = if (tool.outcome.contains(.@"resume")) &tool.kept else null,
         .budget_inputs = call.budget_inputs,
         .takes_images = call.takes_images,
@@ -1183,6 +1184,7 @@ fn run_script(
         .outcome = tool.outcome,
         .bash_preferred = tool.bash_preference(),
         .loop_notes = true,
+        .reject_loops = true,
         .disabled_caps = tool.disabled_caps(),
         .takes_images = call.takes_images,
     }) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };

@@ -82,6 +82,7 @@ pub const AggOp = enum {
     count,
     count_if,
     count_distinct,
+    count_distinct_if,
     sum,
     avg,
     min,
@@ -3056,6 +3057,7 @@ const AggSpec = struct {
     out_name: []const u8,
     op: AggOp,
     field: []const u8,
+    cond_field: []const u8 = "",
     count_if_pred: repo_query.CountIfPred = .truthy,
     collect_limit: u32 = 0, // 0 = unlimited
 };
@@ -3068,6 +3070,7 @@ const GroupResult = struct {
 fn parse_file_agg_str(raw: []const u8) ?struct {
     op: AggOp,
     field: []const u8,
+    cond_field: []const u8 = "",
     count_if_pred: repo_query.CountIfPred = .truthy,
     collect_limit: u32 = 0,
 } {
@@ -3084,6 +3087,19 @@ fn parse_file_agg_str(raw: []const u8) ?struct {
     if (op == .count_if) {
         const ci = repo_query.parse_count_if_expr(field) orelse return null;
         return .{ .op = .count_if, .field = ci.field, .count_if_pred = ci.pred };
+    }
+    if (op == .count_distinct_if) {
+        const comma = std.mem.findScalar(u8, field, ',') orelse return null;
+        const col = std.mem.trim(u8, field[0..comma], " \t");
+        const cond_raw = std.mem.trim(u8, field[comma + 1 ..], " \t");
+        if (col.len == 0 or std.mem.eql(u8, col, "*")) return null;
+        const ci = repo_query.parse_count_if_expr(cond_raw) orelse return null;
+        return .{
+            .op = .count_distinct_if,
+            .field = col,
+            .cond_field = ci.field,
+            .count_if_pred = ci.pred,
+        };
     }
     if (op == .collect or op == .collect_distinct) {
         if (std.mem.findScalar(u8, field, ',')) |comma| {
@@ -3113,6 +3129,7 @@ fn append_file_shorthand_agg(
         .out_name = out_name,
         .op = parsed.op,
         .field = parsed.field,
+        .cond_field = parsed.cond_field,
         .count_if_pred = parsed.count_if_pred,
         .collect_limit = parsed.collect_limit,
     });
@@ -3169,6 +3186,7 @@ fn apply_group_agg(
                                 .out_name = k,
                                 .op = parsed.op,
                                 .field = parsed.field,
+                                .cond_field = parsed.cond_field,
                                 .count_if_pred = parsed.count_if_pred,
                                 .collect_limit = parsed.collect_limit,
                             });
@@ -3277,6 +3295,18 @@ fn compute_agg(
         .count_distinct => blk: {
             var seen: std.hash_map.String(void) = .empty;
             for (members) |m| {
+                const c = m.get(spec.field) orelse .null;
+                if (c == .null) continue;
+                const txt = try c.format_text(arena);
+                try seen.put(arena, txt, {});
+            }
+            break :blk .{ .int = @intCast(seen.count()) };
+        },
+        .count_distinct_if => blk: {
+            var seen: std.hash_map.String(void) = .empty;
+            for (members) |m| {
+                const cond_c = m.get(spec.cond_field) orelse .null;
+                if (!repo_query.eval_count_if_cell(cond_c, spec.count_if_pred)) continue;
                 const c = m.get(spec.field) orelse .null;
                 if (c == .null) continue;
                 const txt = try c.format_text(arena);

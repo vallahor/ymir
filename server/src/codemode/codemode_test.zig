@@ -7133,8 +7133,9 @@ test "codemode stage2a: bare run native fast-path, argv quoting, shell fallback,
         \\assert(r.tail:find("alpha", 1, true))
         \\assert(r.hint:find("hint: ran natively; next time use", 1, true))
         \\assert(r.text:find("alpha", 1, true))
-        \\local ok_stdout, err_stdout = pcall(function() return r.stdout end)
-        \\assert(not ok_stdout and err_stdout:find("no field 'stdout'; use r.text", 1, true))
+        \\assert(r.stdout == r.text)
+        \\local ok_bogus, err_bogus = pcall(function() return r.output end)
+        \\assert(not ok_bogus and err_bogus:find("has no field output", 1, true))
         \\return r.hint
     ,
         .{ .stop = &stop, .io = io, .root = root },
@@ -9815,7 +9816,7 @@ test "first-try: read expect=any and expect=fail work with whole, jsonl, lines, 
     try testing.expectEqualStrings("[outcome] line 1: read passed (expected fail)", fail_res.text);
 }
 
-test "first-try: structured run result r.stdout gives clear one-line error naming r.text" {
+test "first-try: structured run result aliases r.stdout to r.text and errors on unknown fields" {
     var r: Run = .init();
     defer r.deinit();
     r.fake.completion = "{\"exit\":0}";
@@ -9823,12 +9824,12 @@ test "first-try: structured run result r.stdout gives clear one-line error namin
         \\local res = run({command="ok"}, {structured=true})
         \\assert(res.ok == true and res.exit == 0)
         \\assert(res:find("ok", 1, true) ~= nil)
-        \\assert(tostring(res) == res.text)
-        \\local k = "stdout"
+        \\assert(res.stdout == res.text)
+        \\local k = "output"
         \\return res[k]
     , r.opts());
     try testing.expect(r.result.failed);
-    const want_err = "run: structured result has no field 'stdout'; use r.text";
+    const want_err = "this result has no field output; its fields:";
     try testing.expect(std.mem.find(u8, r.result.text, want_err) != null);
 }
 
@@ -20655,4 +20656,190 @@ test "codemode rename: falls back to row paths when scout qid is absent from han
     try expect_has(got.text, "edits: 2");
     try expect_has(got.text, "files: 1");
     try expect_has(got.text, "written: false");
+}
+
+test "codemode agg: count_distinct_if pushdown, Lua compound expr, and boolean .more/.total" {
+    const io = testing.io;
+    var tree: GlobTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.createDirPath(io, "mod");
+    try tree.tmp.dir.createDirPath(io, "ext");
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "mod/a.zig",
+        .data = "pub const Ctx = struct { v: u32 };\npub fn f(c: Ctx) u32 { return c.v; }\n",
+    });
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "ext/b.zig",
+        .data = "const a = @import(\"../mod/a.zig\");\npub fn g(c: a.Ctx, d: a.Ctx) u32 { return c.v + d.v; }\n",
+    });
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "ext/c.zig",
+        .data = "const a = @import(\"../mod/a.zig\");\npub fn h(c: a.Ctx) u32 { return c.v; }\n",
+    });
+
+    const got = try tree.run(
+        \\local q = symbols{kind="refs", into="mod", path={"mod", "ext"}}
+        \\  :where{test_block=false, kind={ne="definition"}, target_path={ne=""}}
+        \\local a = q:agg({"target", "target_kind"}, {
+        \\  refs = "count",
+        \\  files = "count_distinct(path)",
+        \\  ext_refs = "count_if(path not_prefix 'mod/')",
+        \\  ext_files = "count_distinct_if(path, path not_prefix 'mod/')",
+        \\}, "-refs")
+        \\local cut = a:limit(1)
+        \\local f_agg = files{path="."}:agg("dir", {
+        \\  n = "count",
+        \\  zig_files = "count_distinct_if(path, ext == 'zig')",
+        \\}, "-n")
+        \\local f_cut = f_agg:limit(1)
+        \\local rows = {
+        \\  { g = "k", p = "a.zig", ext = true, ok = true },
+        \\  { g = "k", p = "a.zig", ext = true, ok = true },
+        \\  { g = "k", p = "b.zig", ext = true, ok = false },
+        \\  { g = "k", p = "c.zig", ext = true, ok = true },
+        \\}
+        \\local mem = rows:agg("g", {
+        \\  n = "count_distinct_if(p, ext and ok)",
+        \\})
+        \\local plain = {1, 2, 3}
+        \\local joined_ok = a:left_join(a, {on="target"})
+        \\local joined_cut = cut:left_join(a, {on="target"})
+        \\local uni_cut = a:union(f_cut)
+        \\local sym_stream = symbols{kind="refs", path={"mod", "ext"}}
+        \\  :where{test_block=false}
+        \\  :agg("name", {n="count", ext_files="count_distinct_if(path, path not_prefix 'mod/')"}, "-n")
+        \\return {
+        \\  ctx_refs = a[1].refs,
+        \\  ctx_files = a[1].files,
+        \\  ctx_ext_refs = a[1].ext_refs,
+        \\  ctx_ext_files = a[1].ext_files,
+        \\  a_more_t = type(a.more),
+        \\  a_more = a.more,
+        \\  a_count = a.count,
+        \\  a_total = a.total,
+        \\  cut_more = cut.more,
+        \\  cut_count = cut.count,
+        \\  cut_total = cut.total,
+        \\  f_more = f_agg.more,
+        \\  f_cut_more = f_cut.more,
+        \\  f_cut_total = f_cut.total,
+        \\  f_zig_top = f_agg[1].zig_files,
+        \\  mem_n = mem[1].n,
+        \\  mem_more = mem.more,
+        \\  plain_more_t = type(plain.more),
+        \\  joined_ok_more = joined_ok.more,
+        \\  joined_cut_more = joined_cut.more,
+        \\  uni_cut_more = uni_cut.more,
+        \\  stream_more = sym_stream.more,
+        \\}
+    );
+    errdefer std.debug.print("count_distinct_if + more: {s}\n", .{got.text});
+    try testing.expect(!got.is_error);
+    try expect_has(got.text, "ctx_files: 3");
+    try expect_has(got.text, "ctx_ext_files: 2");
+    try expect_has(got.text, "a_more_t: boolean");
+    try expect_has(got.text, "a_more: false");
+    try expect_has(got.text, "cut_count: 1");
+    try expect_has(got.text, "cut_more: true");
+    try expect_has(got.text, "cut_total: 3");
+    try expect_has(got.text, "f_more: false");
+    try expect_has(got.text, "f_cut_more: true");
+    try expect_has(got.text, "f_cut_total: 2");
+    try expect_has(got.text, "f_zig_top: 2");
+    try expect_has(got.text, "mem_n: 2");
+    try expect_has(got.text, "mem_more: false");
+    try expect_has(got.text, "plain_more_t: nil");
+    try expect_has(got.text, "joined_ok_more: false");
+    try expect_has(got.text, "joined_cut_more: true");
+    try expect_has(got.text, "uni_cut_more: true");
+    try expect_has(got.text, "stream_more: false");
+}
+test "codemode functional helpers: range, iterate, take_while, scan, and each early stop" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local r1 = range(4)
+        \\local r2 = range(2, 6, 2)
+        \\local r3 = range(5, 1, -2)
+        \\local it = iterate(1, function(x) return x < 8 and x * 2 or nil end, 10)
+        \\local tw = range(10):take_while(function(x) return x < 5 end)
+        \\local sc = ({1, 2, 3, 4}):scan(0, function(a, x) return a + x end)
+        \\local seen = {}
+        \\range(10):each(function(x)
+        \\  seen[#seen + 1] = x
+        \\  if x == 3 then return false end
+        \\end)
+        \\return {
+        \\  r1 = r1:join(","),
+        \\  r2 = r2:join(","),
+        \\  r3 = r3:join(","),
+        \\  it = it:join(","),
+        \\  tw = tw:join(","),
+        \\  sc = sc:join(","),
+        \\  seen = seen:join(","),
+        \\}
+    , r.opts());
+    errdefer std.debug.print("functional helpers err: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "r1: \"1,2,3,4\"");
+    try expect_has(r.result.text, "r2: \"2,4,6\"");
+    try expect_has(r.result.text, "r3: \"5,3,1\"");
+    try expect_has(r.result.text, "it: \"1,2,4,8\"");
+    try expect_has(r.result.text, "tw: \"1,2,3,4\"");
+    try expect_has(r.result.text, "sc: \"1,3,6,10\"");
+    try expect_has(r.result.text, "seen: \"1,2,3\"");
+}
+
+test "codemode reject_loops refuses for/while pre-run with actionable rewrite" {
+    var r: Run = .init();
+    defer r.deinit();
+    var opts = r.opts();
+    opts.reject_loops = true;
+    try r.go(
+        \\for i = 1, 3 do
+        \\  run{cmd="echo hi"}
+        \\end
+    , opts);
+    try testing.expect(r.result.failed);
+    try testing.expect(r.result.refused);
+    try expect_has(r.result.text, "Write it range(1, 3):map(function(i)");
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+
+    var r2: Run = .init();
+    defer r2.deinit();
+    var opts2 = r2.opts();
+    opts2.reject_loops = true;
+    try r2.go(
+        \\local x = 0
+        \\while x < 3 do x = x + 1 end
+        \\return x
+    , opts2);
+    try testing.expect(r2.result.failed);
+    try testing.expect(r2.result.refused);
+    try expect_has(r2.result.text, "Use iterate(init, fn, max)");
+}
+
+test "codemode run{cmds=...} chains fail-fast commands and refuses redirected sub-commands" {
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.completion = "{\"exit\":0}";
+    try r.go(
+        \\local res = run{cmds={{"zig", "build", "check"}, {"zig", "build", "test"}}, background=true}
+        \\return {ok=res.ok, stdout=res.stdout}
+    , r.opts());
+    errdefer std.debug.print("run cmds err: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try expect_has(r.fake.calls.items[0], "zig build check && zig build test");
+
+    var r2: Run = .init();
+    defer r2.deinit();
+    try r2.go(
+        \\return run{cmds={{"zig", "build"}, {"which", "zig"}}}
+    , r2.opts());
+    try testing.expect(r2.result.failed);
+    try expect_has(r2.result.text, "which{}");
+    try testing.expectEqual(@as(usize, 0), r2.fake.calls.items.len);
 }

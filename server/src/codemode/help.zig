@@ -419,14 +419,23 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "-> list of {key, count}: frequency table sorted by count descending (alias of count_by)." },
     .{ "contains", "contains(list|str, val) -> boolean: exact element membership on a list, or " ++
         "literal substring check on a string. Pure; nil gives false." },
-    .{ "each", "each(list, fn(item, i)) -> list: runs fn for side effects on each item and " ++
-        "returns the original list/result unchanged. nil gives nil." },
+    .{ "each", "each(list, fn(item, i)) -> list: runs fn for side effects on each item (returning " ++
+        "explicit false stops early) and returns the original list/result unchanged. nil gives nil." },
     .{ "reduce", "reduce(list, init, fn(acc, item, i) -> next_acc) | reduce(list, fn, init) -> acc: " ++
         "folds items into one accumulated value without loops. Pure; nil/empty gives init." },
+    .{ "range", "range(n) | range(a, b, step?) -> list: inclusive integer sequence ({1..n} or " ++
+        "{a, a+step, ...}, positive or negative step; replaces numeric for loops)." },
+    .{ "iterate", "iterate(init, fn(cur, step) -> next|nil, max?=1024) -> list: collects {init, " ++
+        "fn(init, 1), ...} while non-nil up to max items (replaces while loops)." },
+    .{ "take_while", "take_while(list, pred) -> list: leading prefix matching pred (fn, table, or " ++
+        "key), stopping at the first miss. Pure; nil gives {}." },
+    .{ "scan", "scan(list, init, fn(acc, item, i) -> next_acc) | scan(list, fn, init) -> list: " ++
+        "prefix fold returning each intermediate accumulator value. Pure; nil/empty gives {}." },
     .{ "agg", "agg(list, group?:string|string[]|function, {col=\"count\"|\"count_if(f)\"|" ++
-        "\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"}, " ++
-        "order?:string) -> list: grouped or 1-row ungrouped (:agg(spec)) aggregation; group " ++
-        "accepts \"col\", {\"c1\",\"c2\"}, or fn(item, i); optional order=\"-col\" sorts." },
+        "\"count_distinct(f)\"|\"count_distinct_if(f,expr)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|" ++
+        "\"max(f)\"|\"first(f)\"}, order?:string) -> list: grouped or 1-row ungrouped " ++
+        "(:agg(spec)) aggregation; group accepts \"col\", {\"c1\",\"c2\"}, or fn(item, i); " ++
+        "optional order=\"-col\" sorts." },
     .{ "union", "union(a, b, ...) -> list: flat spliced list across inputs (auto-unwraps tool " ++
         "results; skips nil, empty tables, and try() failures with ok == false)." },
     .{ "concat", "concat(a, b, ...) -> list: concatenates lists/results in order (alias of union; " ++
@@ -860,10 +869,11 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "-> nothing: prints values joined by a space." },
     .{ "json", "json.encode(v) -> string; json.decode(s) -> value; json.array(t?) -> t; " ++
         "json.object(t?) -> t; json.null." },
-    .{ "run", "run{cmd?:string | command?:string | argv?:string[], cwd?:string, dir?:string, " ++
-        "env?:table, timeout?:integer, background?:boolean, job?:string, " ++
+    .{ "run", "run{cmd?:string | command?:string | argv?:string[] | cmds?:(string|string[])[], " ++
+        "cwd?:string, dir?:string, env?:table, timeout?:integer, background?:boolean, job?:string, " ++
         "wait?:integer|boolean, kill?:boolean, status_only?:boolean, " ++
-        "expect?:\"ok\"|\"any\"|\"fail\"} -> {ok, exit, state, text, tail, ms, job?}. " ++
+        "expect?:\"ok\"|\"any\"|\"fail\"} -> {ok, exit, state, text, stdout, tail, ms, job?}. " ++
+        "stdout aliases text; cmds chains commands fail-fast in one job. " ++
         "Native fast-path for unambiguous reads; OS-neutral shell fallback for builds/tests." },
     .{ "signature", "signature(name:string) -> string: the call form of a tool or helper, its fields and " ++
         "what it returns. \"-> 2 values\" means several values, not a table: local a, b = " ++
@@ -871,10 +881,10 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
 });
 
 pub const STRUCTURED = std.StaticStringMap([]const u8).initComptime(.{
-    .{ "run", "{text, ok:boolean, exit:integer, ms:integer, timed_out:boolean, " ++
+    .{ "run", "{text, stdout (alias of text), ok:boolean, exit:integer, ms:integer, timed_out:boolean, " ++
         "killed?:\"timeout\"|\"cancelled\", lines:integer, bytes:integer (the whole output), " ++
         "tail:string (its last 30 lines, at most 2 KB), spill?:string (the file with the " ++
-        "whole output when text is cut: for l in lines(r.spill) do ... end), job?:string, " ++
+        "whole output when text is cut: read{path=r.spill}), job?:string, " ++
         "state?:\"running\"|\"ended\"|\"timeout\"|\"cancelled\" (background=true and job=ID calls; " ++
         "exit is -1 while it runs, spill its output file), metadata} -- a failed exit does " ++
         "not raise (r.exit, r.ok); a refused call does" },
@@ -1158,9 +1168,8 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "run", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "cmd",     "command",    "argv", "cwd",  "dir",  "env",
-                "timeout", "background", "job",  "wait", "kill", "status_only",
-                "expect",
+                "cmd",     "command",    "argv", "cmds", "cwd",  "dir",         "env",
+                "timeout", "background", "job",  "wait", "kill", "status_only", "expect",
             },
             .required = &.{},
         },

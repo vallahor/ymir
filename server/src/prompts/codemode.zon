@@ -34,11 +34,11 @@
     \\End summary with done{} (flat top-level fields, never result={...}): done{status="pass", summary="...", doing="...", done_since={{item="...", evidence="<id>"}}, next={}, cursor="<c>"}; full fields/examples: signature("done").
     ,
     .run_line =
-    \\- run{cmd="str"|{...}, cwd?, timeout?, background?, expect?="ok"|"any"|"fail"} -> {ok,exit,state,text,tail,ms,job?} (no .stdout; ok iff exit==0; jobs: help{load="waits"}).
+    \\- run{cmd="str"|{...}|cmds={{...},..}, cwd?, timeout?, background?, expect?="ok"|"any"|"fail"} -> {ok,exit,state,text,stdout,tail,ms,job?} (stdout==text; ok iff exit==0; avoid sh -c: pipe "cmd|grep x|head -N" -> .text:where("x"):take(N), chain "set -e; a; b" -> cmds={{...},{...}}, probe "command -v x"/ls/find -> which{"x"}/files{depth=1}; jobs: help{load="waits"}).
     \\
     ,
     .lua_line =
-    \\- Lua & Regex (RE2+lookaround, `\.` not `%.`; help{load="regex"}): skill{load="name"}->str, json.encode(v), try(json.decode(s)):or_else(fb), re.match/find/find_all/gsub (re.find_all(s,pat)->list: capture 1 when the pattern has a group, else whole matches; s:re_gsub(pat,repl)->str; `.` matches \n in re.*).
+    \\- Lua & Regex (RE2+lookaround, `\.` not `%.`; help{load="regex"}): skill{load="name"}->str, json.encode(v), try(json.decode(s)):or_else(fb), re.match(s,pat)->cap1..|match|nil, re.find(s,pat)->start,end,caps...|nil, re.find_all(s,pat)->{cap1|match}, s:re_gsub(pat,repl)->str (`.` matches \n).
     ,
     .query_recipe =
     \\- Code structure -> symbols{} (%{system.ref_ast}): into="<dir|file>" + path={src dirs} (not repo-wide refs on "." or >4KB regexes; partial/more=true cannot prove absence); join refs:agg with defs:agg("name",{defs="count",path="first(path)",line="first(line)"}) in 1 call. Literals/errors -> grep{kinds={"string"}, body=true} (filter by keyword, not stacked read{} slices).
@@ -51,7 +51,7 @@
     \\Flow: 1 stmt/line (multi-line fn bodies OK); consecutive queries run in parallel, effects in order; end with `return {k=v}` (nil omitted).
     \\Quirks:
     \\- Tagged raw strings [=e[...]=e] for regex/\/multi-line: inner [ and ] are literal, e.g. [=e[a[0]\.b]=e] (not [[..]] or [=[..]=]; close both ]).
-    \\- No for/ipairs/pairs/while loops: use list:map/:flat_map/:where/:reduce, and t:entries():map(fn) (e.key, e.value) for tables; `:` works on lists, strings, tool results, or nil (parenthesize literals: ({"a","b"}):map(f)).
+    \\- No for/while loops (refused; never recursion as loop substitute): use range(a,b?,step?)/iterate(init,fn,max?) + :map/:flat_map/:each/:where/:reduce/:scan/:take_while, t:entries():map(fn) (e.key,e.value); `:` works on lists, strings, tool results, or nil (parenthesize literals: ({"a","b"}):map(f)).
     \\- try(expr) (1 expr): ok->val (+ok=true if table); err->{ok=false,text,error,rows={},items={},lines={}} (test r.ok == false on a table, a scalar has no .ok; or :or_else(fb|fn); do not wrap run/git — pass expect="any"). Failed run/git halts next effect unless expect="any".
     \\- `..` joins str/num/bool directly; closed world: only listed args/enums and discovered paths/cols/tables exist.
     ,
@@ -59,7 +59,7 @@
     \\
     \\
     \\Query tools (path?="."|"f"|{"a","b"}, glob?="*.zig,!*test*,!*Test*" [comma list, ! negates, case-sensitive glob]; -> Collection unless noted):
-    \\- read{path="f"|{"a","b"}, lines?={a,b}|{{a,b},..}, tail?<=2000, json?, jsonl?} -> .text (N#tag), .content, .lines, .items, .more?; json=true -> .data; jsonl=true -> .rows (<=800L/file).
+    \\- read{path="f"|{"a","b"}, lines?={a,b}|{{a,b},..}, tail?<=2000, json?, jsonl?} -> .text (N#tag), .content, .lines ({str}), .items ({{path,text,...}}), .more?; json=true -> .data; jsonl=true -> .rows (<=800L/file).
     \\- img{path?, paths?, label?, labels?, max_side?=1568, attach?=true, tile?=bool|1..6, crop?={x,y,w,h,label?}, crops?, compare?={ref,actual,crop?,ref_crop?,actual_crop?}, mode?="both"|"side_by_side"|"diff"|"metrics", threshold?=8, sample?={{x=N,y=N},..}, contrast?={fg,bg}|{{fg,bg,label?},..}, palette?=true|1..32|{x?,y?,w?,h?,top?}} -> {images?, width?, height?, diff_pct?, mae?, ref_size?, actual_size?, changed_bbox?, changed_regions?, samples?, contrast?, palette?, attached, text} (view/crop/compare/eyedropper/WCAG contrast/palette; max 6 images / 12 MiB; tile defaults true & counts toward 6-image limit — pass tile=false when batching; sample/contrast points accept {x=N,y=N} or {x,y} tuples; sample/contrast/palette use original-image coords; compare ROI crops return ROI-relative sizes & regions; crop composes with compare/sample/contrast/palette; pure sample/contrast/palette default attach=false).
     \\- symbols{kind?="defs"|"refs"|"callers"|"imports"|"calls", path?, into?, glob?, name?, match?, body?, context?, lang?} (all: path,dir,line,test_block; defs: end_line,lines,name,kind[function|method|struct|class|interface|type|enum|union|constant|variable|module|macro|test|section],enclosing; calls: callee,receiver,leaf,resolved_callee,resolved_path,is_external,enclosing,enclosing_type,text; callers: enclosing,callee,text; refs: name,kind[definition|call|use],enclosing,enclosing_type,text; imports: target,alias,kind,module,resolved_path,resolved_dir,is_external; into="<dir|file>" adds target,via,target_path,target_kind,target_line; body=true adds N#tag bodies; %{system.ref_ast}).
     \\- files{path?, glob?, depth?} -> {path,dir,name,ext,lang,lines,bytes,mtime,kind,depth} (depth= adds dirs).
@@ -68,8 +68,8 @@
     \\
     \\Collection (%{system.ref_orm} -- lazy immutable ORM; #xs, xs[N], .rows, .count [page], .total, .more, .qid, .text; bind `local q = ...` to reuse 1 scan):
     \\- :where{col=v, col2={op=v}, any={{...}}, not_={...}} (ops: ne|gt|lt|ge|le|like|not_like|contains|not_contains|icontains|prefix|not_prefix|suffix|not_suffix|one_of|not_in|null=true/false|between={a,b}|within="7d"|match|not_match; one_of=other:pluck("col") pushes down; ne skips missing/null — use not_={k=true} to keep missing; several values of one op go in one list: not_contains={"a","b"} (also contains|prefix|suffix|not_prefix|not_suffix) — never repeat a key in one table, Lua keeps only the last).
-    \\- Pushdown: :agg(group?, {out="count"|"count_if(f|!f|f [not_]prefix|suffix|contains 's'|f==v)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"|"collect(f,N?)"|"collect_distinct(f,N?)"}, "-out"?) [3rd arg is a positional string, never order=; !f = nil/false/""/0] | :order_by("-col") | :limit(n) | :offset(k) | :distinct(k?) | :top_per(g,"-col",n) | :window{partition?,order?,limit?,row_number?=true|"rn",rank?=true|"rk",pct?=true|"col",running_sum?="col"} (-> row_number|rank|pct|running_<col>) | :select{"a",alias="col"} | :rename{old="new"} | :pluck("col") | :inner_join/:left_join(rhs,{on=...}) | :union/:union_all(rhs).
-    \\- Lua, 1 page: :extend{k=fn} | :map/:flat_map/:group_by/:index_by/:reduce/:count/:sum/:first/:last/:any/:every/:entries | :slice(a,b?)->str (lines) | :split/:join | files{}:parse_files({json=true}|{jsonl=true}|fn) (flattens JSON keys + path,dir) | files{}:sections(pat?) | :read() | :edit(opts) | :rename(new,{dry?,expect?}) -> edit result | :next() | :all(max_pages?=32).
+    \\- Pushdown: :agg(group?, {out="count"|"count_if(f|!f|f [not_]prefix|suffix|contains 's'|f==v)"|"count_distinct(f)"|"count_distinct_if(f,expr)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"|"collect(f,N?)"|"collect_distinct(f,N?)"}, "-out"?) [3rd arg is a positional string, never order=; !f = nil/false/""/0] | :order_by("-col") | :limit(n) | :offset(k) | :distinct(k?) | :top_per(g,"-col",n) | :window{partition?,order?,limit?,row_number?=true|"rn",rank?=true|"rk",pct?=true|"col",running_sum?="col"} (-> row_number|rank|pct|running_<col>) | :select{"a",alias="col"} | :rename{old="new"} | :pluck("col") | :inner_join/:left_join(rhs,{on=...}) | :union/:union_all(rhs).
+    \\- Lua, 1 page: :extend{k=fn} | :map/:flat_map/:each(fn; false stops)/:group_by/:index_by/:partition/:chunk(n)/:zip(b)/:enumerate/:compact/:take_while/:scan/:reduce/:count/:sum/:first/:last/:any/:every/:entries | range(a,b?,step?) | iterate(init,fn,max?) | :slice(a,b?)->str (lines) | :split/:join | files{}:parse_files({json=true}|{jsonl=true}|fn) (flattens JSON keys + path,dir) | files{}:sections(pat?) | :read() | :edit(opts) | :rename(new,{dry?,expect?}) -> edit result | :next() | :all(max_pages?=32).
     ,
     .patterns_edit =
     \\
@@ -95,24 +95,24 @@
     \\
     \\Edit, FS & Exec:
     \\- edit (%{system.ref_edit}; positional on read files; edits={} uses original line numbers, atomic): edit{path, edits={{lines={"a#tag","b#tag"}, replace=[=e[...]=e]}, {line="c#tag", before|after=[=e[...]=e]}}} (replace="" deletes; "\n" = 1 empty line; append at last #tag; seen=true only for check/lint/diff lines). Or anchor/bulk: edit{path?, glob?, qid?, find=..., with=..., steps?={{find,with,regex?}}, regex?=false, expect?, dry?} (expect = total replacements across all steps/files) -> {ok,written,edits_applied,files_changed,changed_paths,by_file?,mode,text} (dry=true: written=false, preview in .text). edit{} throws on a tag/find mismatch: no `if not e.ok` branch after it.
-    \\- write{path, content} | write{path, append="text"} | FS utils (help{load="fs"}): mv|cp|mkdir|rm|chmod|ln|touch|stat|disk_free|du|sha256|which|diff|tar|unzip.
+    \\- write{path, content} | write{path, append="text"} | FS utils (help{load="fs"}): stat{path}->{exists,is_file,is_dir,size,mtime_ns} | which{"a","b"}->{found,path,paths} | mv|cp|mkdir|rm|chmod|ln|touch|disk_free|du|sha256|diff|tar|unzip.
     \\- git{"status","-s"} | git{args={...}, dir?, expect?} -> {ok,exit,text,stdout,stderr} (.stdout; help{load="git"}; lines->rows: %{system.ref_compose}).
     \\%{codemode.run_line}%{codemode.lua_line}
     ,
     .core_read =
     \\
     \\Read FS & Exec:
-    \\- FS utils (help{load="fs"}): stat|disk_free|du|sha256|which|diff|tar|unzip (writes gated).
+    \\- FS utils (help{load="fs"}): stat{path}->{exists,is_file,is_dir,size,mtime_ns} | which{"a","b"}->{found,path,paths} | disk_free|du|sha256|diff|tar|unzip (writes gated).
     \\- git{"status","-s"} | git{args={...}, dir?, expect?} -> {ok,exit,text,stdout,stderr} (log/diff/show; .stdout; help{load="git"}; lines->rows: %{system.ref_compose}).
     \\%{codemode.run_line}%{codemode.lua_line}
     \\Read-only role: edits, writes, and git writes are refused; report the needed change.
     ,
     .check_line =
-    \\- check{paths?} -> {ok,report,text,items} (fast lint/typecheck; no throw; prefer over run{}; default=uncommitted).
+    \\- check{paths?} -> {ok,report,text,items} (item:{path,line,col,severity,message,symbol?}; fast lint/typecheck; no throw; prefer over run{}; default=uncommitted).
     \\
     ,
     .tests_line =
-    \\- tests{packages?, names?, seconds?} -> {ok,passed,failed,skipped,failures,text,exit} (no throw; names=test-name filter; ok=true on packages=all ran).
+    \\- tests{packages?, names?, seconds?} -> {ok,passed,failed,skipped,failures,text,exit} (failure:{name,path?,line?,message?}; no throw; names=test-name filter; ok=true on packages=all ran).
     \\
     ,
     .mcp_line =

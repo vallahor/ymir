@@ -865,7 +865,7 @@ const Checker = struct {
         const open_p = std.mem.findScalar(u8, trimmed, '(') orelse {
             if (do_report) {
                 const msg = try self.arena.print(
-                    "agg: unknown aggregation \"{s}\" (use count, count_if(col), count_distinct(col), sum(col), avg(col), min(col), max(col), first(col))",
+                    "agg: unknown aggregation \"{s}\" (use count, count_if(col), count_distinct(col), count_distinct_if(col, expr), sum(col), avg(col), min(col), max(col), first(col))",
                     .{trimmed},
                 );
                 try self.report(line, msg);
@@ -875,11 +875,23 @@ const Checker = struct {
         if (trimmed[trimmed.len - 1] != ')') return .any;
         const op_name = std.mem.trim(u8, trimmed[0..open_p], " \t");
         const col_name = std.mem.trim(u8, trimmed[open_p + 1 .. trimmed.len - 1], " \t");
-        const AggFn = enum { count, count_if, count_distinct, sum, avg, min, max, first, collect, collect_distinct };
+        const AggFn = enum {
+            count,
+            count_if,
+            count_distinct,
+            count_distinct_if,
+            sum,
+            avg,
+            min,
+            max,
+            first,
+            collect,
+            collect_distinct,
+        };
         const agg_fn = std.meta.stringToEnum(AggFn, op_name) orelse {
             if (do_report) {
                 const msg = try self.arena.print(
-                    "agg: unknown function \"{s}\" in \"{s}\" (valid: count, count_if, count_distinct, sum, avg, min, max, first, collect, collect_distinct)",
+                    "agg: unknown function \"{s}\" in \"{s}\" (valid: count, count_if, count_distinct, count_distinct_if, sum, avg, min, max, first, collect, collect_distinct)",
                     .{ op_name, trimmed },
                 );
                 try self.report(line, msg);
@@ -893,6 +905,27 @@ const Checker = struct {
                         for (cl.atoms[0..cl.len]) |at| {
                             if (at.field.len > 0) {
                                 _ = try self.check_col_exists(base, at.field, "agg", line);
+                            }
+                        }
+                    }
+                }
+            }
+            return .int;
+        }
+        if (agg_fn == .count_distinct_if) {
+            if (std.mem.findScalar(u8, col_name, ',')) |cm| {
+                const distinct_col = std.mem.trim(u8, col_name[0..cm], " \t");
+                const cond_raw = std.mem.trim(u8, col_name[cm + 1 ..], " \t");
+                if (do_report and distinct_col.len > 0 and !std.mem.eql(u8, distinct_col, "*")) {
+                    _ = try self.check_col_exists(base, distinct_col, "agg", line);
+                }
+                if (data_helpers.parse_count_if_compound(cond_raw)) |ci| {
+                    if (do_report) {
+                        for (ci.clauses[0..ci.len]) |cl| {
+                            for (cl.atoms[0..cl.len]) |at| {
+                                if (at.field.len > 0) {
+                                    _ = try self.check_col_exists(base, at.field, "agg", line);
+                                }
                             }
                         }
                     }
@@ -918,7 +951,7 @@ const Checker = struct {
             }
         }
         return switch (agg_fn) {
-            .count, .count_if, .count_distinct, .sum, .avg => .int,
+            .count, .count_if, .count_distinct, .count_distinct_if, .sum, .avg => .int,
             .min, .max, .first => if (base.find_col(base_col_name)) |c| c.ty else .any,
             .collect, .collect_distinct => .any,
         };

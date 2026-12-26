@@ -631,14 +631,14 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         ) != null);
         try testing.expect(std.mem.find(u8, desc, "skill{load=\"name\"}->str") != null);
         try testing.expect(std.mem.find(u8, desc, "wait{mail=true,seconds?=30}") != null);
-        try testing.expect(std.mem.find(u8, desc, "stat|disk_free|du|sha256|which|diff") != null);
+        try testing.expect(std.mem.find(u8, desc, "stat{path}->") != null);
         try testing.expect(std.mem.find(u8, desc, "sessions|plans|procs") != null);
         try testing.expect(std.mem.find(u8, desc, "Help: help{db=\"session\"") != null);
         try testing.expect(std.mem.find(u8, desc, "schema=true") != null);
         try testing.expect(std.mem.find(u8, desc, "contract(\"name\")") != null);
         try testing.expect(std.mem.find(u8, desc, "do not wrap run/git") != null);
         try testing.expect(std.mem.find(u8, desc, "Collection (#ref:orm:") != null);
-        try testing.expect(std.mem.find(u8, desc, "no .stdout") != null);
+        try testing.expect(std.mem.find(u8, desc, "stdout==text") != null);
         try testing.expect(std.mem.find(u8, desc, ".stdout; help{load=\"git\"}") != null);
         try testing.expect(std.mem.find(u8, desc, "- files{path?, glob?, depth?}") != null);
         try testing.expect(std.mem.find(u8, desc, "- symbols{kind?=\"defs\"|\"refs\"|\"callers\"") != null);
@@ -884,7 +884,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "into=\"<dir|file>\"") != null);
     try testing.expect(std.mem.find(u8, main_desc, "never poll") != null);
     try testing.expect(std.mem.find(u8, main_desc, "schema=true") != null);
-    try testing.expect(std.mem.find(u8, main_desc, "re.match/find/find_all/gsub") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "re.match(s,pat)->") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":or_else(fb|fn)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "json=true -> .data") != null);
     try testing.expect(std.mem.find(u8, main_desc, "jsonl=true -> .rows") != null);

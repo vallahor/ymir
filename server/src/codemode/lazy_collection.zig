@@ -1626,7 +1626,8 @@ pub const Store = struct {
         // Swap materialized result into the lazy TableId in-place.
         if (target.target_table != .none) {
             if (cur.kind == .table) {
-                const is_more = value.truthy(value.raw_get_str(&ev.o, cur.u.t, "more"));
+                const is_more = value.truthy(value.raw_get_str(&ev.o, cur.u.t, "more")) or
+                    ev.o.tables.items(.more)[@backingInt(cur.u.t)];
                 swap_table_into(ev, target.target_table, cur.u.t);
                 if (is_more and target.plan_id != 0) {
                     try self.partial_plans.put(ev.arena, target.target_table, target.plan_id);
@@ -3107,16 +3108,41 @@ fn is_pushable_agg_spec(ev: *const Eval, spec_t: TableId, is_sql: bool) bool {
         if (expr[expr.len - 1] != ')') return false;
         const op_s = std.mem.trim(u8, expr[0..open_p], " \t");
         const col_s = std.mem.trim(u8, expr[open_p + 1 .. expr.len - 1], " \t");
-        const PushAgg = enum { count, count_if, count_distinct, sum, avg, min, max, first, collect, collect_distinct };
+        const PushAgg = enum {
+            count,
+            count_if,
+            count_distinct,
+            count_distinct_if,
+            sum,
+            avg,
+            min,
+            max,
+            first,
+            collect,
+            collect_distinct,
+        };
         const push_op = std.meta.stringToEnum(PushAgg, op_s) orelse return false;
         if (is_sql) {
             switch (push_op) {
                 .count, .sum, .avg, .min, .max => {},
-                .count_if, .count_distinct, .first, .collect, .collect_distinct => return false,
+                .count_if,
+                .count_distinct,
+                .count_distinct_if,
+                .first,
+                .collect,
+                .collect_distinct,
+                => return false,
             }
         }
         if (push_op == .count_if) {
             const parsed = data_helpers.parse_count_if_expr(col_s) orelse return false;
+            if (parsed.field.len == 0 or std.mem.findScalar(u8, parsed.field, '.') != null) return false;
+        } else if (push_op == .count_distinct_if) {
+            const cm = std.mem.findScalar(u8, col_s, ',') orelse return false;
+            const base_col = std.mem.trim(u8, col_s[0..cm], " \t");
+            const cond_s = std.mem.trim(u8, col_s[cm + 1 ..], " \t");
+            if (base_col.len == 0 or std.mem.findScalar(u8, base_col, '.') != null) return false;
+            const parsed = data_helpers.parse_count_if_expr(cond_s) orelse return false;
             if (parsed.field.len == 0 or std.mem.findScalar(u8, parsed.field, '.') != null) return false;
         } else if (push_op == .collect or push_op == .collect_distinct) {
             const base_col = if (std.mem.findScalar(u8, col_s, ',')) |cm| blk: {
@@ -3583,8 +3609,15 @@ fn adapt_result(ev: *Eval, decoded: Value, mode: AdaptMode) LuaFailure!Value {
         .rows_list, .agg_rows => {
             if (rows_of(ev, decoded)) |rt| {
                 // Rows of a decoded result are a list as those of a helper are.
-                const tag = &ev.o.tables.items(.meta)[@backingInt(rt)];
+                const ti = @backingInt(rt);
+                const tag = &ev.o.tables.items(.meta)[ti];
                 if (tag.* == .none) tag.* = .array;
+                const mv = value.raw_get_str(&ev.o, decoded.u.t, "more");
+                if (value.truthy(mv)) ev.o.tables.items(.more)[ti] = true;
+                const tv = value.raw_get_str(&ev.o, decoded.u.t, "total");
+                if (tv.kind == .int and tv.u.i >= 0 and tag.* == .array) {
+                    value.set_array_total(&ev.o, rt, tv.u.i);
+                }
                 return value.table_value(rt);
             }
             return value.table_value(try value.new_table(&ev.o, ev.arena, 0, .array));
@@ -3685,6 +3718,7 @@ fn swap_table_into(ev: *Eval, dst: TableId, src: TableId) void {
     ev.o.tables.items(.text_key)[di] = ev.o.tables.items(.text_key)[si];
     ev.o.tables.items(.handle)[di] = ev.o.tables.items(.handle)[si];
     ev.o.tables.items(.lazy_plan)[di] = 0;
+    ev.o.tables.items(.more)[di] = ev.o.tables.items(.more)[si];
 
     ev.o.tables.items(.arr)[si] = .empty;
     ev.o.tables.items(.keys)[si] = .empty;
@@ -3692,6 +3726,8 @@ fn swap_table_into(ev: *Eval, dst: TableId, src: TableId) void {
     ev.o.tables.items(.index)[si] = .empty;
     ev.o.tables.items(.lazy_plan)[si] = 0;
     ev.o.tables.items(.soft_error)[si] = false;
+    ev.o.tables.items(.more)[si] = false;
+    ev.o.tables.items(.handle)[si] = 0;
 }
 
 fn split_batch_texts(arena: Allocator, full_text: []const u8, count: usize) Allocator.Error![][]const u8 {

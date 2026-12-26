@@ -292,12 +292,12 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .kind = .builtin,
         .summary = "Run builds, tests, and project scripts (native fast-path for unambiguous " ++
             "reads; OS-neutral shell fallback with background jobs).",
-        .signature = "run{cmd|argv|job, cwd?, env?, timeout?, background?, wait?, expect?}",
+        .signature = "run{cmd|argv|cmds|job, cwd?, env?, timeout?, background?, wait?, expect?}",
         .example = "text(run{cmd=\"zig build check\"})",
         .tags = &.{ "shell", "command", "build", "exec", "run", "script", "process", "job" },
         .args = &.{
-            "cmd",    "argv", "cwd", "dir", "env", "timeout", "background", "job", "wait", "kill",
-            "expect",
+            "cmd",  "argv",   "cmds", "cwd", "dir", "env", "timeout", "background", "job", "wait",
+            "kill", "expect",
         },
     },
     .{
@@ -699,13 +699,13 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .example = "return files{path=\"src\", glob=\"!*_test.zig\"}" ++
             ":where{ext=\"zig\"}:agg(\"dir\", {n=\"count\", bytes=\"sum(bytes)\"}, \"-bytes\")",
         .tags = &.{
-            "where",  "where_any", "having",     "filter",    "reject",    "rename",    "extend",    "pluck",     "map",     "flat_map", "partition",   "or_else",
-            "count",  "count_by",  "uniq",       "distinct",  "group_by",  "sort_by",   "order_by",  "take",      "limit",   "drop",     "offset",      "sum",
-            "stats",  "first",     "last",       "min_by",    "max_by",    "any",       "every",     "none",      "reverse", "compact",  "chunk",       "zip",
-            "pipe",   "join_by",   "inner_join", "left_join", "semi_join", "intersect", "anti_join", "except",    "agg",     "top_per",  "window",      "extract",
-            "union",  "concat",    "union_all",  "index_by",  "keys",      "values",    "entries",   "enumerate", "split",   "join",     "parse_files", "sections",
-            "data",   "rows",      "shape",      "dedup",     "sort",      "group",     "rank",      "top",       "lazy",    "pipeline", "toon",        "table",
-            "either", "errors",    "recover",    "fallback",
+            "where", "where_any", "having",     "filter",    "reject",    "rename",    "extend",    "pluck",     "map",     "flat_map", "partition",   "or_else",
+            "count", "count_by",  "uniq",       "distinct",  "group_by",  "sort_by",   "order_by",  "take",      "limit",   "drop",     "offset",      "sum",
+            "stats", "first",     "last",       "min_by",    "max_by",    "any",       "every",     "none",      "reverse", "compact",  "chunk",       "zip",
+            "pipe",  "join_by",   "inner_join", "left_join", "semi_join", "intersect", "anti_join", "except",    "agg",     "top_per",  "window",      "extract",
+            "union", "concat",    "union_all",  "index_by",  "keys",      "values",    "entries",   "enumerate", "split",   "join",     "parse_files", "sections",
+            "range", "iterate",   "take_while", "scan",      "data",      "rows",      "shape",     "dedup",     "sort",    "group",    "rank",        "top",
+            "lazy",  "pipeline",  "toon",       "table",     "either",    "errors",    "recover",   "fallback",
         },
     },
     .{

@@ -379,6 +379,9 @@ pub fn classify_in_root(
     };
 }
 
+pub fn is_shell_word(word: []const u8) bool {
+    return shell_redirect.is_shell(word);
+}
 /// The input to judge for `input`: `sh -c '<one simple command>'` is judged as that command. A
 /// script with a pipe, a list, a loop, a substitution or a variable is itself.
 pub fn judged_input(

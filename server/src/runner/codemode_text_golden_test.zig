@@ -819,21 +819,20 @@ test "codemode description examples: each published chain runs on the real tools
     const examples = [_]Example{
         .{
             .code =
-            \\for _,i in ipairs(grep({pattern=[=[old_name\(]=],path="src"},
-            \\  {structured=true}).items) do
+            \\grep({pattern=[=[old_name\(]=],path="src"},{structured=true}).items:each(function(i)
             \\  text(read{path=i.path,offset=math.max(i.line-2,1),limit=5})
             \\  edit{path=i.path,line=i.line,
             \\    replace=(i.text:gsub("old_name%(","new_name("))}
-            \\end
+            \\end)
             ,
             .after = "text(read{path='src/b.go', whole=true}.content)",
             .want = &.{"package a\n\nfunc b() { new_name() }\n"},
         },
         .{
             .code =
-            \\for _,r in ipairs(read{path="bench.json", json=true}.data.runs) do
+            \\read{path="bench.json", json=true}.data.runs:each(function(r)
             \\  text(fmt("%-10s %5.1f s %3d errors",r.model,r.seconds,r.errors))
-            \\end
+            \\end)
             ,
             .want = &.{"haiku       12.5 s   2 errors"},
         },
@@ -858,8 +857,8 @@ test "codemode description examples: each published chain runs on the real tools
         },
         .{
             .code =
-            \\local v=read{path="bench.json", json=true}.data; local r=v.runs[1]; local n=0
-            \\for _,row in ipairs(read{path="f.jsonl", jsonl=true}.rows) do n=n+1 end
+            \\local v=read{path="bench.json", json=true}.data; local r=v.runs[1]
+            \\local n=#read{path="f.jsonl", jsonl=true}.rows
             \\local s="v12"; local name,x=r.model,r.seconds
             \\text(r.model.." "..r.seconds.."|"..n.." lines|"..re.gsub(s,[=[\d+]=],"N").." "..
             \\  select(2,re.gsub(s,[=[\d+]=],"N")).."|"..fmt("%-8s %5.1f",name,x))
@@ -881,7 +880,7 @@ test "codemode description examples: each published chain runs on the real tools
         .{
             .code =
             \\local r=grep({pattern="main",path="src"},{structured=true})
-            \\for _,i in ipairs(r.items) do text(i.path..":"..i.line.." "..i.text) end
+            \\r.items:each(function(i) text(i.path..":"..i.line.." "..i.text) end)
             ,
             .want = &.{"src/a.c:2 int main(void)"},
         },
@@ -915,9 +914,10 @@ test "codemode description examples: each published chain runs on the real tools
             \\local s=[==[literal ]=] here]==]; assert(s=="literal ]=] here")
             \\local t=[=edit[nested [=[raw]=] and [==[deep]==] text]=edit]
             \\assert(t=="nested [=[raw]=] and [==[deep]==] text")
-            \\local a,b=1,2; assert(a+b==3); local n=0; for _,v in ipairs({1,2}) do n=n+v end
-            \\for k,v in pairs({a=1}) do assert(k=="a" and v==1) end
-            \\for line in string.lines("a\nb") do assert(type(line)=="string"); n=n+1 end
+            \\local a,b=1,2; assert(a+b==3)
+            \\local n=({1,2}):reduce(0,function(acc,v) return acc+v end)
+            \\({a=1}):entries():each(function(e) assert(e.key=="a" and e.value==1) end)
+            \\("a\nb"):split("\n"):each(function(line) assert(type(line)=="string"); n=n+1 end)
             \\assert(n==5)
             \\assert(re.match("v12",[=[\d+]=])=="12" and string.match("v12","%d+")=="12")
             \\return "ok"
@@ -938,7 +938,8 @@ test "codemode description examples: each published chain runs on the real tools
             \\assert(e:find("run: .ok/.exit/.text/.tail",1,true),e)
             \\assert(not e:find(".out",1,true),e)
             \\local r=run({cmd="printf actual"},{structured=true})
-            \\assert(r.exit==0 and type(r.text)=="string" and r.out==nil); return "ok"
+            \\local ok_out, e_out = pcall(function() return r.out end)
+            \\assert(r.exit==0 and type(r.text)=="string" and r.stdout==r.text and not ok_out and e_out:find("has no field out",1,true)); return "ok"
             ,
             .want = &.{"ok"},
         },

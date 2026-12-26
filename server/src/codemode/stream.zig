@@ -178,6 +178,8 @@ pub const Config = struct {
     bash_preferred: ?bool = null,
     /// See `codemode.Options.loop_notes`.
     loop_notes: bool = false,
+    /// See `codemode.Options.reject_loops`.
+    reject_loops: bool = false,
     /// See `codemode.Options.takes_images`.
     takes_images: bool = true,
     /// The session's kept run (codemode Options.kept): the run thread only tests it for null;
@@ -655,6 +657,7 @@ fn run_main(stream: *Stream) void {
         .outcome = stream.config.outcome,
         .bash_preferred = stream.config.bash_preferred,
         .loop_notes = stream.config.loop_notes,
+        .reject_loops = stream.config.reject_loops,
         .takes_images = stream.config.takes_images,
         .kept = stream.config.kept,
         .budget_inputs = stream.config.budget_inputs,

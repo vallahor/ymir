@@ -176,11 +176,28 @@ pub const Table = struct {
     mt: TableId = .none,
     /// Meta.text: the field that holds the text ("text").
     text_key: Str = .empty,
-    /// Meta.handle: a host object handle, opaque; 0 is none.
+    /// Meta.handle: host object handle (0 = none). Meta.array: total_rows + 1 (0 = unset).
     handle: u32 = 0,
     /// Pending lazy collection plan ID (1-based; 0 = materialized/normal table). Fits in tail pad.
     lazy_plan: u32 = 0,
+    /// Array-collection truncation flag (true when scan or :limit/:take cut rows). Fits in pad.
+    more: bool = false,
 };
+
+pub fn array_total(o: *const Objects, t: TableId) ?u32 {
+    const ti = @backingInt(t);
+    if (o.tables.items(.meta)[ti] != .array) return null;
+    const raw = o.tables.items(.handle)[ti];
+    return if (raw == 0) null else raw - 1;
+}
+
+pub fn set_array_total(o: *Objects, t: TableId, total: i64) void {
+    const ti = @backingInt(t);
+    assert(o.tables.items(.meta)[ti] == .array);
+    if (total < 0) return;
+    const clamped: u32 = @intCast(@min(@as(u64, @intCast(total)), std.math.maxInt(u32) - 1));
+    o.tables.items(.handle)[ti] = clamped + 1;
+}
 pub fn is_soft_error(o: *const Objects, v: Value) bool {
     return v.kind == .table and o.tables.items(.soft_error)[@backingInt(v.u.t)];
 }

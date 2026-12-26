@@ -206,9 +206,9 @@ const SingleReturn = enum {
     fn wrong_field_hint(self: SingleReturn, field: []const u8) ?[]const u8 {
         return switch (self) {
             .run => if (std.meta.stringToEnum(
-                enum { stdout, stderr, output, code, status, report },
+                enum { stderr, output, code, status, report },
                 field,
-            ) != null) "{ok, exit, state, text, tail, ms, job}" else null,
+            ) != null) "{ok, exit, state, text, stdout, tail, ms, job}" else null,
             .read => if (std.meta.stringToEnum(
                 enum { body, output, stdout },
                 field,
@@ -860,8 +860,8 @@ test "codemode name_check: known-wrong alias field reads on single-return locals
 
     try testing.expect(std.mem.find(
         u8,
-        (try test_check_source(arena, &parser, "local r = run{cmd='x'}; text(r.stdout)")).?,
-        "r.stdout: run{} result has no field 'stdout'",
+        (try test_check_source(arena, &parser, "local r = run{cmd='x'}; text(r.output)")).?,
+        "r.output: run{} result has no field 'output'",
     ) != null);
     try testing.expect(std.mem.find(
         u8,

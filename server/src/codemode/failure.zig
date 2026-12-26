@@ -86,17 +86,18 @@ pub const READS_MAX: u32 = 256;
 
 /// Global functions of the base library and of the codemode globals that only compute.
 const PURE_GLOBALS = std.StaticStringMap(void).initComptime(.{
-    .{"ipairs"},   .{"pairs"},   .{"next"},      .{"select"},    .{"type"},        .{"tostring"},
-    .{"tonumber"}, .{"error"},   .{"assert"},    .{"rawget"},    .{"rawequal"},    .{"rawlen"},
-    .{"unpack"},   .{"text"},    .{"print"},     .{"filter"},    .{"map"},         .{"flat_map"},
-    .{"each"},     .{"reduce"},  .{"take"},      .{"top"},       .{"slice"},       .{"contains"},
-    .{"agg"},      .{"union"},   .{"concat"},    .{"count"},     .{"count_by"},    .{"group_by"},
-    .{"index_by"}, .{"sort_by"}, .{"uniq"},      .{"sum"},       .{"stats"},       .{"first"},
-    .{"join"},     .{"split"},   .{"pick"},      .{"entries"},   .{"partition"},   .{"or_else"},
-    .{"keys"},     .{"values"},  .{"trim"},      .{"replace"},   .{"starts_with"}, .{"ends_with"},
-    .{"reject"},   .{"drop"},    .{"last"},      .{"min_by"},    .{"max_by"},      .{"any"},
-    .{"every"},    .{"none"},    .{"reverse"},   .{"compact"},   .{"chunk"},       .{"zip"},
-    .{"pipe"},     .{"join_by"}, .{"left_join"}, .{"semi_join"}, .{"anti_join"},
+    .{"ipairs"},   .{"pairs"},      .{"next"},      .{"select"},    .{"type"},        .{"tostring"},
+    .{"tonumber"}, .{"error"},      .{"assert"},    .{"rawget"},    .{"rawequal"},    .{"rawlen"},
+    .{"unpack"},   .{"text"},       .{"print"},     .{"filter"},    .{"map"},         .{"flat_map"},
+    .{"each"},     .{"reduce"},     .{"take"},      .{"top"},       .{"slice"},       .{"contains"},
+    .{"agg"},      .{"union"},      .{"concat"},    .{"count"},     .{"count_by"},    .{"group_by"},
+    .{"index_by"}, .{"sort_by"},    .{"uniq"},      .{"sum"},       .{"stats"},       .{"first"},
+    .{"join"},     .{"split"},      .{"pick"},      .{"entries"},   .{"partition"},   .{"or_else"},
+    .{"keys"},     .{"values"},     .{"trim"},      .{"replace"},   .{"starts_with"}, .{"ends_with"},
+    .{"reject"},   .{"drop"},       .{"last"},      .{"min_by"},    .{"max_by"},      .{"any"},
+    .{"every"},    .{"none"},       .{"reverse"},   .{"compact"},   .{"chunk"},       .{"zip"},
+    .{"pipe"},     .{"join_by"},    .{"left_join"}, .{"semi_join"}, .{"anti_join"},   .{"range"},
+    .{"iterate"},  .{"take_while"}, .{"scan"},
 });
 /// Library tables whose functions only compute (table.insert and the like change a table the
 /// script holds, not the world).
@@ -108,20 +109,20 @@ const ChangingLibrary = enum { table };
 /// Pure string and data-helper methods (s:find(...), xs:filter(...)): they only compute
 /// (any script callback argument is still walked for effects).
 const PURE_METHODS = std.StaticStringMap(void).initComptime(.{
-    .{"byte"},        .{"find"},       .{"format"},    .{"gmatch"},   .{"gsub"},     .{"len"},
-    .{"lower"},       .{"match"},      .{"rep"},       .{"reverse"},  .{"sub"},      .{"upper"},
-    .{"starts_with"}, .{"trim"},       .{"lines"},     .{"starts"},   .{"ends"},     .{"split"},
-    .{"ends_with"},   .{"contains"},   .{"replace"},   .{"slice"},    .{"filter"},   .{"map"},
-    .{"flat_map"},    .{"take"},       .{"top"},       .{"agg"},      .{"union"},    .{"concat"},
-    .{"count"},       .{"count_by"},   .{"group_by"},  .{"index_by"}, .{"sort_by"},  .{"uniq"},
-    .{"sum"},         .{"stats"},      .{"first"},     .{"join"},     .{"pick"},     .{"entries"},
-    .{"partition"},   .{"or_else"},    .{"each"},      .{"reduce"},   .{"reject"},   .{"drop"},
-    .{"last"},        .{"min_by"},     .{"max_by"},    .{"any"},      .{"every"},    .{"none"},
-    .{"compact"},     .{"chunk"},      .{"zip"},       .{"pipe"},     .{"join_by"},  .{"left_join"},
-    .{"semi_join"},   .{"anti_join"},  .{"where"},     .{"select"},   .{"extend"},   .{"pluck"},
-    .{"having"},      .{"order_by"},   .{"offset"},    .{"limit"},    .{"distinct"}, .{"top_per"},
-    .{"window"},      .{"inner_join"}, .{"union_all"}, .{"extract"},  .{"re_match"}, .{"re_find"},
-    .{"re_find_all"}, .{"re_gsub"},
+    .{"byte"},        .{"find"},       .{"format"},     .{"gmatch"},   .{"gsub"},     .{"len"},
+    .{"lower"},       .{"match"},      .{"rep"},        .{"reverse"},  .{"sub"},      .{"upper"},
+    .{"starts_with"}, .{"trim"},       .{"lines"},      .{"starts"},   .{"ends"},     .{"split"},
+    .{"ends_with"},   .{"contains"},   .{"replace"},    .{"slice"},    .{"filter"},   .{"map"},
+    .{"flat_map"},    .{"take"},       .{"top"},        .{"agg"},      .{"union"},    .{"concat"},
+    .{"count"},       .{"count_by"},   .{"group_by"},   .{"index_by"}, .{"sort_by"},  .{"uniq"},
+    .{"sum"},         .{"stats"},      .{"first"},      .{"join"},     .{"pick"},     .{"entries"},
+    .{"partition"},   .{"or_else"},    .{"each"},       .{"reduce"},   .{"reject"},   .{"drop"},
+    .{"last"},        .{"min_by"},     .{"max_by"},     .{"any"},      .{"every"},    .{"none"},
+    .{"compact"},     .{"chunk"},      .{"zip"},        .{"pipe"},     .{"join_by"},  .{"left_join"},
+    .{"semi_join"},   .{"anti_join"},  .{"where"},      .{"select"},   .{"extend"},   .{"pluck"},
+    .{"having"},      .{"order_by"},   .{"offset"},     .{"limit"},    .{"distinct"}, .{"top_per"},
+    .{"window"},      .{"inner_join"}, .{"union_all"},  .{"extract"},  .{"re_match"}, .{"re_find"},
+    .{"re_find_all"}, .{"re_gsub"},    .{"take_while"}, .{"scan"},
 });
 /// Result pipe methods that only read (pagination and piped reads).
 const READ_METHODS = std.StaticStringMap(void).initComptime(.{
@@ -695,47 +696,90 @@ pub fn stmt_at(stmts: []const Stmt, line: u32) ?usize {
 /// The bytes of a list expression that `loop_note` repeats; a longer one is named `xs`.
 const LOOP_LIST_MAX = 60;
 
-/// The rewrite of the first list loop (`for _, v in ipairs(xs) do`) of a script, with the names
+/// The rewrite of the first Lua loop (`for`/`while`/`repeat`) of a script, with the names
 /// of that loop, or "" when the script has none. A model copies the form that it sees last, so
-/// the note shows its own loop as `:map` and does not only name the rule.
+/// the note shows its own loop as a functional pipeline and does not only name the rule.
 pub fn loop_note(arena: Allocator, ast: *const Ast) Allocator.Error![]const u8 {
     const Iterator = enum { ipairs, pairs };
-    var first: ?struct { line: u32, over: Iterator } = null;
+    const LoopKind = enum { ipairs, pairs, gen_other, num_for, while_loop, repeat_loop };
+    var first: ?struct { line: u32, kind: LoopKind } = null;
     var count: u32 = 0;
     for (ast.nodes.items(.kind), 0..) |kind, id| {
-        if (kind != .gen_for) continue;
-        const loop = ast.full(@intCast(id));
-        const sources = ast.span_ids(loop.list);
-        if (sources.len != 1) continue;
-        const call = ast.full(sources[0]);
-        if (call.kind != .call) continue;
-        const callee = ast.full(call.a);
-        if (callee.kind != .global or callee.a != 0) continue;
-        const over = std.meta.stringToEnum(Iterator, ast.name_text(callee.name)) orelse continue;
+        const loop_kind: LoopKind = switch (kind) {
+            .gen_for => blk: {
+                const loop = ast.full(@intCast(id));
+                const sources = ast.span_ids(loop.list);
+                if (sources.len == 1) {
+                    const call = ast.full(sources[0]);
+                    if (call.kind == .call) {
+                        const callee = ast.full(call.a);
+                        if (callee.kind == .global and callee.a == 0) {
+                            if (std.meta.stringToEnum(Iterator, ast.name_text(callee.name))) |over| {
+                                break :blk switch (over) {
+                                    .ipairs => .ipairs,
+                                    .pairs => .pairs,
+                                };
+                            }
+                        }
+                    }
+                }
+                break :blk .gen_other;
+            },
+            .num_for => .num_for,
+            .while_stmt => .while_loop,
+            .repeat_stmt => .repeat_loop,
+            else => continue,
+        };
         count += 1;
         const line: u32 = @intCast(@max(ast.nodes.items(.line)[id], 1));
-        if (first == null or line < first.?.line) first = .{ .line = line, .over = over };
+        if (first == null or line < first.?.line) first = .{ .line = line, .kind = loop_kind };
     }
     const loop = first orelse return "";
     const more = if (count > 1) try arena.print(" ({d} loops in this script)", .{count}) else "";
     const text = source_line(ast.source, loop.line);
-    const names = between(text, "for ", " in ") orelse "_, x";
-    const item = std.mem.trim(u8, names[if (std.mem.findScalarLast(u8, names, ',')) |comma|
-        comma + 1
-    else
-        0..], " \t");
-    const list = loop_list(text, @tagName(loop.over));
-    return switch (loop.over) {
-        .ipairs => arena.print(
-            "loop: line {d} is a for/ipairs loop{s}. Write it {s}:map(function({s}) ... return " ++
-                "value end). run{{}}, edit{{}} and other effects work in the callback; " ++
-                ":flat_map nests, :where(p) filters, :first(p) stops early.",
-            .{ loop.line, more, list, item },
+    return switch (loop.kind) {
+        .ipairs => blk: {
+            const names = between(text, "for ", " in ") orelse "_, x";
+            const item = std.mem.trim(u8, names[if (std.mem.findScalarLast(u8, names, ',')) |comma|
+                comma + 1
+            else
+                0..], " \t");
+            const list = loop_list(text, "ipairs");
+            break :blk arena.print(
+                "loop: line {d} is a for/ipairs loop{s}. Write it {s}:map(function({s}) ... return " ++
+                    "value end). run{{}}, edit{{}} and other effects work in the callback; " ++
+                    ":flat_map nests, :where(p) filters, :each(fn) stops on return false, :first(p) stops early.",
+                .{ loop.line, more, list, item },
+            );
+        },
+        .pairs => blk: {
+            const list = loop_list(text, "pairs");
+            break :blk arena.print(
+                "loop: line {d} is a for/pairs loop{s}. Write it {s}:entries():map(function(e) ... " ++
+                    "return value end) with e.key and e.value.",
+                .{ loop.line, more, list },
+            );
+        },
+        .gen_other => arena.print(
+            "loop: line {d} is a for-in loop{s}. Rewrite as xs:map/:each/:reduce/:flat_map or " ++
+                "re.find_all(s, pat):map(fn) (never recursion as a loop substitute).",
+            .{ loop.line, more },
         ),
-        .pairs => arena.print(
-            "loop: line {d} is a for/pairs loop{s}. Write it {s}:entries():map(function(e) ... " ++
-                "return value end) with e.key and e.value.",
-            .{ loop.line, more, list },
+        .num_for => blk: {
+            const var_name = std.mem.trim(u8, between(text, "for ", "=") orelse "i", " \t");
+            const bounds_raw = between(text, "=", " do") orelse "1, n";
+            const bounds = std.mem.trim(u8, bounds_raw, " \t");
+            const shown_bounds = if (bounds.len > 0 and bounds.len <= LOOP_LIST_MAX) bounds else "1, n";
+            break :blk arena.print(
+                "loop: line {d} is a numeric for loop{s}. Write it range({s}):map(function({s}) ... " ++
+                    "return value end) (or :each/:reduce/:scan; never recursion as a loop substitute).",
+                .{ loop.line, more, shown_bounds, if (var_name.len > 0) var_name else "i" },
+            );
+        },
+        .while_loop, .repeat_loop => arena.print(
+            "loop: line {d} is a {s} loop{s}. Use iterate(init, fn, max), xs:take_while(fn), " ++
+                "xs:scan(init, fn), or xs:each(fn) (return false to stop; never recursion as a loop substitute).",
+            .{ loop.line, if (loop.kind == .while_loop) "while" else "repeat", more },
         ),
     };
 }
@@ -1377,7 +1421,18 @@ test "codemode failure: a list loop is shown back as :map with its own names" {
         .{ .source = "for _, f in ipairs(r.files) do end", .want = "r.files:map(function(f)" },
         .{ .source = "for k, v in pairs(t) do end", .want = "Write it t:entries():map(" },
         .{ .source = "return xs:map(function(x) return x end)", .want = "" },
-        .{ .source = "for i = 1, 3 do end\nfor l in string.lines(s) do end", .want = "" },
+        .{
+            .source = "for i = 1, 3 do end\nfor l in string.lines(s) do end",
+            .want = "line 1 is a numeric for loop (2 loops in this script). Write it range(1, 3):map(function(i)",
+        },
+        .{
+            .source = "while x < 5 do x = x + 1 end",
+            .want = "line 1 is a while loop. Use iterate(init, fn, max), xs:take_while(fn)",
+        },
+        .{
+            .source = "repeat x = x + 1 until x > 5",
+            .want = "line 1 is a repeat loop. Use iterate(init, fn, max)",
+        },
     };
     for (cases) |case| {
         var parser: @import("../lua/parser.zig") = undefined;

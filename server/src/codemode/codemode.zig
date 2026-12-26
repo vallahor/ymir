@@ -444,6 +444,8 @@ pub const Options = struct {
     /// True: the reader of the result is a model, so a list loop of the script comes back with its
     /// `:map` form. A program that reads the text gets the text only.
     loop_notes: bool = false,
+    /// True: refuse `for`/`while`/`repeat` loops before running any code, returning `loop_note`.
+    reject_loops: bool = false,
     /// True when the active model accepts image tool-result blocks.
     /// False keeps `img{}` non-failing with `attached = 0` and numeric outputs intact.
     takes_images: bool = true,
@@ -995,6 +997,8 @@ const Runner = struct {
     scan_notes: std.ArrayList([]const u8) = .empty,
     /// The rewrite of a list loop of this script (`failure.loop_note`); empty: none.
     loop_note: []const u8 = "",
+    /// Actionable rewrite note when a script used `sh -c` for pipes or chains; empty: none.
+    sh_note: []const u8 = "",
     /// The confirmation line of the report the script filed (REPORT_FILED and the result's
     /// line); empty: none.
     filed: []const u8 = "",
@@ -2237,6 +2241,14 @@ fn run_parsed(
         const text = if (hint.len > 0) try arena.print("{s}\nhint: {s}", .{ body, hint }) else body;
         return read_ahead(arena, try refusal(arena, "script error", text, source.len), &options);
     }
+    if (options.reject_loops) {
+        const note = try failure_module.loop_note(arena, &parser.ast);
+        if (note.len > 0) {
+            var res = try refusal(arena, "script error", note, source.len);
+            res.refused = true;
+            return read_ahead(arena, res, &options);
+        }
+    }
     // A script with effects drops the kept run before it runs; one that only reads keeps it.
     if (options.kept) |slot| {
         const statements = try failure_module.statements(arena, &parser.ast, catalog);
@@ -2407,6 +2419,12 @@ fn resume_run(
             try arena.print("{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE }),
             ready.source.len,
         );
+    }
+    if (options.reject_loops) {
+        const note = try failure_module.loop_note(arena, &parser.ast);
+        if (note.len > 0) {
+            return keep_refused(arena, slot, k, "script error: no code ran", note, ready.source.len);
+        }
     }
     var runner: Runner = .{
         .arena = arena,
@@ -2815,6 +2833,12 @@ fn stream_verdict(
                 "run:\n{s}\n",
             .{ found.count, if (found.count == 1) "" else "s", found.text },
         ) };
+    }
+    if (s.runner.options.reject_loops) {
+        const note = try failure_module.loop_note(arena, batch.tree);
+        if (note.len > 0) {
+            return stream_refused(s, batch.tree.source, note);
+        }
     }
     // A later statement may define a name the check misses: the batch waits for the end.
     const names = s.names;
@@ -11282,8 +11306,8 @@ fn bash_run(
     return completed_bash(ev, out, metadata.u.t, ok, status_only);
 }
 
-/// Structured bash/run result: tostring and string methods work like `text_result`, and reading
-/// `r.stdout` gives a clear one-line error naming `r.text`.
+/// Structured bash/run result: tostring and string methods work like `text_result`, `r.stdout`
+/// aliases `r.text` for parity with `git{}`, and unknown fields raise the strict field error.
 fn bash_result(ev: *Eval, out: TableId) LuaFailure!Value {
     ev.o.tables.items(.meta)[@backingInt(out)] = .text;
     const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
@@ -11299,16 +11323,16 @@ fn bash_result(ev: *Eval, out: TableId) LuaFailure!Value {
 }
 
 fn bash_result_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
-    const BashMissingField = enum { stdout };
+    const t = lib.arg(args, 0);
     const k = lib.arg(args, 1);
     if (k.kind == .string) {
         const name = value.as_str(&ev.o, k);
-        if (std.meta.stringToEnum(BashMissingField, name)) |field| switch (field) {
-            .stdout => return eval.throw_at_caller(
-                ev,
-                "run: structured result has no field 'stdout'; use r.text",
-            ),
-        };
+        if (t.kind == .table and std.mem.eql(u8, name, "stdout")) {
+            return lib.ret1(ev, value.raw_get_str(&ev.o, t.u.t, "text"));
+        }
+        const str_method = value.raw_get(&ev.o, ev.string_lib, k);
+        if (str_method.kind != .nil) return lib.ret1(ev, str_method);
+        if (t.kind == .table) return lib.ret1(ev, try text_table_miss(ev, t.u.t, k));
     }
     return lib.ret1(ev, value.raw_get(&ev.o, ev.string_lib, k));
 }
@@ -12363,6 +12387,9 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
     }
     if (runner.options.loop_notes and runner.loop_note.len > 0) {
         try part(&w, arena, "", runner.loop_note);
+    }
+    if (runner.options.loop_notes and runner.sh_note.len > 0) {
+        try part(&w, arena, "", runner.sh_note);
     }
     if (runner.scan_notes.items.len > 0) {
         var footer: std.ArrayList(u8) = .empty;
@@ -18766,6 +18793,69 @@ fn quote_argv_for_shell(arena: Allocator, argv: []const []const u8) Allocator.Er
     return out.items;
 }
 
+const RUN_CMDS_MAX: usize = 32;
+
+const RunCmdEntry = struct {
+    input: run_dispatch.RunInput,
+    quoted: []const u8,
+};
+
+fn parse_run_cmds(ev: *Eval, tbl: TableId) LuaFailure![]const RunCmdEntry {
+    const len = value.raw_len(&ev.o, tbl);
+    if (len <= 0) {
+        return eval.throw_at_caller(ev, "run: cmds must be a non-empty list of commands");
+    }
+    if (len > RUN_CMDS_MAX) {
+        return eval.throw_at_caller(
+            ev,
+            try ev.arena.print("run: cmds accepts at most {d} commands", .{RUN_CMDS_MAX}),
+        );
+    }
+    const n: usize = @intCast(len);
+    const entries = try ev.arena.alloc(RunCmdEntry, n);
+    for (0..n) |idx| {
+        const item = value.raw_get(&ev.o, tbl, value.int_value(@intCast(idx + 1)));
+        if (item.kind == .string) {
+            const s = std.mem.trim(u8, value.as_str(&ev.o, item), " \t\r\n");
+            if (s.len == 0) {
+                return eval.throw_at_caller(ev, "run: cmds items must be non-empty strings or argv lists");
+            }
+            entries[idx] = .{ .input = .{ .command = s }, .quoted = s };
+        } else if (item.kind == .table) {
+            const list = try lua_scalar_list(ev, item.u.t);
+            if (list.len == 0) {
+                return eval.throw_at_caller(ev, "run: cmds argv item must be a non-empty list of strings");
+            }
+            entries[idx] = .{
+                .input = .{ .argv = list },
+                .quoted = try quote_argv_for_shell(ev.arena, list),
+            };
+        } else {
+            return eval.throw_at_caller(
+                ev,
+                "run: cmds must be a list of argv lists {{\"zig\",\"build\"}, ...} or command strings",
+            );
+        }
+    }
+    return entries;
+}
+
+fn detect_sh_c_note(argv_opt: ?[]const []const u8) []const u8 {
+    const argv = argv_opt orelse return "";
+    if (argv.len < 3 or !std.mem.eql(u8, argv[1], "-c")) return "";
+    if (!run_dispatch.is_shell_word(argv[0])) return "";
+    const body = argv[2];
+    if (std.mem.find(u8, body, "set -e") != null or
+        std.mem.find(u8, body, "&&") != null or
+        std.mem.findScalar(u8, body, ';') != null)
+    {
+        return "hint: avoid sh -c chains; use run{cmds={{\"cmd1\",...},{\"cmd2\",...}}, background?=true} (fail-fast in one job).";
+    }
+    if (std.mem.findScalar(u8, body, '|') != null) {
+        return "hint: avoid sh -c pipes; run{cmd={...}, expect=\"any\"}.text:split(\"\\n\"):where(\"...\"):take(N) (stdout+stderr are already merged).";
+    }
+    return "";
+}
 fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     try eval.force_all_lazy(ev);
     try eval.check_tainted_args(ev, args);
@@ -18774,6 +18864,7 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const given = lib.arg(args, 0);
     var cmd_opt: ?[]const u8 = null;
     var argv_opt: ?[]const []const u8 = null;
+    var cmds_opt: ?[]const RunCmdEntry = null;
     var has_background = false;
     var has_cwd = false;
     var has_env = false;
@@ -18788,8 +18879,15 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
         const c1 = value.raw_get_str(&ev.o, tbl, "cmd");
         const c2 = value.raw_get_str(&ev.o, tbl, "command");
         const av = value.raw_get_str(&ev.o, tbl, "argv");
+        const cs = value.raw_get_str(&ev.o, tbl, "cmds");
         if (c1.kind != .nil and c2.kind != .nil) {
             return eval.throw_at_caller(ev, "run: pass either cmd or command, not both");
+        }
+        if (cs.kind != .nil) {
+            if (cs.kind != .table) {
+                return eval.throw_at_caller(ev, "run: cmds must be a list of commands");
+            }
+            cmds_opt = try parse_run_cmds(ev, cs.u.t);
         }
         const cmd_val = if (c1.kind != .nil) c1 else c2;
         if (cmd_val.kind == .string) {
@@ -18828,16 +18926,19 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
         );
     }
 
-    if (cmd_opt != null and argv_opt != null) {
+    const spec_count = @as(u8, @intFromBool(cmd_opt != null)) +
+        @as(u8, @intFromBool(argv_opt != null)) +
+        @as(u8, @intFromBool(cmds_opt != null));
+    if (spec_count > 1) {
         return eval.throw_at_caller(
             ev,
-            "run: pass either cmd/command or argv, not both",
+            "run: pass one of cmd/command, argv, or cmds, not more than one",
         );
     }
-    if (cmd_opt == null and argv_opt == null and !has_job) {
+    if (spec_count == 0 and !has_job) {
         return eval.throw_at_caller(
             ev,
-            "run: give cmd (string), argv (list of strings), or job (string)",
+            "run: give cmd (string), argv (list), cmds (list of commands), or job (string)",
         );
     }
 
@@ -18847,7 +18948,59 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
         .io = runner.options.io,
     };
     var shell_cmd_opt: ?[]const u8 = null;
-    if (cmd_opt != null or argv_opt != null) {
+    if (cmds_opt) |entries| {
+        const root_opt: ?[]const u8 = if (runner.options.root.len > 0)
+            runner.options.root
+        else
+            null;
+        var redirect_ctx = guard_ctx;
+        redirect_ctx.root = runner.options.root;
+        const folder = if (tbl_opt) |tbl| run_folder(ev, tbl) else NIL;
+        if (folder.kind == .string) {
+            redirect_ctx.cwd = try std.fs.path.resolveAlloc(
+                ev.arena,
+                &.{ runner.options.root, value.as_str(&ev.o, folder) },
+            );
+        }
+        var joined: std.ArrayList(u8) = .empty;
+        for (entries, 0..) |entry, idx| {
+            if (try run_dispatch.check_env_lock(ev.arena, entry.input, guard_ctx)) |env_hit| {
+                const gate_json = try std.json.Stringify.valueAlloc(
+                    ev.arena,
+                    .{ .command = entry.quoted },
+                    .{},
+                );
+                if (try gate_check(ev, "bash", gate_json)) |why| return eval.throw(ev, why);
+                return eval.throw(
+                    ev,
+                    try run_dispatch.format_pre_run_refusal(ev.arena, .{ .ymir_env_lock = env_hit }),
+                );
+            }
+            const judged = try run_dispatch.judged_input(ev.arena, entry.input, root_opt);
+            const plan = try run_dispatch.classify_in_root(ev.arena, judged, root_opt);
+            switch (plan) {
+                .shell_fallback => |fallback| {
+                    if (try run_dispatch.check_shell_redirect(ev.arena, fallback, redirect_ctx)) |hit| {
+                        return eval.throw(
+                            ev,
+                            try run_dispatch.format_pre_run_refusal(ev.arena, .{ .redirect = hit }),
+                        );
+                    }
+                },
+                .native => {},
+            }
+            if (idx > 0) try joined.appendSlice(ev.arena, " && ");
+            try joined.appendSlice(ev.arena, entry.quoted);
+        }
+        const effective_cmd = if (tbl_opt) |tbl|
+            if (has_cwd or has_env)
+                try compose_run_command(ev, joined.items, tbl)
+            else
+                joined.items
+        else
+            joined.items;
+        shell_cmd_opt = effective_cmd;
+    } else if (cmd_opt != null or argv_opt != null) {
         const input: run_dispatch.RunInput = if (argv_opt) |av|
             .{ .argv = av }
         else
@@ -18955,6 +19108,9 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     }
 
     // Fallback to catalog shell tool (`bash`, or `powershell` on Windows).
+    if (runner.sh_note.len == 0) {
+        runner.sh_note = detect_sh_c_note(argv_opt);
+    }
     const ht = runner.helper_tools orelse return eval.throw(ev, "run: shell tool is not available");
     var shell_fn = value.raw_get_str(&ev.o, ht, "bash");
     if (shell_fn.kind != .function) {
@@ -18963,13 +19119,13 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     if (shell_fn.kind != .function) return eval.throw(ev, "run: shell tool is not available");
 
     const RUN_FIELDS = [_][]const u8{
-        "cmd",     "command",    "argv",       "cwd",  "dir",  "env",
-        "timeout", "background", "job",        "wait", "kill", "status_only",
-        "expect",  "always",     "structured",
+        "cmd",     "command",    "argv", "cmds", "cwd",  "dir",         "env",
+        "timeout", "background", "job",  "wait", "kill", "status_only", "expect",
+        "always",  "structured",
     };
     const RUN_FIELDS_TEXT =
-        "cmd, command, argv, cwd, timeout, background, job, wait, kill, status_only, expect, " ++
-        "dir, env";
+        "cmd, command, argv, cmds, cwd, timeout, background, job, wait, kill, status_only, " ++
+        "expect, dir, env";
     const shell_tool = runner.catalog.find("bash") orelse runner.catalog.find("powershell");
     const has_schema_props = if (shell_tool) |st|
         std.mem.indexOf(u8, st.schema_json, "\"properties\"") != null
@@ -18979,7 +19135,7 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const bash_args = try value.new_table(&ev.o, ev.arena, 0, .object);
     const final_cmd_opt = shell_cmd_opt;
     if (tbl_opt) |tbl| {
-        const consumed = [_][]const u8{ "cmd", "command", "argv", "cwd", "dir", "env" };
+        const consumed = [_][]const u8{ "cmd", "command", "argv", "cmds", "cwd", "dir", "env" };
         var iter_key = NIL;
         while (value.table_next(&ev.o, tbl, iter_key)) |entry| {
             if (entry.k.kind == .nil) break;

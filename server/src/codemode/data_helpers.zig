@@ -52,28 +52,30 @@ pub const KEYS_MAX: u32 = 256;
 pub const JOIN_BYTES_MAX: usize = 16 << 20;
 
 pub const HELPER_NAMES = [_][]const u8{
-    "where",    "where_any", "having",   "filter",     "reject",    "select",    "rename",    "extend",
-    "pluck",    "map",       "flat_map", "each",       "reduce",    "partition", "or_else",   "count",
-    "count_by", "top",       "uniq",     "distinct",   "group_by",  "sort_by",   "order_by",  "take",
-    "limit",    "drop",      "offset",   "slice",      "sum",       "stats",     "first",     "last",
-    "min_by",   "max_by",    "any",      "every",      "none",      "reverse",   "compact",   "chunk",
-    "zip",      "pipe",      "join_by",  "inner_join", "left_join", "semi_join", "intersect", "anti_join",
-    "except",   "index_by",  "contains", "agg",        "top_per",   "window",    "extract",   "union",
-    "concat",   "union_all", "keys",     "values",     "entries",   "enumerate", "split",     "join",
+    "where",    "where_any", "having",     "filter",     "reject",    "select",    "rename",    "extend",
+    "pluck",    "map",       "flat_map",   "each",       "reduce",    "partition", "or_else",   "count",
+    "count_by", "top",       "uniq",       "distinct",   "group_by",  "sort_by",   "order_by",  "take",
+    "limit",    "drop",      "offset",     "slice",      "sum",       "stats",     "first",     "last",
+    "min_by",   "max_by",    "any",        "every",      "none",      "reverse",   "compact",   "chunk",
+    "zip",      "pipe",      "join_by",    "inner_join", "left_join", "semi_join", "intersect", "anti_join",
+    "except",   "index_by",  "contains",   "agg",        "top_per",   "window",    "extract",   "union",
+    "concat",   "union_all", "keys",       "values",     "entries",   "enumerate", "split",     "join",
+    "range",    "iterate",   "take_while", "scan",
 };
 
 const RAW_BUILTINS = [_]value.Builtin{
-    lib_where,   lib_where_any,  lib_having,    lib_filter,    lib_reject,    lib_select,
-    lib_rename,  lib_extend,     lib_pluck,     lib_map,       lib_flat_map,  lib_each,
-    lib_reduce,  lib_partition,  lib_or_else,   lib_count,     lib_count_by,  lib_top,
-    lib_uniq,    lib_distinct,   lib_group_by,  lib_sort_by,   lib_order_by,  lib_take,
-    lib_limit,   lib_drop,       lib_offset,    lib_slice,     lib_sum,       lib_stats,
-    lib_first,   lib_last,       lib_min_by,    lib_max_by,    lib_any,       lib_every,
-    lib_none,    lib_reverse,    lib_compact,   lib_chunk,     lib_zip,       lib_pipe,
-    lib_join_by, lib_inner_join, lib_left_join, lib_semi_join, lib_intersect, lib_anti_join,
-    lib_except,  lib_index_by,   lib_contains,  lib_agg,       lib_top_per,   lib_window,
-    lib_extract, lib_union,      lib_concat,    lib_union_all, lib_keys,      lib_values,
-    lib_entries, lib_enumerate,  lib_split,     lib_join,
+    lib_where,      lib_where_any,  lib_having,    lib_filter,    lib_reject,    lib_select,
+    lib_rename,     lib_extend,     lib_pluck,     lib_map,       lib_flat_map,  lib_each,
+    lib_reduce,     lib_partition,  lib_or_else,   lib_count,     lib_count_by,  lib_top,
+    lib_uniq,       lib_distinct,   lib_group_by,  lib_sort_by,   lib_order_by,  lib_take,
+    lib_limit,      lib_drop,       lib_offset,    lib_slice,     lib_sum,       lib_stats,
+    lib_first,      lib_last,       lib_min_by,    lib_max_by,    lib_any,       lib_every,
+    lib_none,       lib_reverse,    lib_compact,   lib_chunk,     lib_zip,       lib_pipe,
+    lib_join_by,    lib_inner_join, lib_left_join, lib_semi_join, lib_intersect, lib_anti_join,
+    lib_except,     lib_index_by,   lib_contains,  lib_agg,       lib_top_per,   lib_window,
+    lib_extract,    lib_union,      lib_concat,    lib_union_all, lib_keys,      lib_values,
+    lib_entries,    lib_enumerate,  lib_split,     lib_join,      lib_range,     lib_iterate,
+    lib_take_while, lib_scan,
 };
 
 pub const BUILTINS: [HELPER_NAMES.len]value.Builtin = blk: {
@@ -205,7 +207,7 @@ fn soft_wrap(comptime h: Helper, comptime inner: value.Builtin) value.Builtin {
     return struct {
         fn call(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             switch (h) {
-                .or_else, .pipe => {
+                .or_else, .pipe, .range, .iterate => {
                     return inner(ev, args, f);
                 },
                 else => {},
@@ -273,14 +275,14 @@ const PATTERN_MAGIC = "^$()%.[]*+-?";
 /// The helpers a table takes as methods: `xs:fn(...)` is `fn(xs, ...)` (Eval.on_table_method).
 /// `keys`, `values`, and `split` are globals rather than list methods.
 pub const METHOD_NAMES = [_][]const u8{
-    "where",    "where_any", "having",   "filter",     "reject",    "select",    "rename",    "extend",
-    "pluck",    "map",       "flat_map", "each",       "reduce",    "partition", "or_else",   "count",
-    "count_by", "top",       "uniq",     "distinct",   "group_by",  "sort_by",   "order_by",  "take",
-    "limit",    "drop",      "offset",   "slice",      "sum",       "stats",     "first",     "last",
-    "min_by",   "max_by",    "any",      "every",      "none",      "reverse",   "compact",   "chunk",
-    "zip",      "pipe",      "join_by",  "inner_join", "left_join", "semi_join", "intersect", "anti_join",
-    "except",   "index_by",  "contains", "agg",        "top_per",   "window",    "extract",   "union",
-    "concat",   "union_all", "entries",  "enumerate",  "join",
+    "where",    "where_any", "having",   "filter",     "reject",    "select",     "rename",    "extend",
+    "pluck",    "map",       "flat_map", "each",       "reduce",    "partition",  "or_else",   "count",
+    "count_by", "top",       "uniq",     "distinct",   "group_by",  "sort_by",    "order_by",  "take",
+    "limit",    "drop",      "offset",   "slice",      "sum",       "stats",      "first",     "last",
+    "min_by",   "max_by",    "any",      "every",      "none",      "reverse",    "compact",   "chunk",
+    "zip",      "pipe",      "join_by",  "inner_join", "left_join", "semi_join",  "intersect", "anti_join",
+    "except",   "index_by",  "contains", "agg",        "top_per",   "window",     "extract",   "union",
+    "concat",   "union_all", "entries",  "enumerate",  "join",      "take_while", "scan",
 };
 /// Sets the helpers as globals of `ev`. Each helper keeps the table of methods as its native's
 /// first value (list_methods); a result list has no metatable.
@@ -386,6 +388,8 @@ const NilDataMethod = enum {
     join,
     split,
     pick,
+    take_while,
+    scan,
     fn fallback_desc(self: NilDataMethod) []const u8 {
         return switch (self) {
             .count, .sum => "0",
@@ -575,6 +579,10 @@ pub const Helper = enum {
     enumerate,
     split,
     join,
+    range,
+    iterate,
+    take_while,
+    scan,
 
     pub fn usage(helper: Helper) []const u8 {
         return switch (helper) {
@@ -621,7 +629,7 @@ pub const Helper = enum {
             .anti_join, .except => "anti_join(left, right, key|{on=}?, right_key?)",
             .index_by => "index_by(list, \"key\"|fn, \"val\"|fn?)",
             .contains => "contains(list|str, val)",
-            .agg => "agg(list, group?, {col=\"count\"|\"count_if(expr)\"|\"count_distinct(f)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f,N?)\"|\"collect_distinct(f,N?)\"}, order?)",
+            .agg => "agg(list, group?, {col=\"count\"|\"count_if(expr)\"|\"count_distinct(f)\"|\"count_distinct_if(f,expr)\"|\"sum(f)\"|\"avg(f)\"|\"min(f)\"|\"max(f)\"|\"first(f)\"|\"collect(f,N?)\"|\"collect_distinct(f,N?)\"}, order?)",
             .top_per => "top_per(list, group, order, n)",
             .window => "window(list, {partition?, order?, limit?, row_number?, rank?, pct?, running_sum?})",
             .extract => "extract(list, \"col\", pattern, {keep?}?)",
@@ -633,6 +641,10 @@ pub const Helper = enum {
             .enumerate => "enumerate(list|read|str, start?)",
             .split => "split(str, sep?)",
             .join => "join(list, sep?)",
+            .range => "range(a, b?, step?)",
+            .iterate => "iterate(init, fn, max?)",
+            .take_while => "take_while(list, pred)",
+            .scan => "scan(list, init, fn) | scan(list, fn, init)",
         };
     }
 };
@@ -1630,6 +1642,25 @@ pub inline fn fast_get(ev: *Eval, t: TableId, has_mt: bool, i: i64) Error!Value 
     return table_meta.tget(ev, t, i);
 }
 
+fn val_more(ev: *const Eval, v: Value) bool {
+    if (v.kind != .table) return false;
+    const ti = @backingInt(v.u.t);
+    if (ev.o.tables.items(.more)[ti]) return true;
+    return value.truthy(value.raw_get_str(&ev.o, v.u.t, "more"));
+}
+
+fn val_total(ev: *const Eval, v: Value) i64 {
+    if (v.kind != .table) return -1;
+    if (value.array_total(&ev.o, v.u.t)) |tr| return @intCast(tr);
+    const tv = value.raw_get_str(&ev.o, v.u.t, "total");
+    if (tv.kind == .int and tv.u.i >= 0) return tv.u.i;
+    return -1;
+}
+
+fn carry_more(ev: *Eval, out: Out, src: Value) void {
+    if (val_more(ev, src)) ev.o.tables.items(.more)[@backingInt(out.t)] = true;
+}
+
 fn ret_out(ev: *Eval, out: Out) []const Value {
     return lib.ret1(ev, value.table_value(out.t));
 }
@@ -1751,7 +1782,10 @@ fn filter_impl(ev: *Eval, args: []const Value, helper: Helper) Error![]const Val
     if (n < 0) return negative_length(ev, 0, helper);
     if (n > ITEMS_MAX) return too_many(ev, name, n);
     var out = try new_out(ev);
-    if (n == 0) return ret_out(ev, out);
+    if (n == 0) {
+        carry_more(ev, out, source);
+        return ret_out(ev, out);
+    }
     var compiled = try compile_predicate(ev, raw_pred);
     defer compiled.deinit();
     const has_mt = meta.table_mt(ev, unwrapped) != .none;
@@ -1761,6 +1795,7 @@ fn filter_impl(ev: *Eval, args: []const Value, helper: Helper) Error![]const Val
         const item = try fast_get(ev, unwrapped, has_mt, i);
         if (try matches_compiled(ev, &compiled, item, i)) try push(ev, &out, name, item);
     }
+    carry_more(ev, out, source);
     return ret_out(ev, out);
 }
 
@@ -2501,6 +2536,9 @@ fn lib_sort_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         std.sort.block(MultiEntry, entries.items, MultiOrder{ .o = &ev.o, .specs = specs[0..spec_len] }, MultiOrder.less);
         var out = try new_out_cap(ev, entries.items.len);
         for (entries.items) |entry| try push(ev, &out, name, entry.item);
+        carry_more(ev, out, arg(args, 0));
+        const vt = val_total(ev, arg(args, 0));
+        if (vt >= 0) value.set_array_total(&ev.o, out.t, vt);
         return ret_out(ev, out);
     }
     var desc_shorthand = false;
@@ -2739,11 +2777,25 @@ fn lib_take(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         else => return usage_error(ev, args, 2, .take, "a positive integer"),
     };
     const l = list orelse return ret_out(ev, try new_out(ev));
-    if (n == 0 or l.n == 0) return ret_out(ev, try new_out(ev));
+    const src_total = val_total(ev, first_val);
+    const known_total: i64 = if (src_total >= 0) src_total else l.n;
+    if (n == 0 or l.n == 0) {
+        const empty_out = try new_out(ev);
+        carry_more(ev, empty_out, first_val);
+        if (l.n > 0) ev.o.tables.items(.more)[@backingInt(empty_out.t)] = true;
+        value.set_array_total(&ev.o, empty_out.t, known_total);
+        return ret_out(ev, empty_out);
+    }
     var start: i64 = 1;
     var end: i64 = 0;
     if (n > 0) {
-        if (offset > l.n) return ret_out(ev, try new_out(ev));
+        if (offset > l.n) {
+            const empty_out = try new_out(ev);
+            carry_more(ev, empty_out, first_val);
+            ev.o.tables.items(.more)[@backingInt(empty_out.t)] = true;
+            value.set_array_total(&ev.o, empty_out.t, known_total);
+            return ret_out(ev, empty_out);
+        }
         start = offset;
         const span = l.n - start + 1;
         end = start + @min(n, span) - 1;
@@ -2760,6 +2812,9 @@ fn lib_take(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         try eval.tick(ev, 0);
         try push(ev, &out, name, try fast_get(ev, l.t, has_mt, i));
     }
+    carry_more(ev, out, first_val);
+    if (start > 1 or end < l.n) ev.o.tables.items(.more)[@backingInt(out.t)] = true;
+    value.set_array_total(&ev.o, out.t, known_total);
     return ret_out(ev, out);
 }
 
@@ -2928,7 +2983,8 @@ fn lib_first(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     }
     return lib.ret1(ev, NIL);
 }
-/// each(list, fn): calls `fn(item, i)` for each non-nil item and returns the receiver.
+/// each(list, fn): calls `fn(item, i)` for each non-nil item, stopping early if `fn` returns
+/// explicit `false`, and returns the receiver.
 fn lib_each(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     try eval.check_stop(ev, 0);
@@ -2942,9 +2998,130 @@ fn lib_each(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         try eval.tick(ev, 0);
         const item = try fast_get(ev, l.t, has_mt, i);
         if (item.kind == .nil) continue;
-        _ = try eval.call_value(ev, func_v, &.{ item, value.int_value(i) });
+        const ret = try eval.call_value(ev, func_v, &.{ item, value.int_value(i) });
+        if (ret.len > 0 and ret[0].kind == .bool and !ret[0].u.b) break;
     }
     return lib.ret1(ev, arg(args, 0));
+}
+
+fn exact_int(v: Value) ?i64 {
+    return switch (v.kind) {
+        .int => v.u.i,
+        .float => blk: {
+            const x = v.u.f;
+            if (!std.math.isFinite(x) or @trunc(x) != x) break :blk null;
+            if (x < -9223372036854775808.0 or x >= 9223372036854775808.0) break :blk null;
+            break :blk @intFromFloat(x);
+        },
+        else => null,
+    };
+}
+
+/// range(n) -> {1..n}; range(a, b, step?) -> {a, a+step, ...} inclusive, capped at ITEMS_MAX.
+fn lib_range(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const a_val = arg(args, 0);
+    const first_int = exact_int(a_val) orelse return usage_error(ev, args, 0, .range, "an integer");
+    var start: i64 = 1;
+    var stop: i64 = first_int;
+    var step: i64 = 1;
+    if (args.len >= 2 and args[1].kind != .nil) {
+        start = first_int;
+        stop = exact_int(args[1]) orelse return usage_error(ev, args, 1, .range, "an integer");
+    }
+    if (args.len >= 3 and args[2].kind != .nil) {
+        step = exact_int(args[2]) orelse return usage_error(ev, args, 2, .range, "an integer");
+    }
+    if (step == 0) return eval.throw_at_caller(ev, "range(a, b?, step?): step must not be 0");
+    var out = try new_out(ev);
+    var cur: i128 = start;
+    const stop_wide: i128 = stop;
+    const step_wide: i128 = step;
+    while ((step_wide > 0 and cur <= stop_wide) or (step_wide < 0 and cur >= stop_wide)) : (cur += step_wide) {
+        try eval.tick(ev, 0);
+        try push(ev, &out, "range", value.int_value(@intCast(cur)));
+    }
+    return ret_out(ev, out);
+}
+
+const ITERATE_DEFAULT_MAX: i64 = 1024;
+
+/// iterate(init, fn, max?): generates `{init, fn(init, 1), ...}` while non-nil up to `max` items.
+fn lib_iterate(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const init = arg(args, 0);
+    const func_v = arg(args, 1);
+    if (func_v.kind != .function and meta.metamethod(ev, func_v, .call).kind == .nil) {
+        return usage_error(ev, args, 1, .iterate, "a function");
+    }
+    var limit: i64 = ITERATE_DEFAULT_MAX;
+    if (args.len >= 3 and args[2].kind != .nil) {
+        limit = exact_int(args[2]) orelse return usage_error(ev, args, 2, .iterate, "an integer");
+        if (limit < 0) return negative_length(ev, 2, .iterate);
+        if (limit > ITEMS_MAX) limit = ITEMS_MAX;
+    }
+    var out = try new_out(ev);
+    if (init.kind == .nil or limit == 0) return ret_out(ev, out);
+    var cur = init;
+    var step: i64 = 1;
+    while (step <= limit) : (step += 1) {
+        try eval.tick(ev, 0);
+        try push(ev, &out, "iterate", cur);
+        if (step == limit) break;
+        const next = try eval.call_value(ev, func_v, &.{ cur, value.int_value(step) });
+        cur = if (next.len > 0) next[0] else NIL;
+        if (cur.kind == .nil) break;
+    }
+    return ret_out(ev, out);
+}
+
+/// take_while(list, pred): returns the leading prefix of items matching `pred` (stops on first miss).
+fn lib_take_while(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, .take_while);
+    const raw_pred = try predicate_arg(ev, args, 1, .take_while, false);
+    var out = try new_out(ev);
+    const l = list orelse return ret_out(ev, out);
+    var compiled = try compile_predicate(ev, raw_pred);
+    defer compiled.deinit();
+    const has_mt = meta.table_mt(ev, l.t) != .none;
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try fast_get(ev, l.t, has_mt, i);
+        if (!try matches_compiled(ev, &compiled, item, i)) break;
+        try push(ev, &out, "take_while", item);
+    }
+    return ret_out(ev, out);
+}
+
+/// scan(list, init, fn) or scan(list, fn, init): prefix fold returning each successive `fn(acc, item, i)`.
+fn lib_scan(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, .scan);
+    const a1 = arg(args, 1);
+    const a2 = arg(args, 2);
+    const fn_first = a2.kind != .function and a1.kind == .function;
+    var acc = if (fn_first) a2 else a1;
+    const func_v = if (fn_first) a1 else a2;
+    if (func_v.kind != .function) return usage_error(ev, args, 2, .scan, "a function");
+    var out = try new_out(ev);
+    const l = list orelse return ret_out(ev, out);
+    const has_mt = meta.table_mt(ev, l.t) != .none;
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try fast_get(ev, l.t, has_mt, i);
+        if (item.kind == .nil) continue;
+        const next = try eval.call_value(ev, func_v, &.{ acc, item, value.int_value(i) });
+        acc = if (next.len > 0) next[0] else NIL;
+        try push(ev, &out, "scan", acc);
+    }
+    return ret_out(ev, out);
 }
 
 /// reduce(list, init, fn) or reduce(list, fn, init): folds `acc = fn(acc, item, i)` across non-nil
@@ -3269,7 +3446,7 @@ fn lib_contains(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return lib.ret1(ev, value.bool_value(false));
 }
 
-const AggOp = enum { count, count_if, count_distinct, sum, avg, min, max, first, collect, collect_distinct };
+const AggOp = enum { count, count_if, count_distinct, count_distinct_if, sum, avg, min, max, first, collect, collect_distinct };
 
 pub const CountIfPred = union(enum) {
     truthy,
@@ -3621,6 +3798,14 @@ fn parse_agg_spec_expr(raw: []const u8) ?struct {
         const ci = parse_count_if_compound(col_field) orelse return null;
         return .{ .op = .count_if, .field = "", .count_if_compound = ci };
     }
+    if (op == .count_distinct_if) {
+        const comma = std.mem.findScalar(u8, col_field, ',') orelse return null;
+        const fname = std.mem.trim(u8, col_field[0..comma], " \t");
+        const cond_raw = std.mem.trim(u8, col_field[comma + 1 ..], " \t");
+        if (!is_valid_agg_field(fname)) return null;
+        const ci = parse_count_if_compound(cond_raw) orelse return null;
+        return .{ .op = .count_distinct_if, .field = fname, .count_if_compound = ci };
+    }
     if (op == .collect or op == .collect_distinct) {
         if (std.mem.findScalar(u8, col_field, ',')) |comma| {
             const fname = std.mem.trim(u8, col_field[0..comma], " \t");
@@ -3668,6 +3853,15 @@ const AggState = struct {
                 if (try stringify_group_key(ev, v, "agg", idx)) |k| {
                     const ks = try ev.arena.dupe(u8, value.as_str(&ev.o, k));
                     try self.distinct.put(ev.arena, ks, {});
+                }
+            },
+            .count_distinct_if => {
+                if (try eval_count_if_compiled(ev, item, col.count_if_expr)) {
+                    const v = try field(ev, item, col.key.?);
+                    if (try stringify_group_key(ev, v, "agg", idx)) |k| {
+                        const ks = try ev.arena.dupe(u8, value.as_str(&ev.o, k));
+                        try self.distinct.put(ev.arena, ks, {});
+                    }
                 }
             },
             .sum, .avg => {
@@ -3766,7 +3960,7 @@ const AggState = struct {
     fn finish(self: *const AggState, ev: *Eval, op: AggOp) Error!Value {
         return switch (op) {
             .count, .count_if => value.int_value(self.count),
-            .count_distinct => value.int_value(@intCast(self.distinct.count())),
+            .count_distinct, .count_distinct_if => value.int_value(@intCast(self.distinct.count())),
             .sum => if (self.sum_is_float) value.float_value(self.sum_f) else value.int_value(self.sum_i),
             .avg => blk: {
                 if (self.num_count == 0) break :blk NIL;
@@ -3931,7 +4125,8 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         const raw_expr = value.as_str(&ev.o, entry.v);
         const parsed = parse_agg_spec_expr(raw_expr) orelse {
             const msg = try ev.arena.print(
-                "agg: unsupported expression '{s}'; use count, count_distinct(f), sum(f), " ++
+                "agg: unsupported expression '{s}'; use count, count_distinct(f), " ++
+                    "count_distinct_if(f, expr), sum(f), " ++
                     "avg(f), min(f), max(f), first(f), collect(f,N), collect_distinct(f,N), or " ++
                     "count_if(expr) with f, !f (nil/false/\"\"/0), ==, !=, <, <=, >, >=, " ++
                     "f prefix 's' (infix: [not_]prefix/suffix/contains), f:starts_with('s'), " ++
@@ -3946,7 +4141,7 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         else
             null;
         var compiled_ci: CompiledCountIf = .{};
-        if (parsed.op == .count_if) {
+        if (parsed.op == .count_if or parsed.op == .count_distinct_if) {
             compiled_ci.len = parsed.count_if_compound.len;
             for (parsed.count_if_compound.clauses[0..parsed.count_if_compound.len], 0..) |cl, ci_idx| {
                 var ccl: CompiledCountIfClause = .{ .len = cl.len };
@@ -4092,6 +4287,7 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             std.sort.block(Entry, entries.items, Order{ .o = &ev.o, .desc = order_specs[0].desc }, entry_less);
             var sorted = try new_out_cap(ev, entries.items.len);
             for (entries.items) |entry| try push(ev, &sorted, "agg", entry.item);
+            carry_more(ev, sorted, arg(args, 0));
             return ret_out(ev, sorted);
         }
         const MultiEntry = struct { keys: []const Entry, item: Value };
@@ -4120,8 +4316,10 @@ fn lib_agg(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         std.sort.block(MultiEntry, entries.items, MultiOrder{ .o = &ev.o, .specs = order_specs[0..order_len] }, MultiOrder.less);
         var sorted = try new_out_cap(ev, entries.items.len);
         for (entries.items) |entry| try push(ev, &sorted, "agg", entry.item);
+        carry_more(ev, sorted, arg(args, 0));
         return ret_out(ev, sorted);
     }
+    carry_more(ev, out, arg(args, 0));
     return ret_out(ev, out);
 }
 
@@ -4310,6 +4508,7 @@ fn lib_concat_impl(ev: *Eval, args: []const Value, helper: Helper, op_name: []co
             if (ok_v.kind == .bool and !ok_v.u.b) continue;
         }
         const list = (try list_arg(ev, args, ai, helper)) orelse continue;
+        carry_more(ev, out, v);
         const has_mt = meta.table_mt(ev, list.t) != .none;
         var i: i64 = 1;
         while (i <= list.n) : (i += 1) {
@@ -4942,6 +5141,8 @@ fn exec_hash_join(ev: *Eval, args: []const Value, helper: Helper, mode: JoinMode
             },
         }
     }
+    carry_more(ev, out, arg(args, 0));
+    carry_more(ev, out, arg(args, 1));
     return ret_out(ev, out);
 }
 

@@ -87,6 +87,7 @@ pub const AggOp = enum {
     count,
     count_if,
     count_distinct,
+    count_distinct_if,
     sum,
     avg,
     min,
@@ -4719,6 +4720,7 @@ const StreamDistinct = struct {
                     .alias = alias,
                     .op = parsed.op,
                     .field = parsed.field,
+                    .cond_field = parsed.cond_field,
                     .count_if_pred = parsed.count_if_pred,
                 };
                 out.spec_len = 1;
@@ -4735,6 +4737,7 @@ const StreamDistinct = struct {
                         .alias = kv.key_ptr.*,
                         .op = parsed.op,
                         .field = parsed.field,
+                        .cond_field = parsed.cond_field,
                         .count_if_pred = parsed.count_if_pred,
                     };
                     si += 1;
@@ -4782,6 +4785,15 @@ const StreamDistinct = struct {
                     self.agg_slots[si] = pslot;
                     if (pslot == null) all_ok = false;
                 },
+                .count_distinct_if => {
+                    const s = entity_slot_index(entity, sp.cond_field);
+                    self.agg_slots[si] = s;
+                    if (pslot == null or s == null) {
+                        all_ok = false;
+                    } else if (entity == .calls and (s.? == 3 or s.? == 4)) {
+                        self.needs_callee_parts = true;
+                    }
+                },
                 .count_if => {
                     const s = entity_slot_index(entity, sp.field);
                     self.agg_slots[si] = s;
@@ -4801,7 +4813,7 @@ const StreamDistinct = struct {
     fn stream_spec_supported(op: AggOp, field: []const u8) bool {
         return switch (op) {
             .count, .count_if => true,
-            .count_distinct => std.mem.eql(u8, field, "path"),
+            .count_distinct, .count_distinct_if => std.mem.eql(u8, field, "path"),
             else => false,
         };
     }
@@ -4969,6 +4981,16 @@ const StreamDistinct = struct {
                         b.counts[si] += 1;
                     }
                 },
+                .count_distinct_if => {
+                    const cell = row_cell(row, sp.cond_field);
+                    if (eval_count_if_field(sp.cond_field, cell, sp.count_if_pred) and
+                        b.last_file_idx[si] != self.current_file_idx and
+                        row_cell(row, "path") != .null)
+                    {
+                        b.last_file_idx[si] = self.current_file_idx;
+                        b.counts[si] += 1;
+                    }
+                },
                 .count_if => {
                     const cell = row_cell(row, sp.field);
                     if (eval_count_if_field(sp.field, cell, sp.count_if_pred)) {
@@ -5058,6 +5080,16 @@ const StreamDistinct = struct {
                 },
                 .count_distinct => {
                     if (b.last_file_idx[si] != self.current_file_idx and
+                        vals[self.path_slot.?] != .null)
+                    {
+                        b.last_file_idx[si] = self.current_file_idx;
+                        b.counts[si] += 1;
+                    }
+                },
+                .count_distinct_if => {
+                    const cell = vals[self.agg_slots[si].?];
+                    if (eval_count_if_field(sp.cond_field, cell, sp.count_if_pred) and
+                        b.last_file_idx[si] != self.current_file_idx and
                         vals[self.path_slot.?] != .null)
                     {
                         b.last_file_idx[si] = self.current_file_idx;
@@ -8603,6 +8635,7 @@ const AggSpec = struct {
     alias: []const u8,
     op: AggOp,
     field: []const u8,
+    cond_field: []const u8 = "",
     count_if_pred: CountIfPred = .truthy,
     collect_limit: u32 = 0, // 0 = unlimited
 };
@@ -8874,6 +8907,7 @@ pub fn eval_count_if_cell(c: CellValue, pred: CountIfPred) bool {
 fn parse_agg_expr_str(raw: []const u8) ?struct {
     op: AggOp,
     field: []const u8,
+    cond_field: []const u8 = "",
     count_if_pred: CountIfPred = .truthy,
     collect_limit: u32 = 0,
 } {
@@ -8890,6 +8924,19 @@ fn parse_agg_expr_str(raw: []const u8) ?struct {
     if (op == .count_if) {
         const ci = parse_count_if_expr(field) orelse return null;
         return .{ .op = .count_if, .field = ci.field, .count_if_pred = ci.pred };
+    }
+    if (op == .count_distinct_if) {
+        const comma = std.mem.findScalar(u8, field, ',') orelse return null;
+        const col = std.mem.trim(u8, field[0..comma], " \t");
+        const cond_raw = std.mem.trim(u8, field[comma + 1 ..], " \t");
+        if (col.len == 0 or std.mem.eql(u8, col, "*")) return null;
+        const ci = parse_count_if_expr(cond_raw) orelse return null;
+        return .{
+            .op = .count_distinct_if,
+            .field = col,
+            .cond_field = ci.field,
+            .count_if_pred = ci.pred,
+        };
     }
     if (op == .collect or op == .collect_distinct) {
         if (std.mem.findScalar(u8, field, ',')) |comma| {
@@ -8920,6 +8967,7 @@ fn append_shorthand_agg_spec(
             .alias = alias,
             .op = parsed.op,
             .field = parsed.field,
+            .cond_field = parsed.cond_field,
             .count_if_pred = parsed.count_if_pred,
             .collect_limit = parsed.collect_limit,
         });
@@ -8967,6 +9015,7 @@ fn apply_group_agg(
                                     .alias = alias,
                                     .op = parsed.op,
                                     .field = parsed.field,
+                                    .cond_field = parsed.cond_field,
                                     .count_if_pred = parsed.count_if_pred,
                                     .collect_limit = parsed.collect_limit,
                                 });
@@ -9211,6 +9260,18 @@ fn compute_agg(
         .count_distinct => {
             var seen: std.hash_map.String(void) = .empty;
             for (members) |m| {
+                const c = row_cell(m, spec.field);
+                if (c == .null) continue;
+                const txt = try c.format_text(arena);
+                try seen.put(arena, txt, {});
+            }
+            return .{ .int = @intCast(seen.count()) };
+        },
+        .count_distinct_if => {
+            var seen: std.hash_map.String(void) = .empty;
+            for (members) |m| {
+                const cond_c = row_cell(m, spec.cond_field);
+                if (!eval_count_if_field(spec.cond_field, cond_c, spec.count_if_pred)) continue;
                 const c = row_cell(m, spec.field);
                 if (c == .null) continue;
                 const txt = try c.format_text(arena);

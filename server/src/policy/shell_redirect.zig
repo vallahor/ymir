@@ -65,6 +65,8 @@ pub const ShellCommand = enum(u8) {
     echo,
     source,
     dot,
+    which,
+    command,
     other,
 
     /// Parses a command word (basename, quotes/parens trimmed, versioned interpreters folded).
@@ -122,6 +124,8 @@ const SHELL_COMMANDS = std.StaticStringMap(ShellCommand).initComptime(.{
     .{ "echo", .echo },
     .{ "source", .source },
     .{ ".", .dot },
+    .{ "which", .which },
+    .{ "command", .command },
 });
 
 /// Closed set of native codemode helpers that replace redirected shell commands.
@@ -138,6 +142,7 @@ pub const RedirectTarget = enum(u8) {
     procs,
     wait,
     lua_inline,
+    which,
 
     pub fn helper(target: RedirectTarget) []const u8 {
         return REDIRECT_HELPERS.get(target);
@@ -157,6 +162,7 @@ pub const REDIRECT_HELPERS = std.EnumArray(RedirectTarget, []const u8).init(.{
     .procs = "db{from=\"procs\"}",
     .wait = "wait{}",
     .lua_inline = "Lua inline",
+    .which = "which{}",
 });
 
 /// Tagged union mapping a matched shell command to its exact native codemode helper.
@@ -173,6 +179,7 @@ pub const Redirect = union(RedirectTarget) {
     procs: ShellCommand,
     wait: ShellCommand,
     lua_inline: ShellCommand,
+    which: ShellCommand,
 
     pub fn target(self: Redirect) RedirectTarget {
         return std.meta.activeTag(self);
@@ -1022,6 +1029,7 @@ fn finalize_command(
             continue;
         }
         const wrapper = WRAPPER_BINS.get(command_basename(word)) orelse break;
+        if (wrapper == .command and has_command_probe(raw[at + 1 ..])) break;
         if (at < WORDS_MAX) is_head[at] = true;
         at += 1;
         var split_pushed = false;
@@ -1331,6 +1339,8 @@ fn classify_segment_redirect(seg: Segment, total_segments: usize) ?Redirect {
         .fd => if (has_fd_exec(args)) null else .{ .files = .fd },
         .stat => .{ .stat = .stat },
         .df => .{ .disk_free = .df },
+        .which => .{ .which = .which },
+        .command => if (has_command_probe(args)) .{ .which = .command } else null,
         .ps, .pgrep => .{ .procs = cmd },
         .sleep => .{ .wait = .sleep },
         .curl, .wget => .{ .http = cmd },
@@ -1344,6 +1354,13 @@ fn classify_segment_redirect(seg: Segment, total_segments: usize) ?Redirect {
         )) .{ .lua_inline = cmd } else null,
         .echo, .source, .dot, .other => null,
     };
+}
+fn has_command_probe(args: []const []const u8) bool {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--")) return false;
+        if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "-V")) return true;
+    }
+    return false;
 }
 
 /// What the options of a grep command ask of binary files.
@@ -2181,4 +2198,21 @@ test "shell_redirect: env lock resolves outer args, per-segment nested dir, and 
             return error.TestUnexpectedLock;
         }
     }
+}
+test "shell_redirect: which and command -v redirect to which{}" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ctx: GuardContext = .{};
+
+    const h1 = (try check_redirect(arena, "which zig", ctx)) orelse return error.TestExpectedRedirect;
+    try testing.expectEqual(RedirectTarget.which, h1.first.target());
+    try testing.expect(std.mem.find(u8, try h1.format_refusal(arena), "which{}") != null);
+
+    const h2 = (try check_redirect(arena, "sh -c 'command -v node'", ctx)) orelse
+        return error.TestExpectedRedirect;
+    try testing.expectEqual(RedirectTarget.which, h2.first.target());
+
+    // `command` without -v/-V is a shell wrapper, not a probe.
+    try testing.expect((try check_redirect(arena, "command zig build", ctx)) == null);
 }

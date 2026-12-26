@@ -733,14 +733,24 @@ fn watched(ev: *Eval, k: Value) void {
     if (ev.on_watch) |on_watch| on_watch(ev, k);
 }
 
-/// The value of a key that table `t` does not have: `rows` of a list that a tool or a helper made
-/// is the list, so `xs:agg(...).rows` gives the rows of a lazy collection and of a plain list.
-/// `text` is the list as `text(xs)` prints it; an empty one says so, because "" or nil in a
-/// returned table shows nothing.
+/// The value of a key that table `t` does not have: `rows`, `more`, `count`, `total`, and `text`
+/// of a list that a tool or a helper made (`.meta == .array`, never plain user tables `.meta == .none`).
+/// Keeps `xs:agg(...).rows` and `.more` consistent across lazy collections and transformed row lists
+/// without polluting hash keys (`json.encode`/TOON/iteration stay pure arrays).
 fn own_rows(ev: *Eval, t: Value, k: Value) Error!Value {
-    if (k.kind != .string or ev.o.tables.items(.meta)[@backingInt(t.u.t)] != .array) return NIL;
+    const ti = @backingInt(t.u.t);
+    if (k.kind != .string or ev.o.tables.items(.meta)[ti] != .array) return NIL;
     const key = value.as_str(&ev.o, k);
     if (std.mem.eql(u8, key, "rows")) return t;
+    if (std.mem.eql(u8, key, "more")) return value.bool_value(ev.o.tables.items(.more)[ti]);
+    if (std.mem.eql(u8, key, "count")) return value.int_value(value.raw_len(&ev.o, t.u.t));
+    if (std.mem.eql(u8, key, "total")) {
+        const total: i64 = if (value.array_total(&ev.o, t.u.t)) |tr|
+            @intCast(tr)
+        else
+            value.raw_len(&ev.o, t.u.t);
+        return value.int_value(total);
+    }
     if (!std.mem.eql(u8, key, "text")) return NIL;
     var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
     const empty = value.raw_len(&ev.o, t.u.t) == 0;
