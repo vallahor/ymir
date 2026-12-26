@@ -1,0 +1,69 @@
+# Workbench v2 Workflows Studio & DAG Node-Graph Canvas headless audit
+size 1440 960
+density 1
+wait "Send a prompt to start"
+
+# Open Workflows Studio directly into Builder shell (no old Catalog | Builder | Runs bar)
+key cmd+k
+settle
+type "workflows"
+settle
+key enter
+wait "Workflow .zon Files"
+expect "+ New .zon"
+expect "WorkflowSpec"
+expect "Split + .zon"
+expect "▶ Live Run"
+audit-frame
+shot build/headless-shots/wbv2_wf_builder_initial.png
+
+# Create a Fanout workflow with parallel branches + rework loop on the interactive dot-grid canvas
+click "=+ New .zon"
+settle
+click "=Fanout"
+settle
+click "=Create & Edit"
+settle
+expect "Graph valid"
+expect "Copy .zon"
+expect "STAGESPEC IDENTITY & ROLE"
+expect "EXECUTION & ROUTING OVERRIDES"
+audit-frame
+shot build/headless-shots/wbv2_wf_builder_split.png
+
+# Switch to full-width Graph view, add Gate + Loop rework, and test Full Canvas HUD toggle
+click "=Graph"
+settle
+click "=+ Gate"
+settle
+click "=+ Loop"
+settle
+audit-frame
+shot build/headless-shots/wbv2_wf_builder_graph.png
+
+click "=Full Canvas"
+settle
+expect "Show Panel"
+audit-frame
+shot build/headless-shots/wbv2_wf_builder_full_canvas.png
+
+click "=Show Panel"
+settle
+expect "StageSpec"
+
+# Switch to .zon Code view and verify live code pane
+click "=.zon Code"
+settle
+expect "Copy .zon"
+audit-frame
+
+# Switch back to Graph and open Live Run view
+click "=Graph"
+settle
+click "=▶ Live Run"
+settle
+expect "Live Workflow Runs"
+audit-frame
+shot build/headless-shots/wbv2_wf_live_runs.png
+
+quit

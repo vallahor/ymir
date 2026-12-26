@@ -7,6 +7,8 @@ const App = @import("../../app.zig").App;
 const link = @import("../../services/link.zig");
 const FakeHost = @import("../../services/link_test.zig").FakeHost;
 const Studio = @import("Studio.zig");
+const visual_graph = @import("visual_graph.zig");
+const graph_canvas = @import("graph_canvas.zig");
 
 const wire = ymir_client.wire;
 const testing = std.testing;
@@ -193,7 +195,7 @@ test "workflows: the studio moves to a page tab and back" {
     try testing.expect(screen.app.workflows.popped);
     try testing.expect(!screen.has("workflows_modal"));
     try testing.expect(screen.has("page_tab_workflows"));
-    try screen.draws("Workflows Studio");
+    try screen.draws("Workflow Catalog");
     try screen.click("page_tab_close_workflows");
     try testing.expect(!screen.app.workflows.open);
 }
@@ -280,9 +282,8 @@ test "workflows: a bundled file is read-only, and a fork saves it to the project
     try screen.answer(.open, LANE);
     try screen.draws("Fork to Project");
     try screen.draws("Fork to User");
-    try screen.draws("on ok → accept");
-    try screen.draws("on fail → code");
-
+    try screen.draws("ok → accept");
+    try screen.draws("↺ code");
     try screen.click("workflows_source");
     try screen.t.write_text("x");
     try screen.settle();
@@ -301,7 +302,7 @@ test "workflows: a bundled file is read-only, and a fork saves it to the project
     );
     try testing.expectEqual(.project, studio.builder.tier);
     try screen.draws("Saved .ymir/workflows/lane.zon");
-    try screen.draws("Save to Project");
+    try screen.draws("Save .zon");
 }
 
 test "workflows: a save refuses a bad name, and asks before it replaces another file" {
@@ -559,11 +560,14 @@ test "workflows studio v2: sidebar, creation flow, lanes board, inspector, live 
     try testing.expectEqual(@as(usize, 4), studio.visual.stage_count);
     try testing.expect(std.mem.find(u8, studio.builder.source.text(), ".kind = .gate") != null);
 
-    // Zoom controls update zoom percentage and Fit resets to 100%
+    // Zoom controls update zoom percentage and reset returns to 100%
+    const zoom_before = studio.visual.zoom_pct;
     try screen.click("workflows_zoom_in");
-    try testing.expectEqual(@as(u16, 110), studio.visual.zoom_pct);
-    try screen.click("workflows_zoom_fit");
+    try testing.expect(studio.visual.zoom_pct > zoom_before);
+    try screen.click("workflows_zoom_reset");
     try testing.expectEqual(@as(u16, 100), studio.visual.zoom_pct);
+    try screen.click("workflows_zoom_fit");
+    try testing.expect(studio.visual.zoom_pct >= 45 and studio.visual.zoom_pct <= 115);
 }
 
 test "workflows studio v2: opening zon hydrates losslessly and locks advanced files" {
@@ -724,4 +728,449 @@ test "workflows studio v2: manual zon edits after visual edit sync immediately a
     try testing.expect(screen.has("workflows_visual_locked"));
     const kept = studio.builder.source.text();
     try testing.expect(std.mem.find(u8, kept, ".callbacks = \"hooks.lua\"") != null);
+}
+
+test "workflows studio v2: interactive DAG graph canvas, loop rework, Full Canvas, skills and externals" {
+    var screen: Screen = undefined;
+    try screen.init(1280);
+    defer screen.deinit();
+    const studio = &screen.app.workflows;
+
+    // Opening Workflows Studio lands directly in the Builder shell with no Catalog/Builder/Runs bar
+    screen.app.open_workflows(screen.ctx);
+    try screen.settle();
+    try testing.expectEqual(.builder, studio.tab);
+    try testing.expect(!screen.has("workflows_tab"));
+    try testing.expect(screen.has("workflows_sidebar"));
+    try testing.expect(screen.has("wf_graph_canvas"));
+    try screen.draws("Workflow .zon Files");
+    try screen.draws("WorkflowSpec");
+
+    // Create Fanout workflow and verify interactive canvas + + Loop rework stage
+    try screen.click("workflows_new_btn");
+    try screen.click("workflows_tpl_fanout");
+    try screen.click("workflows_create_submit");
+    try testing.expect(screen.has("wf_graph_canvas"));
+    try screen.click("workflows_add_loop");
+    try testing.expectEqual(@as(usize, 4), studio.visual.stage_count);
+    try testing.expect(std.mem.find(u8, studio.builder.source.text(), ".kind = .check") != null);
+
+    // Full Canvas toggles bottom Stage Inspector drawer cleanly
+    try testing.expect(screen.has("workflows_inspector"));
+    try screen.click("workflows_full_canvas");
+    try testing.expect(studio.visual.camera.detail_collapsed);
+    try testing.expect(!screen.has("workflows_inspector"));
+    try screen.click("workflows_full_canvas");
+    try testing.expect(!studio.visual.camera.detail_collapsed);
+    try testing.expect(screen.has("workflows_inspector"));
+
+    // Add a skill via StageSpec inspector and verify .zon serialization
+    studio.visual.selected = 0;
+    studio.visual.skill_input = .of("zig-lang");
+    screen.ctx.refresh(@src());
+    try screen.settle();
+    try screen.click("workflows_insp_add_skill");
+    try testing.expect(std.mem.find(u8, studio.builder.source.text(), ".skills = .{ \"zig-lang\" }") != null);
+
+    // Attach external tool satellite via External Tools tab
+    studio.visual.inspector_tab = .externals;
+    screen.ctx.refresh(@src());
+    try screen.settle();
+    try screen.click("workflows_ext_add_search");
+    try testing.expectEqual(@as(usize, 1), studio.visual.stages[0].external_count);
+}
+
+test "workflows studio v2: live workflow run monitor renders DAG canvas, Chat jump, and Edit in Builder" {
+    var screen: Screen = undefined;
+    try screen.init(1400);
+    defer screen.deinit();
+
+    try screen.app.update_subagent(.{
+        .session = "wf_live_1",
+        .state = "running",
+        .role = "workflow",
+        .name = "Ship Workbench v2",
+        .workflow = .{ .name = "lane", .state = "running" },
+        .started_ms = 1000,
+    });
+    try screen.app.update_subagent(.{
+        .session = "child_a",
+        .state = "done",
+        .role = "subagent",
+        .name = "Worker A",
+        .phase = "Parallel",
+        .parent_id = "wf_live_1",
+        .model = "claude-sonnet-4",
+        .started_ms = 1000,
+        .ended_ms = 25000,
+        .result = "Implemented canvas",
+    });
+    try screen.app.update_subagent(.{
+        .session = "child_b",
+        .state = "running",
+        .role = "reviewer",
+        .name = "Worker B",
+        .phase = "Parallel",
+        .parent_id = "wf_live_1",
+        .model = "gpt-5.4",
+        .started_ms = 2000,
+        .running_tool = .{ .call = "zig build check_clients", .since_ms = 5000 },
+    });
+    screen.app.wall_ms = 30000;
+    screen.app.open_subagent(0);
+    try screen.settle();
+
+    // Renders live run monitor with shared DAG canvas, top bar, and 2-column live drawer (no empty Starting... view)
+    try testing.expect(screen.has("wf_graph_canvas"));
+    try testing.expect(screen.has("wf_live_edit_builder"));
+    try testing.expect(screen.has("wf_live_open_chat"));
+    try screen.draws("Ship Workbench v2");
+    try screen.draws("LIVE CHAT & AGENT COMMUNICATION");
+    try screen.draws("ACTIVE EXECUTION STATE");
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Starting…") == null);
+
+    // Clicking Open <stage> Chat → jumps straight into the selected child subagent chat
+    try screen.click("wf_live_open_chat");
+    const active_tab = screen.app.active_subagent_tab().?;
+    try testing.expectEqualStrings("child_a", screen.app.subagents.session_id(screen.app.subagents.index_at(active_tab)));
+
+    // Switch back to workflow and click Edit .zon in Builder → to open Workflows Studio directly in Builder
+    screen.app.open_subagent(0);
+    try screen.settle();
+    try screen.click("wf_live_edit_builder");
+    try testing.expect(screen.app.workflows.open);
+    try testing.expectEqual(.builder, screen.app.workflows.tab);
+}
+
+test "workflows studio v2: fresh open populates .zon Code pane and Delete Stage updates .zon" {
+    var screen: Screen = undefined;
+    try screen.init(1280);
+    defer screen.deinit();
+    const studio = &screen.app.workflows;
+
+    // Fresh open immediately populates valid .zon source so .zon Code never renders blank
+    screen.app.open_workflows(screen.ctx);
+    try screen.settle();
+    try testing.expect(studio.builder.loaded);
+    try testing.expect(std.mem.find(u8, studio.builder.source.text(), ".stages = .{") != null);
+
+    studio.visual.split_mode = .code;
+    screen.ctx.refresh(@src());
+    try screen.settle();
+    try testing.expect(screen.has("workflows_zon_pane"));
+    try screen.draws("Copy .zon");
+
+    // Deleting the last stage updates .zon source and does not read a stale stage slot
+    studio.visual.split_mode = .graph;
+    studio.visual.root_selected = false;
+    const count_before = studio.visual.stage_count;
+    try testing.expect(count_before >= 2);
+    const last_id_copy = studio.visual.stages[count_before - 1].id;
+    studio.visual.selected = count_before - 1;
+    screen.ctx.refresh(@src());
+    try screen.settle();
+    try testing.expect(screen.has("workflows_stage_delete"));
+    try screen.click("workflows_stage_delete");
+
+    try testing.expectEqual(count_before - 1, studio.visual.stage_count);
+    var needle_buf: [64]u8 = undefined;
+    const deleted_needle = try std.mem.print(&needle_buf, ".id = \"{s}\"", .{last_id_copy.get()});
+    try testing.expect(std.mem.find(u8, studio.builder.source.text(), deleted_needle) == null);
+}
+
+test "workflows studio v2: non-agent skills/commands lock lossless mode and hide editor controls" {
+    var screen: Screen = undefined;
+    try screen.init(1280);
+    defer screen.deinit();
+    const studio = &screen.app.workflows;
+
+    // A non-agent stage with .skills or .commands marks lossless = false so edits cannot drop it
+    var g: visual_graph.VisualGraph = .{};
+    const check_with_skills =
+        \\.{
+        \\  .name = "check_sk",
+        \\  .entry = "verify",
+        \\  .stages = .{
+        \\    .{ .id = "verify", .kind = .check, .of = "code", .skills = .{ "zig-lang" } },
+        \\  },
+        \\}
+    ;
+    try testing.expect(g.sync_from_zon(gpa, check_with_skills));
+    try testing.expect(!g.lossless);
+
+    // Selecting a .check stage in StageSpec inspector hides + Skill / + Cmd controls
+    screen.app.open_workflows(screen.ctx);
+    try screen.settle();
+    studio.visual.root_selected = false;
+    studio.visual.selected = 2; // check stage in starter lane template
+    try testing.expectEqual(.check, studio.visual.stages[2].kind);
+    screen.ctx.refresh(@src());
+    try screen.settle();
+    try testing.expect(!screen.has("workflows_insp_add_skill"));
+    try testing.expect(!screen.has("workflows_insp_add_cmd"));
+    try screen.draws("Agent stages only");
+}
+
+test "workflows studio v2: live run monitor handles >GROUPS_MAX phases and zero-cost elapsed footer" {
+    var screen: Screen = undefined;
+    try screen.init(1400);
+    defer screen.deinit();
+
+    try screen.app.update_subagent(.{
+        .session = "wf_many",
+        .state = "running",
+        .role = "workflow",
+        .name = "Many Phases Run",
+        .workflow = .{ .name = "lane", .state = "running" },
+        .started_ms = 1000,
+    });
+    // 9 parallel phases (> graph_canvas.GROUPS_MAX = 8) + 2 unphased stages with cost = 0
+    var sid_buf: [24]u8 = undefined;
+    var name_buf: [24]u8 = undefined;
+    var ph_buf: [24]u8 = undefined;
+    for (0..9) |p| {
+        const ph = try std.mem.print(&ph_buf, "Phase {d}", .{p + 1});
+        for (0..2) |b| {
+            const sid = try std.mem.print(&sid_buf, "p{d}_b{d}", .{ p, b });
+            const nm = try std.mem.print(&name_buf, "W{d}-{d}", .{ p, b });
+            try screen.app.update_subagent(.{
+                .session = sid,
+                .state = "done",
+                .role = "subagent",
+                .name = nm,
+                .phase = ph,
+                .parent_id = "wf_many",
+                .started_ms = 1000,
+                .ended_ms = 25000,
+            });
+        }
+    }
+    try screen.app.update_subagent(.{
+        .session = "unphased_1",
+        .state = "running",
+        .role = "subagent",
+        .name = "Unphased 1",
+        .parent_id = "wf_many",
+        .started_ms = 1000,
+    });
+    screen.app.wall_ms = 30000;
+    screen.app.open_subagent(0);
+    try screen.settle();
+
+    try testing.expect(screen.has("wf_graph_canvas"));
+    try screen.draws("Many Phases Run");
+    try screen.draws("24s");
+}
+
+test "workflows studio v2: builder board handles >GROUPS_MAX parallel stages without panicking" {
+    var screen: Screen = undefined;
+    try screen.init(1400);
+    defer screen.deinit();
+    const studio = &screen.app.workflows;
+
+    screen.app.open_workflows(screen.ctx);
+    try screen.settle();
+
+    studio.visual.stage_count = 0;
+    for (0..9) |i| {
+        var id_buf: [16]u8 = undefined;
+        const id = try std.mem.print(&id_buf, "par_{d}", .{i});
+        var st: visual_graph.VisualStage = .{
+            .id = .of(id),
+            .kind = .parallel,
+            .branch_count = 2,
+        };
+        st.branches[0] = .{ .id = .of("a") };
+        st.branches[1] = .{ .id = .of("b") };
+        studio.visual.stages[i] = st;
+        studio.visual.stage_count += 1;
+    }
+    screen.ctx.refresh(@src());
+    try screen.settle();
+
+    try testing.expect(screen.has("wf_graph_canvas"));
+}
+
+test "workflows studio v2: sidebar Delete closes drafts and disk files without queuing .open or re-seeding" {
+    var screen: Screen = undefined;
+    try screen.init(1280);
+    defer screen.deinit();
+    const studio = &screen.app.workflows;
+
+    // 1. Fresh unsaved starter draft: clicking Delete must NOT queue .open or re-seed starter template
+    screen.app.open_workflows(screen.ctx);
+    try screen.settle();
+    _ = try screen.sent(.catalog);
+    try testing.expect(studio.builder.loaded);
+    try testing.expectEqualStrings("", studio.builder.opened.get());
+
+    try screen.click("workflows_sidebar_del");
+    try testing.expect(!studio.wanted.contains(.open));
+    try testing.expect((try studio.take_call(screen.arena.allocator(), .{
+        .root = "/repo",
+        .session = "s_1",
+    })) == null);
+    try testing.expect(!studio.builder.loaded);
+    try testing.expectEqual(@as(usize, 0), studio.visual.stage_count);
+
+    // 2. Disk-backed file: clicking Delete closes it without queuing a reopen RPC
+    try screen.answer(.catalog, CATALOG);
+    studio.request_open("ship", .project);
+    _ = try screen.sent(.open);
+    try screen.answer(.open, SHIP);
+    try testing.expect(studio.builder.loaded);
+    try testing.expectEqualStrings("ship", studio.builder.opened.get());
+
+    try screen.click("workflows_sidebar_del");
+    try testing.expect(!studio.wanted.contains(.open));
+    try testing.expect((try studio.take_call(screen.arena.allocator(), .{
+        .root = "/repo",
+        .session = "s_1",
+    })) == null);
+    try testing.expect(!studio.builder.loaded);
+    try testing.expectEqual(@as(usize, 0), studio.visual.stage_count);
+}
+
+test "workflows studio v2: dragging parallel branch node persists position and loop box covers all branches" {
+    var screen: Screen = undefined;
+    try screen.init(1400);
+    defer screen.deinit();
+    const studio = &screen.app.workflows;
+
+    screen.app.open_workflows(screen.ctx);
+    try screen.settle();
+
+    const parallel_loop_zon =
+        \\.{
+        \\  .name = "par_loop",
+        \\  .entry = "fanout",
+        \\  .stages = .{
+        \\    .{
+        \\      .id = "fanout",
+        \\      .kind = .parallel,
+        \\      .policy = .all_ok,
+        \\      .branches = .{
+        \\        .{ .id = "worker_a", .role = .code, .task = "Branch A" },
+        \\        .{ .id = "worker_b", .role = .review, .task = "Branch B" },
+        \\      },
+        \\      .on_ok = "verify",
+        \\    },
+        \\    .{ .id = "verify", .kind = .check, .of = "fanout", .on_ok = "done", .on_fail = "fanout" },
+        \\  },
+        \\}
+    ;
+    try testing.expect(studio.visual.sync_from_zon(gpa, parallel_loop_zon));
+    studio.builder.name = .of("par_loop");
+    try studio.apply_visual_to_source(gpa);
+    studio.visual.split_mode = .graph;
+    studio.visual.camera.needs_fit = true;
+    screen.ctx.refresh(@src());
+    try screen.settle();
+
+    // Compute exact screen position of branch 1 (worker_b: col 1, row 1 -> node idx 2)
+    const canvas_id = screen.ctx.find_tag("wf_graph_canvas").?;
+    const area = screen.ctx.box_of(canvas_id).?;
+    const cam = &studio.visual.camera;
+    const br1_world_x = 28 + 1 * graph_canvas.COL_STEP;
+    const br1_world_y = 88 + 1 * graph_canvas.ROW_STEP;
+    const start_x = area.x + br1_world_x * cam.zoom + cam.pan_x + 40;
+    const start_y = area.y + br1_world_y * cam.zoom + cam.pan_y + 40;
+
+    // Drag branch 1 by (+50, +35) screen px and settle an extra frame to prove it does not snap back
+    try screen.t.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = start_x, .y = start_y },
+    } });
+    try screen.settle();
+    try screen.t.push(.{ .motion = .{ .position = .{ .x = start_x + 50, .y = start_y + 35 } } });
+    try screen.settle();
+    try screen.t.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = start_x + 50, .y = start_y + 35 },
+    } });
+    try screen.settle();
+    screen.ctx.refresh(@src());
+    try screen.settle();
+
+    const par_stage = &studio.visual.stages[0];
+    try testing.expectEqual(.parallel, par_stage.kind);
+    try testing.expect(!par_stage.branches[0].has_pos);
+    try testing.expect(par_stage.branches[1].has_pos);
+    try testing.expect(par_stage.branches[1].pos_x > br1_world_x + 10);
+    try testing.expect(par_stage.branches[1].pos_y > br1_world_y + 10);
+
+    // Loop group label must be drawn and clear_positions must reset branch positions too
+    try screen.draws("loop · verify");
+    studio.visual.clear_positions();
+    try testing.expect(!studio.visual.stages[0].branches[1].has_pos);
+}
+
+test "workflows studio v2: graph_canvas propagates OutOfMemory fail-closed" {
+    var ctx = try titan.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: titan.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
+    defer t.deinit();
+
+    var gdata: graph_canvas.GraphData = .{};
+    _ = gdata.push_node(.{ .id = "root", .title = "root.zon", .kind = .defaults });
+    var cam: graph_canvas.Camera = .{};
+
+    var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    const orig_gpa = ctx.canvas.gpa;
+    ctx.canvas.gpa = failing.allocator();
+    defer ctx.canvas.gpa = orig_gpa;
+
+    const Harness = struct {
+        gdata: *graph_canvas.GraphData,
+        cam: *graph_canvas.Camera,
+        pub fn run(self: *@This(), c: *titan.Context) graph_canvas.Error!void {
+            _ = try graph_canvas.draw(c, self.gdata, self.cam, .{});
+        }
+    };
+    var h: Harness = .{ .gdata = &gdata, .cam = &cam };
+    try testing.expectError(error.OutOfMemory, t.settle(ctx, &h));
+}
+
+test "workflows studio v2: Edit .zon in Builder resolves pending open after catalog reply" {
+    var screen: Screen = undefined;
+    try screen.init(1400);
+    defer screen.deinit();
+    const studio = &screen.app.workflows;
+
+    try screen.app.update_subagent(.{
+        .session = "wf_pending_1",
+        .state = "running",
+        .role = "workflow",
+        .name = "Ship Release",
+        .workflow = .{ .name = "ship", .state = "running" },
+        .started_ms = 1000,
+    });
+    screen.app.wall_ms = 5000;
+    screen.app.open_subagent(0);
+    try screen.settle();
+
+    // Catalog has not been loaded yet in this session
+    try testing.expect(studio.catalog == null);
+    try screen.click("wf_live_edit_builder");
+
+    // Must NOT seed default lane template while waiting for catalog + open of "ship"
+    try testing.expect(studio.open);
+    try testing.expectEqual(.builder, studio.tab);
+    try testing.expectEqualStrings("ship", studio.pending_open.get());
+    try testing.expect(!studio.builder.loaded);
+    _ = try screen.sent(.catalog);
+
+    // Catalog reply resolves pending_open and queues .open for "ship" (.project tier)
+    try screen.answer(.catalog, CATALOG);
+    try testing.expectEqualStrings("", studio.pending_open.get());
+    const open_call = try screen.sent(.open);
+    try testing.expectEqualStrings("ship", open_call.name);
+    try testing.expectEqual(.project, open_call.tier);
+
+    // Completing .open loads "ship" directly in the builder
+    try screen.answer(.open, SHIP);
+    try testing.expect(studio.builder.loaded);
+    try testing.expectEqualStrings("ship", studio.builder.name.get());
 }

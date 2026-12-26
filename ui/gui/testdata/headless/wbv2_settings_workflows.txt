@@ -73,18 +73,19 @@ shot build/headless-shots/wbv2_2c_settings_icon_picker.png
 click "=Close (Esc)"
 wait-gone "Search settings"
 
-# 5. Workflows Studio: Sidebar + Creation Flow + Lanes/Nodes Board + Inspector + Live .zon
+# 5. Workflows Studio: Builder Shell (.zon File Sidebar, Creation Flow, DAG Canvas, Inspector, Live .zon)
 key cmd+k
 settle
 type "workflows"
 settle
 key enter
-wait "Workflows Studio"
-expect "+ New"
+wait "Workflow .zon Files"
+expect "+ New .zon"
+expect "WorkflowSpec"
 audit-frame
 shot build/headless-shots/wbv2_2c_workflows_sidebar.png
 
-click "=+ New"
+click "=+ New .zon"
 settle
 expect "New Workflow (.zon)"
 expect "Template Preset"
@@ -95,13 +96,13 @@ shot build/headless-shots/wbv2_2c_workflows_create.png
 
 click "=Create & Edit"
 settle
-expect "Execution Lane"
-expect "Parallel Fanout Lane"
 expect "Graph valid"
 expect "Copy .zon"
+expect "StageSpec"
 click "=+ Gate"
 settle
-expect "Approval & Gate Lane"
+click "=+ Loop"
+settle
 audit-frame
 shot build/headless-shots/wbv2_2c_workflows_board.png
 

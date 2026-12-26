@@ -143,6 +143,8 @@ pub const Builder = struct {
     tier: wire.WorkflowTier = .project,
     format: wire.WorkflowFormat = .zon,
     loaded: bool = false,
+    /// Seeds the starter template on the very first fresh open before any file is loaded or closed.
+    auto_seed_starter: bool = true,
     saved_version: u64 = 0,
     validated_version: u64 = 0,
     validate_at_ms: u64 = 0,
@@ -263,13 +265,15 @@ pub fn is_active(state: wire.WorkflowRunState) bool {
 
 open: bool = false,
 popped: bool = false,
-tab: StudioTab = .catalog,
+tab: StudioTab = .builder,
 notice: Notice = .{},
 wanted: std.EnumSet(Op) = .empty,
 /// The request id of each operation that waits for its reply; 0: none.
 in_flight: std.EnumArray(Op, i64) = .initFill(0),
 
 catalog: ?Kept(wire.WorkflowCatalogResult) = null,
+/// Workflow name waiting for the next `.catalog` reply to resolve its tier and open it.
+pending_open: Text(NAME_BYTES_MAX) = .{},
 query: Text(QUERY_BYTES_MAX) = .{},
 /// 0: every tier; else the tag of `wire.WorkflowTier` plus one.
 tier_filter: u32 = 0,
@@ -302,9 +306,10 @@ pub fn deinit(studio: *Studio, gpa: Allocator) void {
     studio.* = undefined;
 }
 
-/// Opens the studio and reads the catalog again: a file can have changed.
+/// Opens the studio directly into the Builder shell and refreshes the catalog.
 pub fn show(studio: *Studio) void {
     studio.open = true;
+    studio.tab = .builder;
     studio.wanted.insert(.catalog);
 }
 /// Wave 3 hook: opens Workflows Studio directly on the `+ New Workflow` creation flow.
@@ -356,6 +361,8 @@ pub fn create_from_template(studio: *Studio, gpa: Allocator) error{OutOfMemory}!
         studio.visual.create_icon,
     );
     const builder = &studio.builder;
+    studio.pending_open = .{};
+    builder.auto_seed_starter = false;
     builder.name = .of(raw_name);
     builder.opened = .of(raw_name);
     builder.tier = if (studio.visual.create_tier == .bundled)
@@ -385,6 +392,7 @@ pub fn duplicate_current(studio: *Studio, gpa: Allocator) error{OutOfMemory}!voi
     const copy_name = std.mem.print(&name_buf, "{s}_copy", .{
         base[0..@min(base.len, NAME_BYTES_MAX - 5)],
     }) catch "workflow_copy";
+    studio.pending_open = .{};
     builder.name = .of(copy_name);
     builder.opened = .of(copy_name);
     builder.tier = .project;
@@ -520,6 +528,7 @@ fn start_params(
 /// Reads a file into the builder. Unsaved changes stay, and the notice names the way out.
 pub fn request_open(studio: *Studio, name: []const u8, tier: wire.WorkflowTier) void {
     studio.select_tab(.builder);
+    studio.pending_open = .{};
     const builder = &studio.builder;
     if (builder.dirty()) {
         return studio.say(.warning, "Save or discard the changes of {s} first", .{
@@ -534,13 +543,89 @@ pub fn request_open(studio: *Studio, name: []const u8, tier: wire.WorkflowTier) 
     studio.wanted.insert(.open);
 }
 
-/// Reads the open file again in place of the changes.
+/// Opens a workflow by name: immediately when present in the loaded catalog, otherwise queues a
+/// `.catalog` refresh and opens it when the catalog reply arrives.
+pub fn request_open_by_name(studio: *Studio, name: []const u8) void {
+    studio.select_tab(.builder);
+    if (name.len == 0) return;
+    if (name.len > NAME_BYTES_MAX) {
+        return studio.say(.danger, "The name of this workflow is too long to edit here", .{});
+    }
+    for (studio.entries()) |*entry| {
+        if (std.mem.eql(u8, entry.name, name)) {
+            studio.pending_open = .{};
+            studio.request_open(entry.name, entry.tier);
+            return;
+        }
+    }
+    studio.pending_open = .of(name);
+    studio.wanted.insert(.catalog);
+}
+
+fn resolve_pending_open(studio: *Studio) void {
+    if (studio.pending_open.len == 0) return;
+    const target = studio.pending_open;
+    studio.pending_open = .{};
+    for (studio.entries()) |*entry| {
+        if (std.mem.eql(u8, entry.name, target.get())) {
+            studio.request_open(entry.name, entry.tier);
+            return;
+        }
+    }
+    studio.say(.warning, "Workflow {s} was not found in the catalog", .{target.get()});
+}
+
+/// Reads the open file again in place of the changes, or closes an unsaved draft with no file.
 pub fn discard(studio: *Studio) void {
     const builder = &studio.builder;
+    if (builder.opened.len == 0) {
+        studio.close_draft();
+        return;
+    }
     builder.want_name = builder.opened;
     builder.want_tier = builder.tier;
     studio.notice = .{};
     studio.wanted.insert(.open);
+}
+
+/// Closes the active workflow draft/file from the builder without queuing a reopen RPC.
+pub fn close_draft(studio: *Studio) void {
+    const builder = &studio.builder;
+    const was_disk = builder.opened.len > 0 and studio.has_file(builder.opened.get(), builder.tier);
+    const closed_name = builder.name;
+
+    studio.wanted.remove(.open);
+    studio.wanted.remove(.validate);
+    studio.wanted.remove(.save);
+    studio.pending_open = .{};
+
+    if (builder.source.bytes.len > 0) {
+        builder.source.set("") catch {};
+        builder.source.caret_to = 0;
+    }
+    builder.name = .{};
+    builder.opened = .{};
+    builder.loaded = false;
+    builder.auto_seed_starter = false;
+    builder.saved_version = builder.source.version;
+    builder.validated_version = builder.source.version;
+    builder.validate_at_ms = 0;
+    builder.replace_tier = null;
+    Kept(wire.WorkflowValidateResult).replace(&builder.valid, null);
+    Kept(wire.WorkflowValidateResult).replace(&builder.broken, null);
+
+    studio.visual_source_version = null;
+    studio.visual.stage_count = 0;
+    studio.visual.root_selected = true;
+    studio.visual.lossless = true;
+
+    if (was_disk and closed_name.len > 0) {
+        studio.say(.warning, "Closed {s}.zon from builder (delete on disk to remove)", .{
+            closed_name.get(),
+        });
+    } else {
+        studio.say(.warning, "Closed workflow draft", .{});
+    }
 }
 
 /// Asks for a check when the source changed and the typing stopped. Returns the time of the
@@ -728,6 +813,7 @@ fn op_of(studio: *const Studio, id: i64) ?Op {
 
 pub fn fail(studio: *Studio, op: Op, message: []const u8) void {
     studio.in_flight.set(op, 0);
+    if (op == .catalog) studio.pending_open = .{};
     const action = switch (op) {
         .catalog => "read the catalog",
         .open => "open the workflow",
@@ -762,7 +848,10 @@ pub fn receive(
             studio.in_flight.set(op, 0);
             const kept = try studio.decode(op, gpa, line) orelse return;
             switch (op) {
-                .catalog => Kept(wire.WorkflowCatalogResult).replace(&studio.catalog, kept),
+                .catalog => {
+                    Kept(wire.WorkflowCatalogResult).replace(&studio.catalog, kept);
+                    studio.resolve_pending_open();
+                },
                 .open => try studio.finish_open(gpa, kept),
                 .run => try studio.finish_run(gpa, kept, now_ms),
                 .validate => {

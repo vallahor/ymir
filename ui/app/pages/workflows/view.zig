@@ -13,7 +13,7 @@ const components = titan.components;
 const Allocator = std.mem.Allocator;
 const ColorToken = titan.command.ColorToken;
 const Context = titan.Context;
-const Error = titan.context.Error;
+pub const Error = board_view.Error;
 const Tone = titan.badges.Tone;
 
 const TAG_BYTES_MAX = 64;
@@ -52,6 +52,14 @@ pub fn draw(
     now_ms: i64,
     size: titan.metrics.Size,
 ) Error!void {
+    const pixels = ctx.metrics.unit == .pixel;
+    const narrow = size.width < ctx.metrics.px(NARROW_WIDTH, NARROW_CELLS);
+
+    if (pixels) {
+        try draw_pixel_shell(studio, ctx, gpa, now_ms, size, narrow);
+        return;
+    }
+
     const inner: titan.element.Sizing = .{
         .fixed = @max(1, size.width - 2 * ctx.metrics.gap(.compact_height)),
     };
@@ -66,7 +74,6 @@ pub fn draw(
         ).at(@src()));
         defer header.end(ctx);
         try page_tabs.pop_button(ctx, &studio.popped, "workflows_pop_out");
-        // The tab of a popped page has the close button.
         if (!studio.popped and try titan.IconButton.button(ctx, @src(), .close, .{
             .tag = "workflows_close",
             .tooltip_text = "Close (Esc)",
@@ -87,32 +94,112 @@ pub fn draw(
             .color = studio.notice.color,
         });
     }
-    const narrow = size.width < ctx.metrics.px(NARROW_WIDTH, NARROW_CELLS);
-    const show_sidebar = ctx.metrics.unit == .pixel and !narrow;
-    var shell_tree = elements.open(ctx);
-    const shell = try shell_tree.begin_free(ctx, div().at(@src())
-        .flex_row().w(.grow).h(.grow).min_w(0).min_h(0).gap(.sm));
-    defer shell.end(ctx);
-
-    if (show_sidebar) {
-        try board_view.draw_sidebar(studio, ctx, gpa);
-    }
-
-    var main_tree = elements.open(ctx);
-    const main = try main_tree.begin_free(ctx, div().at(@src())
-        .flex_col().w(.grow).h(.grow).min_w(0).min_h(0).gap(.sm));
-    defer main.end(ctx);
-
-    if (studio.visual.create_open) {
-        try board_view.draw_create_panel(studio, ctx, gpa);
-        return;
-    }
-
     switch (studio.tab) {
         .catalog => try draw_catalog(studio, ctx, gpa),
         .builder => try draw_builder(studio, ctx, gpa, size, narrow),
         .runs => try draw_runs(studio, ctx, now_ms, narrow),
     }
+}
+
+/// Full-bleed Workbench v2 pixel-mode Builder shell (Prototype Image #2):
+/// Left 220px `.zon` file sidebar + right builder toolbar / canvas / collapsible inspector.
+/// No old `Catalog | Builder | Runs` modal segmented header.
+fn draw_pixel_shell(
+    studio: *Studio,
+    ctx: *Context,
+    gpa: Allocator,
+    now_ms: i64,
+    size: titan.metrics.Size,
+    narrow: bool,
+) Error!void {
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
+    const root = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+        .w(.{ .fixed = size.width }).h(.{ .fixed = size.height })
+        .min_w(0).min_h(0)
+        .fill_override(tokens.canvas));
+    defer root.end(ctx);
+
+    if (!narrow) {
+        try board_view.draw_sidebar(studio, ctx, gpa);
+    }
+
+    var main_tree = elements.open(ctx);
+    const main = try main_tree.begin_free(ctx, div().at(@src())
+        .flex_col().w(.grow).h(.grow).min_w(0).min_h(0));
+    defer main.end(ctx);
+
+    if (studio.visual.create_open) {
+        try draw_aux_top_bar(studio, ctx, "New Workflow (.zon)");
+        var pad_tree = elements.open(ctx);
+        const pad = try pad_tree.begin_free(ctx, div().at(@src())
+            .flex_col().w(.grow).h(.grow).min_h(0).p(.sm).overflow_y_scroll());
+        defer pad.end(ctx);
+        try board_view.draw_create_panel(studio, ctx, gpa);
+        return;
+    }
+
+    switch (studio.tab) {
+        .builder => try draw_builder(studio, ctx, gpa, size, narrow),
+        .catalog => {
+            try draw_aux_top_bar(studio, ctx, "Workflow Catalog");
+            var pad_tree = elements.open(ctx);
+            const pad = try pad_tree.begin_free(ctx, div().at(@src())
+                .flex_col().w(.grow).h(.grow).min_h(0).p(.sm).gap(.sm));
+            defer pad.end(ctx);
+            try draw_catalog(studio, ctx, gpa);
+        },
+        .runs => {
+            try draw_aux_top_bar(studio, ctx, "Live Workflow Runs");
+            var pad_tree = elements.open(ctx);
+            const pad = try pad_tree.begin_free(ctx, div().at(@src())
+                .flex_col().w(.grow).h(.grow).min_h(0).p(.sm).gap(.sm));
+            defer pad.end(ctx);
+            try draw_runs(studio, ctx, now_ms, narrow);
+        },
+    }
+}
+
+fn draw_aux_top_bar(studio: *Studio, ctx: *Context, title: []const u8) Error!void {
+    const tokens = titan.themes.tokens_of(&ctx.options.theme);
+    var bar_tree = elements.open(ctx);
+    const bar = try bar_tree.begin_free(ctx, div().at(@src())
+        .flex_row().w(.grow).items_center().px(.sm).py(.xs).gap(.sm)
+        .border_1().border_sides(.{ .bottom = true })
+        .fill_override(tokens.surface_2).border_rgba(tokens.border_soft));
+    defer bar.end(ctx);
+
+    if (studio.tab != .builder or studio.visual.create_open) {
+        if (try titan.Button.draw(ctx, @src(), "← Builder", .{
+            .tag = "workflows_back_builder",
+            .variant = .subtle,
+            .size = .compact,
+            .role = .small,
+        })) {
+            studio.visual.create_open = false;
+            studio.select_tab(.builder);
+            ctx.refresh(@src());
+        }
+    }
+    _ = try titan.label(ctx, @src(), title, .{
+        .tag = "workflows_title",
+        .role = .ui,
+        .ink_override = tokens.strong,
+        .wrap = .none,
+    });
+    if (studio.notice.text.len > 0) {
+        try components.CutLabel.show(ctx, @src(), studio.notice.text.get(), .{
+            .tag = "workflows_notice",
+            .role = .small,
+            .color = studio.notice.color,
+        });
+    }
+    try titan.spacer(ctx, @src(), .none);
+    try page_tabs.pop_button(ctx, &studio.popped, "workflows_pop_out");
+    if (!studio.popped and try titan.IconButton.button(ctx, @src(), .close, .{
+        .tag = "workflows_close",
+        .tooltip_text = "Close (Esc)",
+        .accessible_label = "Close",
+    })) close(studio, ctx);
 }
 
 pub fn close(studio: *Studio, ctx: *Context) void {
@@ -475,51 +562,84 @@ fn draw_builder(
     narrow: bool,
 ) Error!void {
     const builder = &studio.builder;
-    if (!builder.loaded) {
-        if (studio.busy(.open)) {
-            return components.LoadingRow.show(ctx, @src(), "Reading the workflow…", .{});
+    const pixels = ctx.metrics.unit == .pixel;
+
+    if (pixels) {
+        try board_view.draw_builder_toolbar(studio, ctx, gpa, close);
+        // When opening Workflows Studio fresh with no file loaded yet, populate the starter
+        // lane visual graph so the interactive dot-grid canvas is immediately alive.
+        const awaiting_open = studio.busy(.open) or studio.wanted.contains(.open) or
+            studio.pending_open.len > 0;
+        if (!builder.loaded and !awaiting_open and builder.auto_seed_starter) {
+            if (studio.visual.stage_count == 0) {
+                studio.visual.seed_template(
+                    .lane,
+                    "Plan, implement, check, review, and merge with gate",
+                    .inherit,
+                );
+            }
+            if (builder.name.len == 0) builder.name = .of("lane");
+            studio.apply_visual_to_source(gpa) catch |err| switch (err) {
+                error.OutOfMemory => studio.say(.danger, "Out of memory", .{}),
+            };
+            builder.saved_version = builder.source.version;
+            builder.validated_version = builder.source.version;
         }
-        try small(
-            ctx,
-            @src(),
-            "Press Edit on a workflow of the catalog to open it here, or create a new .zon.",
-        );
-        if (try titan.Button.draw(ctx, @src(), "+ New Workflow", .{
-            .tag = "workflows_empty_new",
-            .variant = .primary,
-        })) {
-            studio.visual.open_create();
-            ctx.refresh(@src());
+        try board_view.draw_validation_banner(studio, ctx);
+        if (!builder.loaded) {
+            if (awaiting_open) {
+                return components.LoadingRow.show(ctx, @src(), "Reading the workflow…", .{});
+            }
+            try small(
+                ctx,
+                @src(),
+                "Select a workflow from the sidebar or click + New .zon to create one.",
+            );
+            return;
         }
-        return;
+    } else {
+        if (!builder.loaded) {
+            if (studio.busy(.open)) {
+                return components.LoadingRow.show(ctx, @src(), "Reading the workflow…", .{});
+            }
+            try small(
+                ctx,
+                @src(),
+                "Press Edit on a workflow of the catalog to open it here, or create a new .zon.",
+            );
+            return;
+        }
+        try draw_builder_bar(studio, ctx);
     }
-    try draw_builder_bar(studio, ctx);
-    const pixel_zon = ctx.metrics.unit == .pixel and builder.format == .zon;
-    if (pixel_zon) {
-        try board_view.draw_board_toolbar(studio, ctx, gpa);
-    }
+
+    const pixel_zon = pixels and builder.format == .zon;
     const split_mode = if (pixel_zon) studio.visual.split_mode else .code;
+
+    var main_body_tree = elements.open(ctx);
+    const main_body = try main_body_tree.begin_free(ctx, div().at(@src())
+        .flex_col().w(.grow).h(.grow).min_w(0).min_h(0)
+        .p(if (pixels) .xs else .none).gap(.xs));
+    defer main_body.end(ctx);
+
     const box = try body(ctx, @src(), narrow);
     defer box.end(ctx);
 
-    // Left / Visual Lanes + Nodes Board + Stage Inspector (in Graph or Split mode)
+    // Left / Interactive Dot-Grid DAG Canvas (in Graph or Split mode)
     if (pixel_zon and split_mode != .code) {
         var left_tree = elements.open(ctx);
         const left = try left_tree.begin_free(ctx, div().at(@src())
-            .flex_col().w(.grow).h(.grow).min_w(0).min_h(0).gap(.sm));
+            .flex_col().w(.grow).h(.grow).min_w(0).min_h(0).gap(.xs));
         defer left.end(ctx);
 
         try board_view.draw_visual_board(studio, ctx, gpa);
-        if (studio.visual.stage_count > 0) {
-            try board_view.draw_stage_inspector(studio, ctx, gpa);
-        }
+        try board_view.draw_stage_inspector(studio, ctx, gpa);
     }
 
     var source_changed = false;
-    // Right / Live `.zon` Source Pane (in Split or Code mode)
-    if (!pixel_zon or split_mode != .graph) {
+    // Right / Live `.zon` Code Editor (in Split or Code mode)
+    if (!pixel_zon or (split_mode != .graph and builder.loaded)) {
         const zon_width: titan.element.Sizing = if (pixel_zon and split_mode == .split and !narrow)
-            .{ .fixed = ctx.metrics.px(360, 36) }
+            .{ .fixed = ctx.metrics.px(380, 38) }
         else
             .grow;
         const pane_id = try ctx.make_id(@src(), .none);
@@ -531,10 +651,41 @@ fn draw_builder(
             .flex_col().w(zon_width).h(.grow).min_w(0).min_h(0).gap(.xs));
         defer pane.end(ctx);
 
-        if (pixel_zon) try draw_diagnostics(studio, ctx);
+        if (pixel_zon) {
+            {
+                const tokens = titan.themes.tokens_of(&ctx.options.theme);
+                var zh_tree = elements.open(ctx);
+                const zh = try zh_tree.begin_free(ctx, div().at(@src())
+                    .flex_row().w(.grow).items_center().px(.sm).py(.xs).gap(.xs)
+                    .rounded(.field).border_1()
+                    .fill_override(tokens.surface_2).border_rgba(tokens.border_soft));
+                defer zh.end(ctx);
+                var fname_buf: [Studio.NAME_BYTES_MAX + 12]u8 = undefined;
+                const fname = std.mem.print(&fname_buf, "◈ {s}.zon", .{builder.name.get()}) catch "workflow.zon";
+                _ = try titan.label(ctx, @src(), fname, .{
+                    .role = .small,
+                    .ink_override = tokens.strong,
+                    .wrap = .none,
+                });
+                try titan.spacer(ctx, @src(), .none);
+                if (try titan.Button.draw(ctx, @src(), "Copy .zon", .{
+                    .tag = "workflows_copy_zon",
+                    .variant = .subtle,
+                    .size = .compact,
+                    .role = .small,
+                })) {
+                    const txt = builder.source.text();
+                    if (txt.len > 0) {
+                        try ctx.copy(txt);
+                        studio.say(.success, "Copied {s}.zon", .{builder.name.get()});
+                    }
+                    ctx.refresh(@src());
+                }
+            }
+            try draw_diagnostics(studio, ctx);
+        }
 
         const read_only = builder.read_only() or studio.busy(.open);
-        // Cmd+S saves to the place of the file; a bundled one tells where to fork.
         for (ctx.frame_events()) |*event| {
             if (event.handled or event.data != .key) continue;
             const key = event.data.key;

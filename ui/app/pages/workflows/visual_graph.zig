@@ -3,6 +3,7 @@
 const std = @import("std");
 const ymir_client = @import("ymir_client");
 const icon_picker = @import("../settings/icon_picker.zig");
+const graph_canvas = @import("graph_canvas.zig");
 
 const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
@@ -10,6 +11,9 @@ const Allocator = std.mem.Allocator;
 pub const STAGES_MAX = 16;
 pub const BRANCHES_MAX = 8;
 pub const GATE_OPTIONS_MAX = 8;
+pub const SKILLS_MAX = 4;
+pub const COMMANDS_MAX = 4;
+pub const EXTERNALS_MAX = 4;
 pub const TAGS_MAX = 8;
 pub const INPUTS_MAX = 8;
 pub const DIAG_MAX = 16;
@@ -18,7 +22,15 @@ pub const TEXT_BYTES_MAX = 256;
 pub const MODEL_BYTES_MAX = 64;
 
 pub const SplitMode = enum(u8) { graph, split, code };
-pub const InspectorTab = enum(u8) { stage, prompt, routing };
+pub const InspectorTab = enum(u8) { stage, prompt, routing, externals };
+pub const ExternalToolKind = graph_canvas.ExtKind;
+
+pub const ExternalTool = struct {
+    kind: ExternalToolKind = .search,
+    label: Buf(64) = .{},
+    target: Buf(64) = .{},
+};
+
 pub const TemplateKind = enum(u8) {
     lane,
     fanout,
@@ -154,6 +166,9 @@ pub const VisualBranch = struct {
     model: Buf(MODEL_BYTES_MAX) = .{},
     effort: ?StageEffort = null,
     worktree: ?bool = null,
+    pos_x: f32 = 0,
+    pos_y: f32 = 0,
+    has_pos: bool = false,
 };
 
 pub const VisualStage = struct {
@@ -178,6 +193,15 @@ pub const VisualStage = struct {
     on_ok: Buf(ID_BYTES_MAX) = Buf(ID_BYTES_MAX).of("done"),
     on_fail: Buf(ID_BYTES_MAX) = Buf(ID_BYTES_MAX).of("block"),
     icon: icon_picker.Choice = .inherit,
+    skills: [SKILLS_MAX]Buf(ID_BYTES_MAX) = @splat(.{}),
+    skill_count: usize = 0,
+    commands: [COMMANDS_MAX]Buf(MODEL_BYTES_MAX) = @splat(.{}),
+    command_count: usize = 0,
+    externals: [EXTERNALS_MAX]ExternalTool = @splat(.{}),
+    external_count: usize = 0,
+    pos_x: f32 = 0,
+    pos_y: f32 = 0,
+    has_pos: bool = false,
 
     pub fn push_branch(st: *VisualStage, br: VisualBranch) void {
         if (st.branch_count >= BRANCHES_MAX) return;
@@ -187,6 +211,70 @@ pub const VisualStage = struct {
 
     pub fn branches_slice(st: *const VisualStage) []const VisualBranch {
         return st.branches[0..st.branch_count];
+    }
+
+    pub fn add_skill(st: *VisualStage, name: []const u8) bool {
+        const trimmed = std.mem.trim(u8, name, " \t\r\n");
+        if (trimmed.len == 0 or st.skill_count >= SKILLS_MAX) return false;
+        st.skills[st.skill_count] = .of(trimmed);
+        st.skill_count += 1;
+        return true;
+    }
+
+    pub fn remove_skill(st: *VisualStage, idx: usize) bool {
+        if (idx >= st.skill_count) return false;
+        std.mem.copyForwards(
+            Buf(ID_BYTES_MAX),
+            st.skills[idx .. st.skill_count - 1],
+            st.skills[idx + 1 .. st.skill_count],
+        );
+        st.skill_count -= 1;
+        st.skills[st.skill_count] = .{};
+        return true;
+    }
+
+    pub fn add_command(st: *VisualStage, cmd: []const u8) bool {
+        const trimmed = std.mem.trim(u8, cmd, " \t\r\n");
+        if (trimmed.len == 0 or st.command_count >= COMMANDS_MAX) return false;
+        st.commands[st.command_count] = .of(trimmed);
+        st.command_count += 1;
+        return true;
+    }
+
+    pub fn remove_command(st: *VisualStage, idx: usize) bool {
+        if (idx >= st.command_count) return false;
+        std.mem.copyForwards(
+            Buf(MODEL_BYTES_MAX),
+            st.commands[idx .. st.command_count - 1],
+            st.commands[idx + 1 .. st.command_count],
+        );
+        st.command_count -= 1;
+        st.commands[st.command_count] = .{};
+        return true;
+    }
+
+    pub fn add_external(st: *VisualStage, kind: ExternalToolKind, label: []const u8, target: []const u8) bool {
+        const trimmed = std.mem.trim(u8, label, " \t\r\n");
+        if (trimmed.len == 0 or st.external_count >= EXTERNALS_MAX) return false;
+        st.externals[st.external_count] = .{
+            .kind = kind,
+            .label = .of(trimmed),
+            .target = .of(std.mem.trim(u8, target, " \t\r\n")),
+        };
+        st.external_count += 1;
+        return true;
+    }
+
+    pub fn remove_external(st: *VisualStage, idx: usize) bool {
+        if (idx >= st.external_count) return false;
+        std.mem.copyForwards(
+            ExternalTool,
+            st.externals[idx .. st.external_count - 1],
+            st.externals[idx + 1 .. st.external_count],
+        );
+        st.external_count -= 1;
+        st.externals[st.external_count] = .{};
+        return true;
     }
 };
 
@@ -214,12 +302,21 @@ pub const VisualGraph = struct {
     lossless: bool = true,
 
     selected: usize = 0,
+    root_selected: bool = false,
+    root_x: f32 = 28,
+    root_y: f32 = 88,
+    root_has_pos: bool = false,
     split_mode: SplitMode = .split,
     inspector_tab: InspectorTab = .stage,
+    camera: graph_canvas.Camera = .{},
     zoom_pct: u16 = 100,
     pan_x: i32 = 0,
     pan_y: i32 = 0,
     sidebar_filter: Buf(64) = .{},
+    skill_input: Buf(64) = .{},
+    ext_kind: ExternalToolKind = .search,
+    ext_label: Buf(64) = .{},
+    ext_target: Buf(64) = .{},
 
     // `+ New Workflow` creation flow state
     create_open: bool = false,
@@ -247,7 +344,15 @@ pub const VisualGraph = struct {
         return &g.stages[g.selected];
     }
 
+    pub fn sync_camera_fields(g: *VisualGraph) void {
+        g.zoom_pct = g.camera.zoom_pct();
+        g.pan_x = @intFromFloat(@round(g.camera.pan_x));
+        g.pan_y = @intFromFloat(@round(g.camera.pan_y));
+    }
+
     pub fn reset_camera(g: *VisualGraph) void {
+        g.camera.reset();
+        g.camera.needs_fit = true;
         g.zoom_pct = 100;
         g.pan_x = 0;
         g.pan_y = 0;
@@ -255,7 +360,17 @@ pub const VisualGraph = struct {
 
     pub fn zoom_step(g: *VisualGraph, delta: i16) void {
         const next: i32 = @as(i32, g.zoom_pct) + delta;
-        g.zoom_pct = @intCast(std.math.clamp(next, 60, 150));
+        g.zoom_pct = @intCast(std.math.clamp(next, 45, 185));
+        g.camera.set_zoom_pct(g.zoom_pct);
+    }
+
+    pub fn clear_positions(g: *VisualGraph) void {
+        g.root_has_pos = false;
+        for (g.stages[0..g.stage_count]) |*st| {
+            st.has_pos = false;
+            for (st.branches[0..st.branch_count]) |*br| br.has_pos = false;
+        }
+        g.camera.needs_fit = true;
     }
 
     pub fn open_create(g: *VisualGraph) void {
@@ -432,6 +547,7 @@ pub const VisualGraph = struct {
                 });
             },
         }
+        g.clear_positions();
     }
 
     fn push_stage(g: *VisualGraph, stage: VisualStage) void {
@@ -474,6 +590,7 @@ pub const VisualGraph = struct {
         if (g.entry.len == 0 and g.stage_count > 0) {
             g.entry = g.stages[0].id;
         }
+        g.clear_positions();
     }
 
     /// Strict client-side parser mirroring `server/src/workflow/zon_workflow.zig` `WorkflowSpec`.
@@ -557,12 +674,17 @@ pub const VisualGraph = struct {
             };
             if (st.args != null or st.target != null or st.specialization != null or
                 st.instructions != null or st.prompt_mode != .append or
-                st.commands.len > 0 or st.skills.len > 0 or
                 st.cancel_losers or st.timeout_ms != null or
                 st.script != null or st.before != null or st.validate != null or
                 st.next != null or st.foreach != null or st.while_expr != null or
                 st.until_expr != null or st.max_iterations != null)
             {
+                lossless = false;
+            }
+            if (kind != .agent and (st.skills.len > 0 or st.commands.len > 0)) {
+                lossless = false;
+            }
+            if (st.skills.len > SKILLS_MAX or st.commands.len > COMMANDS_MAX) {
                 lossless = false;
             }
 
@@ -604,6 +726,17 @@ pub const VisualGraph = struct {
                 vs.option_count += 1;
             }
 
+            for (st.skills) |sk| {
+                if (vs.skill_count >= SKILLS_MAX) break;
+                if (!vs.skills[vs.skill_count].set_checked(sk)) lossless = false;
+                vs.skill_count += 1;
+            }
+            for (st.commands) |cm| {
+                if (vs.command_count >= COMMANDS_MAX) break;
+                if (!vs.commands[vs.command_count].set_checked(cm)) lossless = false;
+                vs.command_count += 1;
+            }
+
             if (st.branches.len > BRANCHES_MAX) lossless = false;
             for (st.branches) |br| {
                 if (vs.branch_count >= BRANCHES_MAX) break;
@@ -642,6 +775,7 @@ pub const VisualGraph = struct {
             g.entry = g.stages[0].id;
         }
         g.lossless = lossless;
+        g.clear_positions();
         return true;
     }
 
@@ -710,7 +844,22 @@ pub const VisualGraph = struct {
         }
         g.stages[g.stage_count] = stage;
         g.selected = g.stage_count;
+        g.root_selected = false;
         g.stage_count += 1;
+        g.clear_positions();
+        return true;
+    }
+
+    /// Adds a rework check/loop stage routing `.on_fail` back to the selected (or first) stage.
+    pub fn add_loop_stage(g: *VisualGraph) bool {
+        if (g.stage_count == 0) return g.add_stage(.agent);
+        const target_idx = if (g.selected < g.stage_count) g.selected else 0;
+        const target_id = g.stages[target_idx].id;
+        if (!g.add_stage(.check)) return false;
+        const added = &g.stages[g.stage_count - 1];
+        added.of = target_id;
+        added.on_fail = target_id;
+        added.on_ok = .of("done");
         return true;
     }
 
@@ -925,6 +1074,22 @@ pub const VisualGraph = struct {
                         else
                             "            .worktree = false,\n";
                         append_str(&out, wt);
+                    }
+                    if (st.skill_count > 0) {
+                        append_str(&out, "            .skills = .{");
+                        for (st.skills[0..st.skill_count], 0..) |*sk, si| {
+                            append_str(&out, if (si == 0) " " else ", ");
+                            append_quoted(&out, sk.get());
+                        }
+                        append_str(&out, " },\n");
+                    }
+                    if (st.command_count > 0) {
+                        append_str(&out, "            .commands = .{");
+                        for (st.commands[0..st.command_count], 0..) |*cm, ci| {
+                            append_str(&out, if (ci == 0) " " else ", ");
+                            append_quoted(&out, cm.get());
+                        }
+                        append_str(&out, " },\n");
                     }
                 },
                 .check => {
