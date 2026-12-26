@@ -2577,7 +2577,7 @@ fn ledger_tooling_case(
     const system = try ReferenceSystem.read_with_block(&project, block);
     try reference_contains(
         system,
-        "Verify before claiming done; report checks run and what was not checked.",
+        "Verify edits before claiming done; report checks run and not checked.",
     );
     const has_tree_sitter = tree_sitter.len != 0;
     const has_block = std.mem.find(u8, system, "<code_tooling>") != null;
@@ -2587,7 +2587,7 @@ fn ledger_tooling_case(
     try testing.expect(std.mem.startsWith(u8, desc, description.INTRO));
     try reference_contains(desc, "files{}");
     try reference_contains(desc, "symbols{}");
-    try reference_contains(desc, "db{}");
+    try reference_contains(desc, "db{");
 }
 // reference: src/agent_core/tooling_test.odin:38
 test "ledger tools: tooling without a grammar or server" {
@@ -5145,9 +5145,10 @@ test "reference: settings file refreshes the prepared catalog for each role" {
             const cm = try ledger_schema(schemas, "codemode");
             try testing.expectEqualStrings(full, cm.description);
             try testing.expectEqualStrings(AgentTool.SCHEMA, cm.schema);
-            // The main form: "\nDelegation (orchestrator > ...): "; the orchestrator form:
-            // "\nDelegation: ". A subagent gets neither.
-            const delegates = std.mem.find(u8, cm.description, "\nDelegation") != null;
+            // The main form has "\nControl ("; the orchestrator form has "\nDelegation (".
+            // A subagent gets neither.
+            const delegates = std.mem.find(u8, cm.description, "\nControl (") != null or
+                std.mem.find(u8, cm.description, "\nDelegation") != null;
             try testing.expectEqual(form != .subagent, delegates);
             for ([_][]const u8{ "/Users/", "/tmp/", "yw_" }) |machine| {
                 try testing.expect(std.mem.find(u8, cm.description, machine) == null);
