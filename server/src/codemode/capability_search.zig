@@ -220,22 +220,25 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .name = "img",
         .kind = .builtin,
         .summary = "View/crop images as multimodal attachments, run visual/numeric compare " ++
-            "(side_by_side, diff heatmap, metrics), sample pixel hex/RGBA, or extract palette.",
+            "(side_by_side, diff heatmap, metrics, ROI crop, changed_regions), sample pixel hex/RGBA, " ++
+            "check WCAG contrast, or extract palette.",
         .signature = "img{path?, paths?, label?, labels?, max_side?=1568, attach?, " ++
-            "tile?=true|N, crop?={x,y,w,h,label?}, crops?, compare?={ref,actual}, " ++
+            "tile?=bool|1..6, crop?={x,y,w,h,label?}, crops?, " ++
+            "compare?={ref,actual,crop?,ref_crop?,actual_crop?}, " ++
             "mode?=\"both\"|\"side_by_side\"|\"diff\"|\"metrics\", threshold?=8, " ++
-            "sample?={{x,y},..}, palette?=true|N|{x?,y?,w?,h?,top?}}",
-        .example = "local r = img{compare={ref=\"ref.png\", actual=\"actual.png\"}, mode=\"both\"}; return {r = r}",
+            "sample?={{x=N,y=N},..}, contrast?={fg,bg}|{{fg,bg,label?},..}, palette?=true|N|{x?,y?,w?,h?,top?}}",
+        .example = "local r = img{compare={ref=\"ref.png\", actual=\"actual.png\"}, mode=\"both\", tile=false}; return {r = r}",
         .tags = &.{
             "image",      "png",        "jpeg",    "gif",  "webp",
             "screenshot", "crop",       "compare", "diff", "color",
-            "palette",    "eyedropper", "vision",  "tile",
+            "palette",    "eyedropper", "vision",  "tile", "contrast",
+            "wcag",
         },
         .args = &.{
-            "path",     "paths",   "label", "labels",
-            "max_side", "attach",  "tile",  "crop",
-            "crops",    "compare", "mode",  "threshold",
-            "sample",   "palette",
+            "path",     "paths",   "label",    "labels",
+            "max_side", "attach",  "tile",     "crop",
+            "crops",    "compare", "mode",     "threshold",
+            "sample",   "palette", "contrast",
         },
     },
     .{

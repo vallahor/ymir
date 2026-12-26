@@ -108,6 +108,7 @@ Terms:
   Why: the previous pair can hold the same fault, and then the difference is zero.
 - M10. If evidence is missing, report the missing check; if the result differs without a user
   decision, fix it before sending the capture.
+- M11. When auditing PNG captures with `img{}`: run a 2-pass check — (1) overview with `tile=false`, `img{compare={ref=..., actual=...}, mode="metrics"}` (for `changed_regions`), `sample`/`palette`, and `contrast` (to prove P6 ratios `>= 4.5:1` / `>= 3:1` numerically); (2) focused `crops` (`<= 600x300`, `tile=false`) or `img{compare={ref=..., actual=...}, crop=...}` on each divergent region for crisp 1:1 text and 1px-border inspection. Remember `sample`/`contrast`/`palette` coordinates are in original-image space.
 
 Wrong (no state, no scale, no number, no citation; a reviewer must measure again):
 

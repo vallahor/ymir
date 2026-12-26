@@ -700,15 +700,15 @@ local v = img{paths = {"ref.png", "actual.png"}, labels = {"REF", "ACTUAL"}}
 -- 1:1 zoom crops (integer pixels or normalized 0..1 coordinates)
 local c = img{path = "shot.png", crops = {{label = "SIDEBAR", x = 0, y = 0, w = 320, h = 900}}}
 
--- Visual + numeric diff (mode = "both" | "side_by_side" | "diff" | "metrics")
-local d = img{compare = {ref = "ref.png", actual = "actual.png"}, mode = "both", threshold = 8}
+-- Visual + numeric diff (mode = "both" | "side_by_side" | "diff" | "metrics"; supports ROI crop / ref_crop / actual_crop + changed_regions)
+local d = img{compare = {ref = "ref.png", actual = "actual.png"}, crop = {x = 0, y = 0, w = 1400, h = 40}, mode = "both", threshold = 8, tile = false}
 
--- Zero-vision-token exact eyedropper & palette (attach defaults to false; palette=N or {x?,y?,w?,h?,top?})
-local p = img{path = "shot.png", sample = {{x = 100, y = 700}}, palette = 8}
+-- Zero-vision-token exact eyedropper, WCAG 2.1 contrast & palette (attach defaults to false; coords in original image space; {x=N,y=N} or {x,y} tuples)
+local p = img{path = "shot.png", sample = {{x = 100, y = 700}, {10, 18}}, contrast = {fg = {120, 42}, bg = {120, 18}, label = "title"}, palette = 8}
 
--- Compose crop + palette/sample in one call (palette inherits crop rect when x/y/w/h omitted; tile=false|N caps auto-tiling)
+-- Compose crop + palette/sample/contrast in one call (palette inherits crop rect when x/y/w/h omitted; tile=false|N caps auto-tiling)
 local cp = img{path = "shot.png", crop = {x = 0, y = 0, w = 296, h = 900, label = "SIDEBAR"}, palette = 6, tile = false}
 return {v = v, c = c, d = d, p = p, cp = cp}
 ```
 
-Limits: max 6 attached images and 12 MiB total base64 payload per codemode call (`max_side` defaults to `1568`, cap `2048`; `tile=false` or `1..6` limits auto-tiling under per-backend byte caps). Single-image calls always expose top-level `width` and `height`. `compare` is mutually exclusive with `path`/`paths`/`crop`/`sample`/`palette`. On text-only models, `img{}` never fails: it sets `attached = 0`, includes a notice in `text`, and returns all numeric metrics normally.
+Limits: max 6 attached images and 12 MiB total base64 payload per codemode call (`max_side` defaults to `1568`, cap `2048`; `tile` defaults to `true` and counts toward the 6-image call limit, including `compare` — pass `tile=false` or `1..6` when batching multiple `img{}` calls). Single-image calls always expose top-level `width` and `height`. `compare` composes with `crop` (or `compare.{crop,ref_crop,actual_crop}`) and returns `changed_regions` (top divergent clusters) alongside `changed_bbox`, and is mutually exclusive with `path`/`paths`/`crops`/`sample`/`contrast`/`palette`. On text-only models, `img{}` never fails: it sets `attached = 0`, includes a notice in `text`, and returns all numeric metrics normally.

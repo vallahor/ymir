@@ -790,16 +790,19 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "with response redaction and r.json auto-parse (when untruncated JSON)." },
     .{ "img", "img{path?:string, paths?:string[], label?:string, labels?:string[], " ++
         "max_side?:integer (1568, max 2048), " ++
-        "attach?:boolean (true; false for pure sample/palette), " ++
-        "tile?:boolean|integer (true, or 1..6 to cap auto-tiling), " ++
-        "crop?:{x,y,w,h,label?}, crops?:table[], compare?:{ref:string,actual:string}, " ++
+        "attach?:boolean (true; false for pure sample/palette/contrast), " ++
+        "tile?:boolean|integer (default true; false or 1..6 caps auto-tiling; counts toward 6-image limit), " ++
+        "crop?:{x,y,w,h,label?}, crops?:table[], " ++
+        "compare?:{ref:string,actual:string,crop?:rect,ref_crop?:rect,actual_crop?:rect}, " ++
         "mode?:\"both\"|\"side_by_side\"|\"diff\"|\"metrics\", threshold?:integer (8), " ++
-        "sample?:{{x,y},...}, palette?:boolean|integer|{x?,y?,w?,h?,top?:integer (6)}} -> " ++
-        "{images?, width?, height?, diff_pct?, mae?, ref_size?, actual_size?, changed_bbox?, " ++
-        "samples?, palette?, attached, text}: view/crop/compare images, sample exact pixel hex/RGBA, " ++
-        "and extract dominant palette colors " ++
-        "(crop composes with sample/palette; compare is exclusive; " ++
-        "max 6 images / 12 MiB per codemode call)." },
+        "sample?:{{x=N,y=N}|{N,N},...}, " ++
+        "contrast?:{fg:pt,bg:pt,label?}|table[], " ++
+        "palette?:boolean|integer|{x?,y?,w?,h?,top?:integer (6)}} -> " ++
+        "{images?, width?, height?, diff_pct?, mae?, ref_size?, actual_size?, changed_bbox?, changed_regions?, " ++
+        "samples?, contrast?, palette?, attached, text}: view/crop/compare images, sample exact pixel hex/RGBA, " ++
+        "check WCAG contrast ratios, and extract dominant palette colors " ++
+        "(sample/contrast/palette coords are in original image space; crop composes with compare/sample/contrast/palette; " ++
+        "pass tile=false when batching multiple img{} calls; max 6 images / 12 MiB per codemode call)." },
     .{ "help", "help(query?:string, " ++
         "opts?:{kind?:\"builtin\"|\"mcp\"|\"plugin\", limit?:integer}) | " ++
         "help{load:string|string[], full?:boolean} | help{db:string|string[], full?:boolean} | " ++
@@ -1086,10 +1089,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "img", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "path",     "paths",   "label", "labels",
-                "max_side", "attach",  "tile",  "crop",
-                "crops",    "compare", "mode",  "threshold",
-                "sample",   "palette",
+                "path",     "paths",   "label",    "labels",
+                "max_side", "attach",  "tile",     "crop",
+                "crops",    "compare", "mode",     "threshold",
+                "sample",   "palette", "contrast",
             },
             .required = &.{},
         },
@@ -1966,7 +1969,7 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "img",
         "[{\"mode\":\"data\",\"optional\":[\"images\",\"diff_pct\",\"mae\",\"ref_size\"," ++
-            "\"actual_size\",\"changed_bbox\",\"width\",\"height\",\"samples\",\"palette\"]," ++
+            "\"actual_size\",\"changed_bbox\",\"changed_regions\",\"width\",\"height\",\"samples\",\"palette\",\"contrast\"]," ++
             "\"required\":[\"attached\",\"text\"]," ++
             "\"shape\":\"table\",\"when\":\"always\"}]",
     },

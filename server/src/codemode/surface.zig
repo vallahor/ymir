@@ -280,6 +280,7 @@ pub const ImgField = enum {
     threshold,
     sample,
     palette,
+    contrast,
 
     pub fn class(_: ImgField) FieldClass {
         return .advertised;

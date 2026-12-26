@@ -40,6 +40,9 @@ pub const DEFAULT_PALETTE_TOP: u32 = 6;
 pub const PALETTE_TOP_MAX: u32 = 32;
 /// Maximum eyedropper sample points per call.
 pub const SAMPLES_MAX: usize = 256;
+pub const CONTRASTS_MAX: usize = 32;
+pub const CHANGED_REGIONS_MAX: usize = 8;
+const CHANGED_GRID_DIM: usize = 32;
 
 const RGBA_BYTES: c_int = 4;
 
@@ -89,9 +92,10 @@ pub const ImageFormat = enum {
     }
 };
 
-const CompareField = enum { ref, actual };
+const CompareField = enum { ref, actual, crop, ref_crop, actual_crop };
 const CropField = enum { x, y, w, h, label };
 const SampleField = enum { x, y };
+const ContrastField = enum { fg, bg, label };
 const PaletteField = enum { x, y, w, h, top };
 
 pub const RectInput = struct {
@@ -114,6 +118,12 @@ const SamplePoint = struct {
     y: i64,
 };
 
+const ContrastPair = struct {
+    fg: SamplePoint,
+    bg: SamplePoint,
+    label: []const u8 = "",
+};
+
 const PaletteSpec = struct {
     rect: ?RectInput = null,
     top: u32 = DEFAULT_PALETTE_TOP,
@@ -128,9 +138,12 @@ const ParsedArgs = struct {
     crops: []const RectInput = &.{},
     compare_ref: ?[]const u8 = null,
     compare_actual: ?[]const u8 = null,
+    compare_ref_crop: ?RectInput = null,
+    compare_actual_crop: ?RectInput = null,
     mode: CompareMode = .both,
     threshold: u32 = DEFAULT_THRESHOLD,
     samples: []const SamplePoint = &.{},
+    contrasts: []const ContrastPair = &.{},
     palette: ?PaletteSpec = null,
     has_single_path: bool = false,
     has_multi_paths: bool = false,
@@ -186,7 +199,7 @@ pub fn call(ev: *Eval, ctx: Context, args: []const Value) LuaFailure![]const Val
         const tbl = try run_crops(ev, ctx, parsed);
         return ret_table(ev, tbl);
     }
-    if (parsed.samples.len > 0 or parsed.palette != null) {
+    if (parsed.samples.len > 0 or parsed.contrasts.len > 0 or parsed.palette != null) {
         const tbl = try run_inspect(ev, ctx, parsed);
         return ret_table(ev, tbl);
     }
@@ -265,7 +278,7 @@ fn parse_args(ev: *Eval, tbl: TableId) LuaFailure!ParsedArgs {
         const field = std.meta.stringToEnum(surface.ImgField, key_name) orelse {
             return eval.throw(ev, try ev.arena.print(
                 "img: unknown field '{s}' (allowed: path, paths, label, labels, max_side, " ++
-                    "attach, tile, crop, crops, compare, mode, threshold, sample, palette)",
+                    "attach, tile, crop, crops, compare, mode, threshold, sample, palette, contrast)",
                 .{key_name},
             ));
         };
@@ -336,6 +349,7 @@ fn parse_args(ev: *Eval, tbl: TableId) LuaFailure!ParsedArgs {
             },
             .sample => out.samples = try parse_samples_list(ev, v),
             .palette => out.palette = try parse_palette_table(ev, v),
+            .contrast => out.contrasts = try parse_contrast_arg(ev, v),
         }
     }
 
@@ -346,13 +360,23 @@ fn parse_args(ev: *Eval, tbl: TableId) LuaFailure!ParsedArgs {
         return eval.throw(ev, "img: pass either 'crop' or 'crops', not both");
     }
     if (out.compare_ref != null) {
-        if (out.has_single_path or out.has_multi_paths or single_crop != null or
-            multi_crops != null or out.samples.len > 0 or out.palette != null)
+        if (out.has_single_path or out.has_multi_paths or
+            multi_crops != null or out.samples.len > 0 or out.contrasts.len > 0 or out.palette != null)
         {
             return eval.throw(
                 ev,
-                "img: 'compare' cannot be combined with path, paths, crop, crops, sample, or palette",
+                "img: 'compare' cannot be combined with path, paths, crops, sample, contrast, or palette",
             );
+        }
+        if (single_crop) |c| {
+            if (out.compare_ref_crop != null or out.compare_actual_crop != null) {
+                return eval.throw(
+                    ev,
+                    "img: pass top-level 'crop' OR compare.{crop,ref_crop,actual_crop}, not both",
+                );
+            }
+            out.compare_ref_crop = c;
+            out.compare_actual_crop = c;
         }
         return out;
     }
@@ -394,9 +418,9 @@ fn parse_args(ev: *Eval, tbl: TableId) LuaFailure!ParsedArgs {
         out.crops = cs;
     }
 
-    if (out.samples.len > 0 or out.palette != null) {
+    if (out.samples.len > 0 or out.contrasts.len > 0 or out.palette != null) {
         if (out.paths.len != 1) {
-            return eval.throw(ev, "img: 'sample' and 'palette' require a single 'path'");
+            return eval.throw(ev, "img: 'sample', 'contrast', and 'palette' require a single 'path'");
         }
     }
 
@@ -404,9 +428,12 @@ fn parse_args(ev: *Eval, tbl: TableId) LuaFailure!ParsedArgs {
 }
 
 fn parse_compare_table(ev: *Eval, v: Value, out: *ParsedArgs) LuaFailure!void {
-    if (v.kind != .table) return eval.throw(ev, "img.compare must be a table {ref=..., actual=...}");
+    if (v.kind != .table) return eval.throw(ev, "img.compare must be a table {ref=..., actual=..., crop?, ref_crop?, actual_crop?}");
     var ref_path: ?[]const u8 = null;
     var actual_path: ?[]const u8 = null;
+    var shared_crop: ?RectInput = null;
+    var ref_crop: ?RectInput = null;
+    var actual_crop: ?RectInput = null;
     var key = value.NIL;
     while (value.table_next(&ev.o, v.u.t, key)) |next| {
         if (next.k.kind == .nil) break;
@@ -418,17 +445,25 @@ fn parse_compare_table(ev: *Eval, v: Value, out: *ParsedArgs) LuaFailure!void {
         const kname = str_slice(ev, k);
         const f = std.meta.stringToEnum(CompareField, kname) orelse {
             return eval.throw(ev, try ev.arena.print(
-                "img.compare: unknown field '{s}' (allowed: ref, actual)",
+                "img.compare: unknown field '{s}' (allowed: ref, actual, crop, ref_crop, actual_crop)",
                 .{kname},
             ));
         };
         switch (f) {
             .ref => ref_path = try expect_nonempty_str(ev, ev_val, "img.compare.ref"),
             .actual => actual_path = try expect_nonempty_str(ev, ev_val, "img.compare.actual"),
+            .crop => shared_crop = try parse_rect_table(ev, ev_val, "img.compare.crop", false),
+            .ref_crop => ref_crop = try parse_rect_table(ev, ev_val, "img.compare.ref_crop", false),
+            .actual_crop => actual_crop = try parse_rect_table(ev, ev_val, "img.compare.actual_crop", false),
         }
     }
     out.compare_ref = ref_path orelse return eval.throw(ev, "img.compare requires 'ref'");
     out.compare_actual = actual_path orelse return eval.throw(ev, "img.compare requires 'actual'");
+    if (shared_crop != null and (ref_crop != null or actual_crop != null)) {
+        return eval.throw(ev, "img.compare: pass either 'crop' or 'ref_crop'/'actual_crop', not both");
+    }
+    out.compare_ref_crop = ref_crop orelse shared_crop;
+    out.compare_actual_crop = actual_crop orelse shared_crop;
 }
 
 fn parse_rect_table(
@@ -502,8 +537,70 @@ fn parse_crops_list(ev: *Eval, v: Value) LuaFailure![]const RectInput {
     return list;
 }
 
+fn parse_point_table(ev: *Eval, item: Value, ctx_name: []const u8) LuaFailure!SamplePoint {
+    if (item.kind != .table) {
+        return eval.throw(ev, try ev.arena.print(
+            "{s} must be a table {{x=N, y=N}} or {{x, y}}",
+            .{ctx_name},
+        ));
+    }
+    var x: ?i64 = null;
+    var y: ?i64 = null;
+    var saw_named = false;
+    var saw_pos = false;
+    var key = value.NIL;
+    while (value.table_next(&ev.o, item.u.t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        const k = next.k;
+        const ev_val = next.v;
+        if (ev_val.kind == .nil) continue;
+        if (k.kind == .string) {
+            saw_named = true;
+            const kname = str_slice(ev, k);
+            const f = std.meta.stringToEnum(SampleField, kname) orelse {
+                return eval.throw(ev, try ev.arena.print(
+                    "{s}: unknown field '{s}' (allowed: x, y)",
+                    .{ ctx_name, kname },
+                ));
+            };
+            switch (f) {
+                .x => x = try expect_int(ev, ev_val, try ev.arena.print("{s}.x", .{ctx_name})),
+                .y => y = try expect_int(ev, ev_val, try ev.arena.print("{s}.y", .{ctx_name})),
+            }
+        } else if (k.kind == .int) {
+            saw_pos = true;
+            if (k.u.i == 1) {
+                x = try expect_int(ev, ev_val, try ev.arena.print("{s}[1]", .{ctx_name}));
+            } else if (k.u.i == 2) {
+                y = try expect_int(ev, ev_val, try ev.arena.print("{s}[2]", .{ctx_name}));
+            } else {
+                return eval.throw(ev, try ev.arena.print(
+                    "{s}: tuple point expects exactly 2 integers {{x, y}}",
+                    .{ctx_name},
+                ));
+            }
+        } else {
+            return eval.throw(ev, try ev.arena.print(
+                "{s} keys must be 'x'/'y' or positional {{x, y}}",
+                .{ctx_name},
+            ));
+        }
+    }
+    if (saw_named and saw_pos) {
+        return eval.throw(ev, try ev.arena.print(
+            "{s}: do not mix named {{x=..., y=...}} and positional {{x, y}} keys",
+            .{ctx_name},
+        ));
+    }
+    return .{
+        .x = x orelse return eval.throw(ev, try ev.arena.print("{s} requires 'x'", .{ctx_name})),
+        .y = y orelse return eval.throw(ev, try ev.arena.print("{s} requires 'y'", .{ctx_name})),
+    };
+}
+
 fn parse_samples_list(ev: *Eval, v: Value) LuaFailure![]const SamplePoint {
-    if (v.kind != .table) return eval.throw(ev, "img.sample must be a list of {x=..., y=...} points");
+    if (v.kind != .table) return eval.throw(ev, "img.sample must be a list of {x=N, y=N} (or {x, y}) points");
     const items = try table_list_items(ev, v.u.t, "img.sample");
     if (items.len == 0) return eval.throw(ev, "img.sample must not be empty");
     if (items.len > SAMPLES_MAX) {
@@ -514,35 +611,83 @@ fn parse_samples_list(ev: *Eval, v: Value) LuaFailure![]const SamplePoint {
     }
     const list = try ev.arena.alloc(SamplePoint, items.len);
     for (items, 0..) |item, i| {
-        if (item.kind != .table) {
-            return eval.throw(ev, "img.sample[] entries must be tables {x=..., y=...}");
+        list[i] = try parse_point_table(ev, item, "img.sample[]");
+    }
+    return list;
+}
+
+fn parse_contrast_pair(ev: *Eval, item: Value, ctx_name: []const u8) LuaFailure!ContrastPair {
+    if (item.kind != .table) {
+        return eval.throw(ev, try ev.arena.print(
+            "{s} must be a table {{fg={{x=N, y=N}}, bg={{x=N, y=N}}, label?}}",
+            .{ctx_name},
+        ));
+    }
+    var fg: ?SamplePoint = null;
+    var bg: ?SamplePoint = null;
+    var label: []const u8 = "";
+    var key = value.NIL;
+    while (value.table_next(&ev.o, item.u.t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        const k = next.k;
+        const ev_val = next.v;
+        if (ev_val.kind == .nil) continue;
+        if (k.kind != .string) {
+            return eval.throw(ev, try ev.arena.print("{s} keys must be strings (fg, bg, label)", .{ctx_name}));
         }
-        var x: ?i64 = null;
-        var y: ?i64 = null;
-        var key = value.NIL;
-        while (value.table_next(&ev.o, item.u.t, key)) |next| {
-            if (next.k.kind == .nil) break;
-            key = next.k;
-            const k = next.k;
-            const ev_val = next.v;
-            if (ev_val.kind == .nil) continue;
-            if (k.kind != .string) return eval.throw(ev, "img.sample[] keys must be strings");
-            const kname = str_slice(ev, k);
-            const f = std.meta.stringToEnum(SampleField, kname) orelse {
-                return eval.throw(ev, try ev.arena.print(
-                    "img.sample[]: unknown field '{s}' (allowed: x, y)",
-                    .{kname},
-                ));
-            };
-            switch (f) {
-                .x => x = try expect_int(ev, ev_val, "img.sample[].x"),
-                .y => y = try expect_int(ev, ev_val, "img.sample[].y"),
-            }
-        }
-        list[i] = .{
-            .x = x orelse return eval.throw(ev, "img.sample[] requires 'x'"),
-            .y = y orelse return eval.throw(ev, "img.sample[] requires 'y'"),
+        const kname = str_slice(ev, k);
+        const f = std.meta.stringToEnum(ContrastField, kname) orelse {
+            return eval.throw(ev, try ev.arena.print(
+                "{s}: unknown field '{s}' (allowed: fg, bg, label)",
+                .{ ctx_name, kname },
+            ));
         };
+        switch (f) {
+            .fg => fg = try parse_point_table(ev, ev_val, try ev.arena.print("{s}.fg", .{ctx_name})),
+            .bg => bg = try parse_point_table(ev, ev_val, try ev.arena.print("{s}.bg", .{ctx_name})),
+            .label => label = try expect_str(ev, ev_val, try ev.arena.print("{s}.label", .{ctx_name})),
+        }
+    }
+    return .{
+        .fg = fg orelse return eval.throw(ev, try ev.arena.print("{s} requires 'fg'", .{ctx_name})),
+        .bg = bg orelse return eval.throw(ev, try ev.arena.print("{s} requires 'bg'", .{ctx_name})),
+        .label = label,
+    };
+}
+
+fn parse_contrast_arg(ev: *Eval, v: Value) LuaFailure![]const ContrastPair {
+    if (v.kind != .table) {
+        return eval.throw(ev, "img.contrast must be {fg={x=N,y=N}, bg={x=N,y=N}} or a list of such tables");
+    }
+    var has_string_key = false;
+    var has_int_key = false;
+    var key = value.NIL;
+    while (value.table_next(&ev.o, v.u.t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.v.kind == .nil) continue;
+        if (next.k.kind == .string) has_string_key = true else if (next.k.kind == .int) has_int_key = true;
+    }
+    if (has_string_key and has_int_key) {
+        return eval.throw(ev, "img.contrast: pass either a single {fg=..., bg=...} table or a list, not mixed");
+    }
+    if (has_string_key) {
+        const list = try ev.arena.alloc(ContrastPair, 1);
+        list[0] = try parse_contrast_pair(ev, v, "img.contrast");
+        return list;
+    }
+    const items = try table_list_items(ev, v.u.t, "img.contrast");
+    if (items.len == 0) return eval.throw(ev, "img.contrast must not be empty");
+    if (items.len > CONTRASTS_MAX) {
+        return eval.throw(ev, try ev.arena.print(
+            "img.contrast: at most {d} contrast pairs allowed per call",
+            .{CONTRASTS_MAX},
+        ));
+    }
+    const list = try ev.arena.alloc(ContrastPair, items.len);
+    for (items, 0..) |item, i| {
+        list[i] = try parse_contrast_pair(ev, item, "img.contrast[]");
     }
     return list;
 }
@@ -1018,6 +1163,18 @@ fn fit_single_block(
     while (step < DOWNSCALE_STEPS_MAX and cur_max > 16) : (step += 1) {
         cur_max = @max((cur_max * 78) / 100, 16);
         const scaled = (try resize_rgba(arena, rgba, w, h, cur_max)) orelse return null;
+        if (@as(u64, scaled.w) * @as(u64, scaled.h) <= 250_000) {
+            if (try encode_png(arena, scaled.rgba, scaled.w, scaled.h)) |png| {
+                if (png.len <= max_bytes) {
+                    return .{
+                        .bytes = png,
+                        .mime = "image/png",
+                        .w = scaled.w,
+                        .h = scaled.h,
+                    };
+                }
+            }
+        }
         const step_qualities = [_]c_int{ 72, 55, 40 };
         for (step_qualities) |q| {
             if (try encode_jpeg(arena, scaled.rgba, scaled.w, scaled.h, q)) |jpg| {
@@ -1564,6 +1721,9 @@ fn run_crops(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
     if (parsed.samples.len > 0) {
         try append_samples(ev, decoded, raw_path, parsed.samples, res, &summary);
     }
+    if (parsed.contrasts.len > 0) {
+        try append_contrasts(ev, decoded, raw_path, parsed.contrasts, res, &summary);
+    }
     if (parsed.palette) |pal| {
         const default_region: PixelRect = if (parsed.crops.len == 1)
             resolve_rect(parsed.crops[0], decoded.w, decoded.h)
@@ -1655,6 +1815,148 @@ pub fn compute_compare_metrics(
 
 fn abs_diff_u8(a: u8, b: u8) u16 {
     return if (a >= b) a - b else b - a;
+}
+pub const ChangedRegion = struct {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    diff_pct: f64,
+    pixels: u64,
+};
+
+const RegionCell = struct {
+    pixels: u64 = 0,
+    min_x: u32 = std.math.maxInt(u32),
+    min_y: u32 = std.math.maxInt(u32),
+    max_x: u32 = 0,
+    max_y: u32 = 0,
+};
+
+fn changed_region_desc(_: void, a: ChangedRegion, b: ChangedRegion) bool {
+    if (a.pixels != b.pixels) return a.pixels > b.pixels;
+    if (a.y != b.y) return a.y < b.y;
+    return a.x < b.x;
+}
+
+pub fn compute_changed_regions(
+    arena: Allocator,
+    ref_rgba: []const u8,
+    ref_w: u32,
+    ref_h: u32,
+    act_rgba: []const u8,
+    act_w: u32,
+    act_h: u32,
+    threshold: u32,
+) Allocator.Error![]ChangedRegion {
+    const cmp_w = @min(ref_w, act_w);
+    const cmp_h = @min(ref_h, act_h);
+    if (cmp_w == 0 or cmp_h == 0) return &.{};
+
+    const grid_cols: usize = @min(CHANGED_GRID_DIM, @as(usize, cmp_w));
+    const grid_rows: usize = @min(CHANGED_GRID_DIM, @as(usize, cmp_h));
+    const cell_w: u32 = @max(1, (cmp_w + @as(u32, @intCast(grid_cols)) - 1) / @as(u32, @intCast(grid_cols)));
+    const cell_h: u32 = @max(1, (cmp_h + @as(u32, @intCast(grid_rows)) - 1) / @as(u32, @intCast(grid_rows)));
+    const total_cells = grid_cols * grid_rows;
+
+    const cells = try arena.alloc(RegionCell, total_cells);
+    @memset(cells, RegionCell{});
+
+    const thresh: u16 = @intCast(threshold);
+    var any_diff = false;
+    var y: u32 = 0;
+    while (y < cmp_h) : (y += 1) {
+        const gy: usize = @min(grid_rows - 1, @as(usize, y / cell_h));
+        const ref_row = @as(usize, y) * @as(usize, ref_w) * 4;
+        const act_row = @as(usize, y) * @as(usize, act_w) * 4;
+        var x: u32 = 0;
+        while (x < cmp_w) : (x += 1) {
+            const ro = ref_row + @as(usize, x) * 4;
+            const ao = act_row + @as(usize, x) * 4;
+            const dr: u16 = abs_diff_u8(ref_rgba[ro + 0], act_rgba[ao + 0]);
+            const dg: u16 = abs_diff_u8(ref_rgba[ro + 1], act_rgba[ao + 1]);
+            const db: u16 = abs_diff_u8(ref_rgba[ro + 2], act_rgba[ao + 2]);
+            if (@max(dr, @max(dg, db)) > thresh) {
+                any_diff = true;
+                const gx: usize = @min(grid_cols - 1, @as(usize, x / cell_w));
+                const cell = &cells[gy * grid_cols + gx];
+                cell.pixels += 1;
+                if (x < cell.min_x) cell.min_x = x;
+                if (y < cell.min_y) cell.min_y = y;
+                if (x > cell.max_x) cell.max_x = x;
+                if (y > cell.max_y) cell.max_y = y;
+            }
+        }
+    }
+    if (!any_diff) return &.{};
+
+    const visited = try arena.alloc(bool, total_cells);
+    @memset(visited, false);
+    const queue = try arena.alloc(usize, total_cells);
+    var regions: std.ArrayList(ChangedRegion) = .empty;
+
+    for (0..total_cells) |start_idx| {
+        if (visited[start_idx] or cells[start_idx].pixels == 0) continue;
+        visited[start_idx] = true;
+        var q_head: usize = 0;
+        var q_tail: usize = 0;
+        queue[q_tail] = start_idx;
+        q_tail += 1;
+
+        var pixels: u64 = 0;
+        var min_x: u32 = std.math.maxInt(u32);
+        var min_y: u32 = std.math.maxInt(u32);
+        var max_x: u32 = 0;
+        var max_y: u32 = 0;
+
+        while (q_head < q_tail) {
+            const cur = queue[q_head];
+            q_head += 1;
+            const c = cells[cur];
+            pixels += c.pixels;
+            if (c.min_x < min_x) min_x = c.min_x;
+            if (c.min_y < min_y) min_y = c.min_y;
+            if (c.max_x > max_x) max_x = c.max_x;
+            if (c.max_y > max_y) max_y = c.max_y;
+
+            const cy: isize = @intCast(cur / grid_cols);
+            const cx: isize = @intCast(cur % grid_cols);
+            var dy: isize = -1;
+            while (dy <= 1) : (dy += 1) {
+                const ny = cy + dy;
+                if (ny < 0 or ny >= @as(isize, @intCast(grid_rows))) continue;
+                var dx: isize = -1;
+                while (dx <= 1) : (dx += 1) {
+                    if (dx == 0 and dy == 0) continue;
+                    const nx = cx + dx;
+                    if (nx < 0 or nx >= @as(isize, @intCast(grid_cols))) continue;
+                    const nidx = @as(usize, @intCast(ny)) * grid_cols + @as(usize, @intCast(nx));
+                    if (!visited[nidx] and cells[nidx].pixels > 0) {
+                        visited[nidx] = true;
+                        queue[q_tail] = nidx;
+                        q_tail += 1;
+                    }
+                }
+            }
+        }
+
+        const rw = max_x - min_x + 1;
+        const rh = max_y - min_y + 1;
+        const area: u64 = @as(u64, rw) * @as(u64, rh);
+        const dpct = if (area > 0) (100.0 * @as(f64, @floatFromInt(pixels))) / @as(f64, @floatFromInt(area)) else 0.0;
+        try regions.append(arena, .{
+            .x = min_x,
+            .y = min_y,
+            .w = rw,
+            .h = rh,
+            .diff_pct = dpct,
+            .pixels = pixels,
+        });
+    }
+
+    std.mem.sort(ChangedRegion, regions.items, {}, changed_region_desc);
+    const keep = @min(regions.items.len, CHANGED_REGIONS_MAX);
+    return regions.items[0..keep];
 }
 
 fn build_side_by_side_rgba(
@@ -1803,12 +2105,38 @@ fn run_compare(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
     const actual_path = parsed.compare_actual.?;
     const ref_file = try read_guarded_image(ev, ctx, ref_path);
     const act_file = try read_guarded_image(ev, ctx, actual_path);
-    const ref_img = try decode_rgba(ev, ref_file);
-    defer ref_img.deinit();
-    const act_img = try decode_rgba(ev, act_file);
-    defer act_img.deinit();
+    const raw_ref_img = try decode_rgba(ev, ref_file);
+    defer raw_ref_img.deinit();
+    const raw_act_img = try decode_rgba(ev, act_file);
+    defer raw_act_img.deinit();
+
+    var ref_crop_rect: ?PixelRect = null;
+    const ref_img: DecodedImage = if (parsed.compare_ref_crop) |rc| blk: {
+        const pr = resolve_rect(rc, raw_ref_img.w, raw_ref_img.h);
+        ref_crop_rect = pr;
+        const sub = try extract_subrect_rgba(ev.arena, raw_ref_img.rgba, raw_ref_img.w, pr);
+        break :blk .{ .w = pr.w, .h = pr.h, .rgba = sub, .from_stb = false };
+    } else raw_ref_img;
+
+    var act_crop_rect: ?PixelRect = null;
+    const act_img: DecodedImage = if (parsed.compare_actual_crop) |ac| blk: {
+        const pr = resolve_rect(ac, raw_act_img.w, raw_act_img.h);
+        act_crop_rect = pr;
+        const sub = try extract_subrect_rgba(ev.arena, raw_act_img.rgba, raw_act_img.w, pr);
+        break :blk .{ .w = pr.w, .h = pr.h, .rgba = sub, .from_stb = false };
+    } else raw_act_img;
 
     const m = compute_compare_metrics(
+        ref_img.rgba,
+        ref_img.w,
+        ref_img.h,
+        act_img.rgba,
+        act_img.w,
+        act_img.h,
+        parsed.threshold,
+    );
+    const changed_regions = try compute_changed_regions(
+        ev.arena,
         ref_img.rgba,
         ref_img.w,
         ref_img.h,
@@ -1880,11 +2208,38 @@ fn run_compare(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
         "Compare ref={s} ({d}x{d}) vs actual={s} ({d}x{d}): diff_pct={d:.2}%, mae={d:.2}, threshold={d}",
         .{ ref_path, ref_img.w, ref_img.h, actual_path, act_img.w, act_img.h, m.diff_pct, m.mae, parsed.threshold },
     ));
+    if (ref_crop_rect != null or act_crop_rect != null) {
+        if (ref_crop_rect) |rc| {
+            try text_buf.appendSlice(ev.arena, try ev.arena.print(
+                ", ref_crop=({d},{d} {d}x{d})",
+                .{ rc.x, rc.y, rc.w, rc.h },
+            ));
+        }
+        if (act_crop_rect) |ac| {
+            try text_buf.appendSlice(ev.arena, try ev.arena.print(
+                ", actual_crop=({d},{d} {d}x{d})",
+                .{ ac.x, ac.y, ac.w, ac.h },
+            ));
+        }
+    }
     if (m.changed_bbox) |bb| {
         try text_buf.appendSlice(ev.arena, try ev.arena.print(
             ", changed_bbox=({d},{d} {d}x{d})",
             .{ bb.x, bb.y, bb.w, bb.h },
         ));
+    }
+    if (changed_regions.len > 0) {
+        try text_buf.appendSlice(ev.arena, try ev.arena.print(
+            "\nChanged regions ({d}):",
+            .{changed_regions.len},
+        ));
+        const show_n = @min(changed_regions.len, 4);
+        for (changed_regions[0..show_n]) |reg| {
+            try text_buf.appendSlice(ev.arena, try ev.arena.print(
+                " ({d},{d} {d}x{d} {d:.1}%)",
+                .{ reg.x, reg.y, reg.w, reg.h, reg.diff_pct },
+            ));
+        }
     }
     if (size_mismatch) {
         try text_buf.appendSlice(ev.arena, try ev.arena.print(
@@ -1914,6 +2269,20 @@ fn run_compare(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
         try set_int(ev, bb_tbl, "w", bb.w);
         try set_int(ev, bb_tbl, "h", bb.h);
         try set_val(ev, res, "changed_bbox", table_val(bb_tbl));
+    }
+    if (changed_regions.len > 0) {
+        const regs_tbl = try new_arr_table(ev, changed_regions.len);
+        for (changed_regions, 0..) |reg, idx| {
+            const rt = try new_obj_table(ev);
+            try set_int(ev, rt, "x", reg.x);
+            try set_int(ev, rt, "y", reg.y);
+            try set_int(ev, rt, "w", reg.w);
+            try set_int(ev, rt, "h", reg.h);
+            try set_float(ev, rt, "diff_pct", reg.diff_pct);
+            try set_int(ev, rt, "pixels", reg.pixels);
+            try set_idx(ev, regs_tbl, idx + 1, table_val(rt));
+        }
+        try set_val(ev, res, "changed_regions", table_val(regs_tbl));
     }
     try set_int(ev, res, "attached", attached_count);
     try set_str(ev, res, "text", text_buf.items);
@@ -1983,6 +2352,9 @@ fn run_inspect(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
     if (parsed.samples.len > 0) {
         try append_samples(ev, decoded, raw_path, parsed.samples, res, &text_buf);
     }
+    if (parsed.contrasts.len > 0) {
+        try append_contrasts(ev, decoded, raw_path, parsed.contrasts, res, &text_buf);
+    }
     if (parsed.palette) |pal| {
         const full_region: PixelRect = .{ .x = 0, .y = 0, .w = decoded.w, .h = decoded.h };
         try append_palette(ev, decoded, raw_path, pal, full_region, res, &text_buf);
@@ -2041,6 +2413,122 @@ fn append_samples(
         ));
     }
     try set_val(ev, res, "samples", table_val(samples_tbl));
+}
+fn srgb_channel_linear(c: u8) f64 {
+    const v = @as(f64, @floatFromInt(c)) / 255.0;
+    if (v <= 0.04045) return v / 12.92;
+    return std.math.pow(f64, (v + 0.055) / 1.055, 2.4);
+}
+
+pub fn wcag_contrast_ratio(fg_r: u8, fg_g: u8, fg_b: u8, bg_r: u8, bg_g: u8, bg_b: u8) f64 {
+    const l_fg = 0.2126 * srgb_channel_linear(fg_r) +
+        0.7152 * srgb_channel_linear(fg_g) +
+        0.0722 * srgb_channel_linear(fg_b);
+    const l_bg = 0.2126 * srgb_channel_linear(bg_r) +
+        0.7152 * srgb_channel_linear(bg_g) +
+        0.0722 * srgb_channel_linear(bg_b);
+    const hi = @max(l_fg, l_bg);
+    const lo = @min(l_fg, l_bg);
+    return (hi + 0.05) / (lo + 0.05);
+}
+
+fn read_sample_pixel(
+    ev: *Eval,
+    decoded: DecodedImage,
+    pt: SamplePoint,
+    ctx_label: []const u8,
+) LuaFailure!struct { x: u32, y: u32, r: u8, g: u8, b: u8, a: u8, hex: []const u8 } {
+    if (pt.x < 0 or pt.y < 0 or pt.x >= decoded.w or pt.y >= decoded.h) {
+        return eval.throw(ev, try ev.arena.print(
+            "{s} ({d},{d}) out of bounds for {d}x{d} image",
+            .{ ctx_label, pt.x, pt.y, decoded.w, decoded.h },
+        ));
+    }
+    const ux: u32 = @intCast(pt.x);
+    const uy: u32 = @intCast(pt.y);
+    const off = (@as(usize, uy) * @as(usize, decoded.w) + @as(usize, ux)) * 4;
+    const r = decoded.rgba[off + 0];
+    const g = decoded.rgba[off + 1];
+    const b = decoded.rgba[off + 2];
+    const a = decoded.rgba[off + 3];
+    const hex = try ev.arena.print("#{x:0>2}{x:0>2}{x:0>2}", .{ r, g, b });
+    return .{ .x = ux, .y = uy, .r = r, .g = g, .b = b, .a = a, .hex = hex };
+}
+
+fn append_contrasts(
+    ev: *Eval,
+    decoded: DecodedImage,
+    raw_path: []const u8,
+    contrasts: []const ContrastPair,
+    res: TableId,
+    text_buf: *std.ArrayList(u8),
+) LuaFailure!void {
+    const out_tbl = try new_arr_table(ev, contrasts.len);
+    if (text_buf.items.len > 0 and text_buf.items[text_buf.items.len - 1] != '\n') {
+        try text_buf.append(ev.arena, '\n');
+    }
+    try text_buf.appendSlice(ev.arena, try ev.arena.print(
+        "Contrast ({s}, {d}x{d}):",
+        .{ raw_path, decoded.w, decoded.h },
+    ));
+    for (contrasts, 0..) |pair, i| {
+        const fg_lbl = try ev.arena.print("img.contrast[{d}].fg", .{i + 1});
+        const bg_lbl = try ev.arena.print("img.contrast[{d}].bg", .{i + 1});
+        const fg = try read_sample_pixel(ev, decoded, pair.fg, fg_lbl);
+        const bg = try read_sample_pixel(ev, decoded, pair.bg, bg_lbl);
+        const ratio = wcag_contrast_ratio(fg.r, fg.g, fg.b, bg.r, bg.g, bg.b);
+        const aa = ratio >= 4.5;
+        const aa_large = ratio >= 3.0;
+        const aaa = ratio >= 7.0;
+
+        const fg_tbl = try new_obj_table(ev);
+        try set_int(ev, fg_tbl, "x", fg.x);
+        try set_int(ev, fg_tbl, "y", fg.y);
+        try set_str(ev, fg_tbl, "hex", fg.hex);
+        try set_int(ev, fg_tbl, "r", fg.r);
+        try set_int(ev, fg_tbl, "g", fg.g);
+        try set_int(ev, fg_tbl, "b", fg.b);
+        try set_int(ev, fg_tbl, "a", fg.a);
+
+        const bg_tbl = try new_obj_table(ev);
+        try set_int(ev, bg_tbl, "x", bg.x);
+        try set_int(ev, bg_tbl, "y", bg.y);
+        try set_str(ev, bg_tbl, "hex", bg.hex);
+        try set_int(ev, bg_tbl, "r", bg.r);
+        try set_int(ev, bg_tbl, "g", bg.g);
+        try set_int(ev, bg_tbl, "b", bg.b);
+        try set_int(ev, bg_tbl, "a", bg.a);
+
+        const entry = try new_obj_table(ev);
+        if (pair.label.len > 0) try set_str(ev, entry, "label", pair.label);
+        try set_val(ev, entry, "fg", table_val(fg_tbl));
+        try set_val(ev, entry, "bg", table_val(bg_tbl));
+        try set_float(ev, entry, "ratio", ratio);
+        try set_bool(ev, entry, "aa", aa);
+        try set_bool(ev, entry, "aa_large", aa_large);
+        try set_bool(ev, entry, "aaa", aaa);
+        try set_idx(ev, out_tbl, i + 1, table_val(entry));
+
+        if (pair.label.len > 0) {
+            try text_buf.appendSlice(ev.arena, try ev.arena.print(" [{s}]", .{pair.label}));
+        }
+        try text_buf.appendSlice(ev.arena, try ev.arena.print(
+            " fg({d},{d})={s} vs bg({d},{d})={s} -> {d:.2}:1 (AA={s}, AA_large={s}, AAA={s})",
+            .{
+                fg.x,
+                fg.y,
+                fg.hex,
+                bg.x,
+                bg.y,
+                bg.hex,
+                ratio,
+                if (aa) "PASS" else "FAIL",
+                if (aa_large) "PASS" else "FAIL",
+                if (aaa) "PASS" else "FAIL",
+            },
+        ));
+    }
+    try set_val(ev, res, "contrast", table_val(out_tbl));
 }
 
 fn append_palette(
@@ -2793,4 +3281,108 @@ test "img{}: top-level width/height, palette=N shorthand, crop+palette/sample, a
         const raw_len = try dec.calcSizeForSlice(attached_img.data);
         try testing.expect(raw_len > 0 and raw_len <= 9_000);
     }
+}
+test "img{}: sample tuple shorthand, WCAG contrast, compare ROI crop, and changed_regions" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+
+    // Build a 128x128 reference PNG (dark bg #121112) and an actual PNG with 2 disjoint changed boxes:
+    // box A (top-left): (8, 8, 24x16) white #ffffff -> 384 px
+    // box B (bottom-right): (96, 96, 16x16) pink #d499b9 -> 256 px
+    const w: u32 = 128;
+    const h: u32 = 128;
+    const ref_rgba = try arena.alloc(u8, @as(usize, w) * @as(usize, h) * 4);
+    const act_rgba = try arena.alloc(u8, @as(usize, w) * @as(usize, h) * 4);
+    var py: u32 = 0;
+    while (py < h) : (py += 1) {
+        var px: u32 = 0;
+        while (px < w) : (px += 1) {
+            const off = (@as(usize, py) * @as(usize, w) + @as(usize, px)) * 4;
+            ref_rgba[off + 0] = 0x12;
+            ref_rgba[off + 1] = 0x11;
+            ref_rgba[off + 2] = 0x12;
+            ref_rgba[off + 3] = 0xFF;
+
+            var r: u8 = 0x12;
+            var g: u8 = 0x11;
+            var b: u8 = 0x12;
+            if (px >= 8 and px < 32 and py >= 8 and py < 24) {
+                r = 0xFF;
+                g = 0xFF;
+                b = 0xFF;
+            } else if (px >= 96 and px < 112 and py >= 96 and py < 112) {
+                r = 0xD4;
+                g = 0x99;
+                b = 0xB9;
+            }
+            act_rgba[off + 0] = r;
+            act_rgba[off + 1] = g;
+            act_rgba[off + 2] = b;
+            act_rgba[off + 3] = 0xFF;
+        }
+    }
+    const ref_png = (try encode_png(arena, ref_rgba, w, h)).?;
+    const act_png = (try encode_png(arena, act_rgba, w, h)).?;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "ref.png", .data = ref_png });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "act.png", .data = act_png });
+
+    const r = try run_img_script(arena, root,
+        \\local s = img{path="act.png", sample={{10, 10}, {x=100, y=100}}}
+        \\local c_single = img{path="act.png", contrast={fg={10, 10}, bg={0, 0}, label="white-on-dark"}}
+        \\local c_list = img{path="act.png", contrast={
+        \\  {fg={x=10, y=10}, bg={x=100, y=100}, label="white-on-pink"},
+        \\  {fg={10, 10}, bg={0, 0}},
+        \\}}
+        \\local cmp_full = img{compare={ref="ref.png", actual="act.png"}, mode="metrics"}
+        \\local cmp_clean = img{compare={ref="ref.png", actual="act.png"}, crop={x=40, y=40, w=40, h=40}, mode="metrics"}
+        \\local cmp_roi = img{compare={ref="ref.png", actual="act.png", ref_crop={x=0, y=0, w=40, h=40}, actual_crop={x=0, y=0, w=40, h=40}}, mode="metrics"}
+        \\local bad_mix = try(img{path="act.png", sample={{10, y=10}}})
+        \\return {
+        \\  s1 = s.samples[1].hex,
+        \\  s2 = s.samples[2].hex,
+        \\  cs_att = c_single.attached,
+        \\  cs_aa = c_single.contrast[1].aa,
+        \\  cs_aaa = c_single.contrast[1].aaa,
+        \\  cl_aa1 = c_list.contrast[1].aa,
+        \\  cl_aa2 = c_list.contrast[2].aa,
+        \\  reg_n = #cmp_full.changed_regions,
+        \\  reg1_x = cmp_full.changed_regions[1].x,
+        \\  reg1_w = cmp_full.changed_regions[1].w,
+        \\  reg1_px = cmp_full.changed_regions[1].pixels,
+        \\  reg2_x = cmp_full.changed_regions[2].x,
+        \\  reg2_px = cmp_full.changed_regions[2].pixels,
+        \\  clean_pct = cmp_clean.diff_pct,
+        \\  roi_rw = cmp_roi.ref_size.w,
+        \\  roi_reg_n = #cmp_roi.changed_regions,
+        \\  bad_ok = bad_mix.ok,
+        \\}
+    , true, null);
+    try testing.expect(!r.failed);
+    try testing.expectEqual(@as(usize, 0), r.images.len);
+    try testing.expect(std.mem.find(u8, r.text, "s1: \"#ffffff\"") != null);
+    try testing.expect(std.mem.find(u8, r.text, "s2: \"#d499b9\"") != null);
+    try testing.expect(std.mem.find(u8, r.text, "cs_att: 0") != null);
+    try testing.expect(std.mem.find(u8, r.text, "cs_aa: true") != null);
+    try testing.expect(std.mem.find(u8, r.text, "cs_aaa: true") != null);
+    try testing.expect(std.mem.find(u8, r.text, "cl_aa1: false") != null);
+    try testing.expect(std.mem.find(u8, r.text, "cl_aa2: true") != null);
+    try testing.expect(std.mem.find(u8, r.text, "reg_n: 2") != null);
+    try testing.expect(std.mem.find(u8, r.text, "reg1_x: 8") != null);
+    try testing.expect(std.mem.find(u8, r.text, "reg1_w: 24") != null);
+    try testing.expect(std.mem.find(u8, r.text, "reg1_px: 384") != null);
+    try testing.expect(std.mem.find(u8, r.text, "reg2_x: 96") != null);
+    try testing.expect(std.mem.find(u8, r.text, "reg2_px: 256") != null);
+    try testing.expect(std.mem.find(u8, r.text, "clean_pct: 0") != null);
+    try testing.expect(std.mem.find(u8, r.text, "roi_rw: 40") != null);
+    try testing.expect(std.mem.find(u8, r.text, "roi_reg_n: 1") != null);
+    try testing.expect(std.mem.find(u8, r.text, "bad_ok: false") != null);
+
+    // Direct WCAG ratio sanity: black vs white == 21.0.
+    const bw = wcag_contrast_ratio(0, 0, 0, 255, 255, 255);
+    try testing.expectApproxEqAbs(@as(f64, 21.0), bw, 0.01);
 }
