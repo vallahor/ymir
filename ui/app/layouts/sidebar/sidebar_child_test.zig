@@ -499,6 +499,10 @@ test "sidebar children: switch owners by run id and show resumed state from the 
     try s.frame();
     try s.click("child_1_0");
     try link.perform(&s.app, &c, arena, project);
+    while (s.app.opening != null) {
+        _ = try link.read_connected(&s.app, &c, arena, project);
+        try link.perform(&s.app, &c, arena, project);
+    }
     try s.frame();
     try T.expectEqualStrings("b", s.app.current().?);
     try T.expectEqualStrings("wanted", s.app.subagent_tab_id(s.app.active_subagent_tab().?));

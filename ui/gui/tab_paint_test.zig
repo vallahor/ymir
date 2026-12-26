@@ -889,7 +889,7 @@ test "sidebar paint: each role's child gets its icon, a tick into it and one ind
             }
             const tile_middle = @as(f32, @floatFromInt(tile.x)) +
                 @as(f32, @floatFromInt(tile.width)) / 2;
-            try std.testing.expectApproxEqAbs(14 * scale, tile_middle - trunk_middle, 1);
+            try std.testing.expectApproxEqAbs(15.5 * scale, tile_middle - trunk_middle, 1);
             // The line runs on past every child but the last.
             const bottom = pixel_at(image, trunk, row.y + row.height - 1);
             try std.testing.expectEqual(index + 1 < roles.len, std.mem.eql(u8, &bottom, &line));
@@ -1146,9 +1146,9 @@ test "sidebar paint: a subagent row has equal insets and a gap parts subagent ro
             previous_bottom = row.y + row.height;
             if (trunk == null) {
                 const search: gui.paint.PixelRect = .{
-                    .x = row.x,
+                    .x = 0,
                     .y = row.y,
-                    .width = title.x - row.x,
+                    .width = title.x,
                     .height = 1,
                 };
                 trunk = column_of(image, search, row.y, line);
@@ -1497,8 +1497,8 @@ test "start view paint: Start chat and Start worktree share height and inner pad
         const sem_tok = ymui.themes.tokens_of(theme);
         const primary_fill = rgba_bytes(sem_tok.btn_primary_bg);
         const primary_border = rgba_bytes(sem_tok.btn_primary_border);
-        const input_fill = rgba_bytes(theme.rgba(.input));
-        const border_col = rgba_bytes(theme.rgba(.border));
+        const sec_fill = rgba_bytes(sem_tok.btn_sec_bg);
+        const sec_border = rgba_bytes(sem_tok.btn_sec_border);
         const d: f32 = @floatFromInt(density);
         const bg = image.pixel(
             @intFromFloat(@round(chat.x * d)),
@@ -1538,7 +1538,7 @@ test "start view paint: Start chat and Start worktree share height and inner pad
         // uses input fill with .small role and a leading git_branch icon (Home Hub redesign).
         try std.testing.expectEqual(chat_r.kind.rectangle.radius, wt_r.kind.rectangle.radius);
         try std.testing.expectEqual(sem_tok.btn_primary_bg, chat_r.kind.rectangle.color);
-        try std.testing.expectEqual(theme.rgba(.input), wt_r.kind.rectangle.color);
+        try std.testing.expectEqual(sem_tok.btn_sec_bg, wt_r.kind.rectangle.color);
         try std.testing.expectEqual(
             ymui.metrics.TextRole.ui,
             ctx.data.items[@backingInt(chat_t.data)].role,
@@ -1557,7 +1557,7 @@ test "start view paint: Start chat and Start worktree share height and inner pad
             primary_fill,
             primary_border,
         );
-        const wt_m = try measure_button_insets(image, worktree, density, bg, input_fill, border_col);
+        const wt_m = try measure_button_insets(image, worktree, density, bg, sec_fill, sec_border);
         // Drawn outer vertical bounds match exactly across both buttons.
         try std.testing.expectEqual(chat_m.outer_top, wt_m.outer_top);
         try std.testing.expectEqual(chat_m.outer_bottom, wt_m.outer_bottom);

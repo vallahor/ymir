@@ -6474,8 +6474,17 @@ pub fn draw_session_menu_card(
 ) Error!void {
     const can_dismiss = ctx.metrics.unit == .pixel and app.listed_subagent_count(index) != 0;
     const width = @min(ctx.metrics.size.width, 8 * ctx.metrics.line);
+    const clamped_origin: ?titan.metrics.Point = if (origin) |at| blk: {
+        const measured_w: f32 = if (ctx.find_tag("view_menu")) |mid|
+            if (ctx.box_of(mid)) |b| b.width else width
+        else
+            width;
+        const card_w = @max(width, measured_w);
+        const max_x = @max(0, ctx.metrics.size.width - card_w);
+        break :blk .{ .x = @min(at.x, max_x), .y = at.y };
+    } else null;
     const menu = try titan.Overlay.new()
-        .origin(origin)
+        .origin(clamped_origin)
         .trap(true)
         .card(.{
             .tag = "view_menu",

@@ -19,7 +19,10 @@ pub const Jump = union(enum) {
         var rank: u32 = 0;
         for (app.side.lines()) |item| {
             const index = switch (item.line) {
-                .session => |row| row.index,
+                .session => |row| blk: {
+                    if (row.jump_n == 0) continue;
+                    break :blk row.index;
+                },
                 else => continue,
             };
             if (first == null) first = index;

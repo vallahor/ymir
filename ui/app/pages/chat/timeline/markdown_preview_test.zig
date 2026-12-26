@@ -347,92 +347,102 @@ const DOC_PREVIEW_BASELINE_S1 =
     \\frame pixel 640x960
     \\rectangle 0,0 640x960 color=background radius=none
     \\scissor_start 0,0 640x960
-    \\scissor_start 8,6 600x16
-    \\text 8,6 48x16 role=ui color=muted "doc.md"
+    \\scissor_start 8,4 624x952
+    \\rectangle 8,4 624x952 color=code radius=group tag=file_viewer_card
+    \\rectangle 8,4 624x34 color=bubble radius=none tag=file_viewer_hdr
+    \\text 15,14 14x14 role=ui color=muted "‹" icon=chevron_left
+    \\text 34,15 12x12 role=ui color=muted "▯" icon=file
+    \\scissor_start 48,13 514x16
+    \\text 48,13 48x16 role=mono color=strong "doc.md"
     \\scissor_end 0,0 0x0
-    \\text 615,7 14x14 role=ui color=muted "⧉" icon=copy
-    \\text 14,31 12x12 role=ui color=text "◉" icon=eye
-    \\text 30,29 48x16 role=ui color=text "Source"
-    \\scissor_start 8,50 624x906
-    \\scissor_start 8,50 624x906
-    \\text 8,50 132x24 role=h1 color=strong "Heading One"
-    \\text 8,97 110x20 role=h2 color=strong "Heading Two"
-    \\text 8,140.5 117x18 role=h3 color=strong "Heading Three"
-    \\text 8,174.5 80x16 role=ui color=text "Intro with"
-    \\text 96,174.5 32x16 role=bold color=strong "bold"
-    \\text 128,174.5 8x16 role=ui color=text ","
-    \\text 144,174.5 48x16 role=ui color=text "italic"
-    \\text 192,174.5 8x16 role=ui color=text ","
-    \\text 208,174.5 48x16 role=ui color=text "strike"
-    \\text 256,174.5 8x16 role=ui color=text ","
-    \\rectangle 272,176.5 58x17.5 color=text radius=chip
-    \\text 277,177.25 48x16 role=mono color=text "inline"
-    \\text 330,174.5 40x16 role=ui color=text ", and"
-    \\text 378,174.5 32x16 role=ui color=accent_text "docs" underline link="https://ziglang.org"
-    \\text 410,174.5 8x16 role=ui color=text "."
-    \\text 12,208.75 8x16 role=ui color=muted "•"
-    \\text 32,206 88x16 role=ui color=text "bullet item"
-    \\text 28,234.25 8x16 role=ui color=muted "•"
-    \\text 48,231.5 88x16 role=ui color=text "nested item"
-    \\text 12,259.75 16x16 role=ui color=muted "1."
-    \\text 32,257 96x16 role=ui color=text "ordered item"
-    \\rectangle 12,285.25 16x16 color=accent radius=inner
-    \\text 12,285.25 16x16 role=ui color=background "✓" icon=check
-    \\text 32,282.5 72x16 role=ui color=muted "done task"
-    \\rectangle 12,310.75 16x16 color=surface radius=inner
-    \\border 12,310.75 16x16 color=muted kind=thin radius=inner width=1,1,1,1
-    \\text 32,308 72x16 role=ui color=text "open task"
-    \\text 8,339.5 16x16 role=ui color=faint "│ "
-    \\text 24,339.5 48x16 role=ui color=text "quoted"
-    \\text 80,339.5 32x16 role=bold color=strong "note"
-    \\border 8,381.25 624x1 color=border kind=thin radius=none width=0,0,1,0
-    \\scissor_start 8,402.5 624x85
-    \\rectangle 8,402.5 624x85 color=title_bar radius=card tag=markdown_fence
-    \\rectangle 8,402.5 624x34 color=bubble radius=none
-    \\text 22,411.5 16x16 role=ui color=muted "▯" icon=file
-    \\text 40,411.5 24x16 role=mono color=muted "zig"
-    \\border 8,402.5 624x34 color=border kind=thin radius=none width=0,0,0,1
-    \\text 22,438.25 8x16 role=mono color=line_number "1"
-    \\border 8,436.5 24x19.5 color=border kind=thin radius=none width=0,1,0,0
-    \\text 36,438.25 144x16 role=mono color=text "const answer = 42;"
-    \\text 22,457.75 8x16 role=mono color=line_number "2"
-    \\border 8,456 24x19.5 color=border kind=thin radius=none width=0,1,0,0
-    \\text 36,457.75 112x16 role=mono color=text "return answer;"
-    \\border 8,402.5 624x85 color=border kind=thin radius=card width=1,1,1,1 tag=markdown_fence
+    \\text 567,14 14x14 role=ui color=muted "⌕" icon=search
+    \\text 589,14 14x14 role=ui color=muted "⧉" icon=copy
+    \\text 611,14 14x14 role=ui color=muted "@" icon=at_sign
+    \\border 8,4 624x34 color=border_variant kind=thin radius=none width=0,0,0,1 tag=file_viewer_hdr
+    \\text 14,43 12x12 role=ui color=text "◉" icon=eye
+    \\text 30,41 48x16 role=ui color=text "Source"
+    \\scissor_start 8,60 624x896
+    \\scissor_start 8,60 624x896.00006
+    \\text 8,60 132x24 role=h1 color=strong "Heading One"
+    \\text 8,107 110x20 role=h2 color=strong "Heading Two"
+    \\text 8,150.5 117x18 role=h3 color=strong "Heading Three"
+    \\text 8,184.5 80x16 role=ui color=text "Intro with"
+    \\text 96,184.5 32x16 role=bold color=strong "bold"
+    \\text 128,184.5 8x16 role=ui color=text ","
+    \\text 144,184.5 48x16 role=ui color=text "italic"
+    \\text 192,184.5 8x16 role=ui color=text ","
+    \\text 208,184.5 48x16 role=ui color=text "strike"
+    \\text 256,184.5 8x16 role=ui color=text ","
+    \\rectangle 272,186.5 58x17.5 color=text radius=chip
+    \\text 277,187.25 48x16 role=mono color=text "inline"
+    \\text 330,184.5 40x16 role=ui color=text ", and"
+    \\text 378,184.5 32x16 role=ui color=accent_text "docs" underline link="https://ziglang.org"
+    \\text 410,184.5 8x16 role=ui color=text "."
+    \\text 12,218.75 8x16 role=ui color=muted "•"
+    \\text 32,216 88x16 role=ui color=text "bullet item"
+    \\text 28,244.25 8x16 role=ui color=muted "•"
+    \\text 48,241.5 88x16 role=ui color=text "nested item"
+    \\text 12,269.75 16x16 role=ui color=muted "1."
+    \\text 32,267 96x16 role=ui color=text "ordered item"
+    \\rectangle 12,295.25 16x16 color=accent radius=inner
+    \\text 12,295.25 16x16 role=ui color=background "✓" icon=check
+    \\text 32,292.5 72x16 role=ui color=muted "done task"
+    \\rectangle 12,320.75 16x16 color=surface radius=inner
+    \\border 12,320.75 16x16 color=muted kind=thin radius=inner width=1,1,1,1
+    \\text 32,318 72x16 role=ui color=text "open task"
+    \\text 8,349.5 16x16 role=ui color=faint "│ "
+    \\text 24,349.5 48x16 role=ui color=text "quoted"
+    \\text 80,349.5 32x16 role=bold color=strong "note"
+    \\border 8,391.25 624x1 color=border kind=thin radius=none width=0,0,1,0
+    \\scissor_start 8,412.5 624x85
+    \\rectangle 8,412.5 624x85 color=title_bar radius=card tag=markdown_fence
+    \\rectangle 8,412.5 624x34 color=bubble radius=none
+    \\text 22,421.5 16x16 role=ui color=muted "▯" icon=file
+    \\text 40,421.5 24x16 role=mono color=muted "zig"
+    \\border 8,412.5 624x34 color=border kind=thin radius=none width=0,0,0,1
+    \\text 22,448.25 8x16 role=mono color=line_number "1"
+    \\border 8,446.5 24x19.5 color=border kind=thin radius=none width=0,1,0,0
+    \\text 36,448.25 144x16 role=mono color=text "const answer = 42;"
+    \\text 22,467.75 8x16 role=mono color=line_number "2"
+    \\border 8,466 24x19.5 color=border kind=thin radius=none width=0,1,0,0
+    \\text 36,467.75 112x16 role=mono color=text "return answer;"
+    \\border 8,412.5 624x85 color=border kind=thin radius=card width=1,1,1,1 tag=markdown_fence
     \\scissor_end 0,0 0x0
-    \\rectangle 8,497.5 164x100.5 color=surface radius=round
-    \\rectangle 8,497.5 164x33.5 color=raised radius=round
-    \\scissor_start 8,497.5 90x33.5
-    \\text 20,506.25 32x16 role=bold color=text "Name"
+    \\rectangle 8,507.5 164x100.5 color=surface radius=round
+    \\rectangle 8,507.5 164x33.5 color=raised radius=round
+    \\scissor_start 8,507.5 90x33.5
+    \\text 20,516.25 32x16 role=bold color=text "Name"
     \\scissor_end 0,0 0x0
-    \\scissor_start 98,497.5 74x33.5
-    \\text 110,506.25 40x16 role=bold color=text "Value"
+    \\scissor_start 98,507.5 74x33.5
+    \\text 110,516.25 40x16 role=bold color=text "Value"
     \\scissor_end 0,0 0x0
-    \\scissor_start 8,531 90x33.5
-    \\text 20,539.75 40x16 role=ui color=text "alpha"
+    \\scissor_start 8,541 90x33.5
+    \\text 20,549.75 40x16 role=ui color=text "alpha"
     \\scissor_end 0,0 0x0
-    \\scissor_start 98,531 74x33.5
-    \\rectangle 110,539 42x17.5 color=text radius=chip
-    \\text 115,539.75 32x16 role=mono color=text "code"
+    \\scissor_start 98,541 74x33.5
+    \\rectangle 110,549 42x17.5 color=text radius=chip
+    \\text 115,549.75 32x16 role=mono color=text "code"
     \\scissor_end 0,0 0x0
-    \\scissor_start 8,564.5 90x33.5
-    \\text 20,573.25 32x16 role=bold color=strong "beta"
+    \\scissor_start 8,574.5 90x33.5
+    \\text 20,583.25 32x16 role=bold color=strong "beta"
     \\scissor_end 0,0 0x0
-    \\scissor_start 98,564.5 74x33.5
-    \\text 110,573.25 24x16 role=ui color=text "two"
+    \\scissor_start 98,574.5 74x33.5
+    \\text 110,583.25 24x16 role=ui color=text "two"
     \\scissor_end 0,0 0x0
-    \\border 8,497.5 164x100.5 color=border kind=thin radius=round width=1,1,1,1
+    \\border 8,507.5 164x100.5 color=border kind=thin radius=round width=1,1,1,1
     \\scissor_end 0,0 0x0
     \\scissor_end 0,0 0x0
+    \\border 8,4 624x952 color=border_variant kind=thin radius=group width=1,1,1,1 tag=file_viewer_card
     \\scissor_end 0,0 0x0
-    \\scissor_start 8,50 624x906
-    \\rectangle 98,497.5 1x100.5 color=border radius=none
     \\scissor_end 0,0 0x0
-    \\scissor_start 8,50 624x906
-    \\rectangle 8,531 164x1 color=border radius=none
+    \\scissor_start 8,60 624x896
+    \\rectangle 98,507.5 1x100.5 color=border radius=none
     \\scissor_end 0,0 0x0
-    \\scissor_start 8,50 624x906
-    \\rectangle 8,564.5 164x1 color=border radius=none
+    \\scissor_start 8,60 624x896
+    \\rectangle 8,541 164x1 color=border radius=none
+    \\scissor_end 0,0 0x0
+    \\scissor_start 8,60 624x896
+    \\rectangle 8,574.5 164x1 color=border radius=none
     \\scissor_end 0,0 0x0
     \\
 ;
@@ -441,92 +451,102 @@ const DOC_PREVIEW_BASELINE_S2 =
     \\frame pixel 1280x1920
     \\rectangle 0,0 1280x1920 color=background radius=none
     \\scissor_start 0,0 1280x1920
-    \\scissor_start 16,20 1200x16
-    \\text 16,20 48x16 role=ui color=muted "doc.md"
+    \\scissor_start 16,8 1248x1904
+    \\rectangle 16,8 1248x1904 color=code radius=group tag=file_viewer_card
+    \\rectangle 16,8 1248x68 color=bubble radius=none tag=file_viewer_hdr
+    \\text 30,28 28x28 role=ui color=muted "‹" icon=chevron_left
+    \\text 68,30 24x24 role=ui color=muted "▯" icon=file
+    \\scissor_start 96,34 1028x16
+    \\text 96,34 48x16 role=mono color=strong "doc.md"
     \\scissor_end 0,0 0x0
-    \\text 1230,14 28x28 role=ui color=muted "⧉" icon=copy
-    \\text 28,62 24x24 role=ui color=text "◉" icon=eye
-    \\text 60,66 48x16 role=ui color=text "Source"
-    \\scissor_start 16,100 1248x1812
-    \\scissor_start 16,100 1248x1812
-    \\text 16,100 132x24 role=h1 color=strong "Heading One"
-    \\text 16,194 110x20 role=h2 color=strong "Heading Two"
-    \\text 16,281 117x18 role=h3 color=strong "Heading Three"
-    \\text 16,349 80x16 role=ui color=text "Intro with"
-    \\text 104,349 32x16 role=bold color=strong "bold"
-    \\text 136,349 8x16 role=ui color=text ","
-    \\text 152,349 48x16 role=ui color=text "italic"
-    \\text 200,349 8x16 role=ui color=text ","
-    \\text 216,349 48x16 role=ui color=text "strike"
-    \\text 264,349 8x16 role=ui color=text ","
-    \\rectangle 280,353 68x35 color=text radius=chip
-    \\text 290,362.5 48x16 role=mono color=text "inline"
-    \\text 348,349 40x16 role=ui color=text ", and"
-    \\text 396,349 32x16 role=ui color=accent_text "docs" underline link="https://ziglang.org"
-    \\text 428,349 8x16 role=ui color=text "."
-    \\text 24,425.5 8x16 role=ui color=muted "•"
-    \\text 64,412 88x16 role=ui color=text "bullet item"
-    \\text 40,476.5 8x16 role=ui color=muted "•"
-    \\text 80,463 88x16 role=ui color=text "nested item"
-    \\text 24,527.5 16x16 role=ui color=muted "1."
-    \\text 64,514 96x16 role=ui color=text "ordered item"
-    \\rectangle 24,570.5 32x32 color=accent radius=inner
-    \\text 24,570.5 32x32 role=ui color=background "✓" icon=check
-    \\text 64,565 72x16 role=ui color=muted "done task"
-    \\rectangle 24,621.5 32x32 color=surface radius=inner
-    \\border 24,621.5 32x32 color=muted kind=thin radius=inner width=2,2,2,2
-    \\text 64,616 72x16 role=ui color=text "open task"
-    \\text 16,679 16x16 role=ui color=faint "│ "
-    \\text 32,679 48x16 role=ui color=text "quoted"
-    \\text 88,679 32x16 role=bold color=strong "note"
-    \\border 16,762.5 1248x2 color=border kind=thin radius=none width=0,0,2,0
-    \\scissor_start 16,805 1248x170
-    \\rectangle 16,805 1248x170 color=title_bar radius=card tag=markdown_fence
-    \\rectangle 16,805 1248x68 color=bubble radius=none
-    \\text 44,823 32x32 role=ui color=muted "▯" icon=file
-    \\text 80,831 24x16 role=mono color=muted "zig"
-    \\border 16,805 1248x68 color=border kind=thin radius=none width=0,0,0,2
-    \\text 36,884.5 8x16 role=mono color=line_number "1"
-    \\border 16,873 32x39 color=border kind=thin radius=none width=0,2,0,0
-    \\text 56,884.5 144x16 role=mono color=text "const answer = 42;"
-    \\text 36,923.5 8x16 role=mono color=line_number "2"
-    \\border 16,912 32x39 color=border kind=thin radius=none width=0,2,0,0
-    \\text 56,923.5 112x16 role=mono color=text "return answer;"
-    \\border 16,805 1248x170 color=border kind=thin radius=card width=2,2,2,2 tag=markdown_fence
+    \\text 1134,28 28x28 role=ui color=muted "⌕" icon=search
+    \\text 1178,28 28x28 role=ui color=muted "⧉" icon=copy
+    \\text 1222,28 28x28 role=ui color=muted "@" icon=at_sign
+    \\border 16,8 1248x68 color=border_variant kind=thin radius=none width=0,0,0,2 tag=file_viewer_hdr
+    \\text 28,86 24x24 role=ui color=text "◉" icon=eye
+    \\text 60,90 48x16 role=ui color=text "Source"
+    \\scissor_start 16,120 1248x1792
+    \\scissor_start 16,120 1248x1792.0001
+    \\text 16,120 132x24 role=h1 color=strong "Heading One"
+    \\text 16,214 110x20 role=h2 color=strong "Heading Two"
+    \\text 16,301 117x18 role=h3 color=strong "Heading Three"
+    \\text 16,369 80x16 role=ui color=text "Intro with"
+    \\text 104,369 32x16 role=bold color=strong "bold"
+    \\text 136,369 8x16 role=ui color=text ","
+    \\text 152,369 48x16 role=ui color=text "italic"
+    \\text 200,369 8x16 role=ui color=text ","
+    \\text 216,369 48x16 role=ui color=text "strike"
+    \\text 264,369 8x16 role=ui color=text ","
+    \\rectangle 280,373 68x35 color=text radius=chip
+    \\text 290,382.5 48x16 role=mono color=text "inline"
+    \\text 348,369 40x16 role=ui color=text ", and"
+    \\text 396,369 32x16 role=ui color=accent_text "docs" underline link="https://ziglang.org"
+    \\text 428,369 8x16 role=ui color=text "."
+    \\text 24,445.5 8x16 role=ui color=muted "•"
+    \\text 64,432 88x16 role=ui color=text "bullet item"
+    \\text 40,496.5 8x16 role=ui color=muted "•"
+    \\text 80,483 88x16 role=ui color=text "nested item"
+    \\text 24,547.5 16x16 role=ui color=muted "1."
+    \\text 64,534 96x16 role=ui color=text "ordered item"
+    \\rectangle 24,590.5 32x32 color=accent radius=inner
+    \\text 24,590.5 32x32 role=ui color=background "✓" icon=check
+    \\text 64,585 72x16 role=ui color=muted "done task"
+    \\rectangle 24,641.5 32x32 color=surface radius=inner
+    \\border 24,641.5 32x32 color=muted kind=thin radius=inner width=2,2,2,2
+    \\text 64,636 72x16 role=ui color=text "open task"
+    \\text 16,699 16x16 role=ui color=faint "│ "
+    \\text 32,699 48x16 role=ui color=text "quoted"
+    \\text 88,699 32x16 role=bold color=strong "note"
+    \\border 16,782.5 1248x2 color=border kind=thin radius=none width=0,0,2,0
+    \\scissor_start 16,825 1248x170
+    \\rectangle 16,825 1248x170 color=title_bar radius=card tag=markdown_fence
+    \\rectangle 16,825 1248x68 color=bubble radius=none
+    \\text 44,843 32x32 role=ui color=muted "▯" icon=file
+    \\text 80,851 24x16 role=mono color=muted "zig"
+    \\border 16,825 1248x68 color=border kind=thin radius=none width=0,0,0,2
+    \\text 36,904.5 8x16 role=mono color=line_number "1"
+    \\border 16,893 32x39 color=border kind=thin radius=none width=0,2,0,0
+    \\text 56,904.5 144x16 role=mono color=text "const answer = 42;"
+    \\text 36,943.5 8x16 role=mono color=line_number "2"
+    \\border 16,932 32x39 color=border kind=thin radius=none width=0,2,0,0
+    \\text 56,943.5 112x16 role=mono color=text "return answer;"
+    \\border 16,825 1248x170 color=border kind=thin radius=card width=2,2,2,2 tag=markdown_fence
     \\scissor_end 0,0 0x0
-    \\rectangle 16,995 216x201 color=surface radius=round
-    \\rectangle 16,995 216x67 color=raised radius=round
-    \\scissor_start 16,995 114x67
-    \\text 40,1020.5 32x16 role=bold color=text "Name"
+    \\rectangle 16,1015 216x201 color=surface radius=round
+    \\rectangle 16,1015 216x67 color=raised radius=round
+    \\scissor_start 16,1015 114x67
+    \\text 40,1040.5 32x16 role=bold color=text "Name"
     \\scissor_end 0,0 0x0
-    \\scissor_start 130,995 102x67
-    \\text 154,1020.5 40x16 role=bold color=text "Value"
+    \\scissor_start 130,1015 102x67
+    \\text 154,1040.5 40x16 role=bold color=text "Value"
     \\scissor_end 0,0 0x0
-    \\scissor_start 16,1062 114x67
-    \\text 40,1087.5 40x16 role=ui color=text "alpha"
+    \\scissor_start 16,1082 114x67
+    \\text 40,1107.5 40x16 role=ui color=text "alpha"
     \\scissor_end 0,0 0x0
-    \\scissor_start 130,1062 102x67
-    \\rectangle 154,1078 52x35 color=text radius=chip
-    \\text 164,1087.5 32x16 role=mono color=text "code"
+    \\scissor_start 130,1082 102x67
+    \\rectangle 154,1098 52x35 color=text radius=chip
+    \\text 164,1107.5 32x16 role=mono color=text "code"
     \\scissor_end 0,0 0x0
-    \\scissor_start 16,1129 114x67
-    \\text 40,1154.5 32x16 role=bold color=strong "beta"
+    \\scissor_start 16,1149 114x67
+    \\text 40,1174.5 32x16 role=bold color=strong "beta"
     \\scissor_end 0,0 0x0
-    \\scissor_start 130,1129 102x67
-    \\text 154,1154.5 24x16 role=ui color=text "two"
+    \\scissor_start 130,1149 102x67
+    \\text 154,1174.5 24x16 role=ui color=text "two"
     \\scissor_end 0,0 0x0
-    \\border 16,995 216x201 color=border kind=thin radius=round width=2,2,2,2
+    \\border 16,1015 216x201 color=border kind=thin radius=round width=2,2,2,2
     \\scissor_end 0,0 0x0
     \\scissor_end 0,0 0x0
+    \\border 16,8 1248x1904 color=border_variant kind=thin radius=group width=2,2,2,2 tag=file_viewer_card
     \\scissor_end 0,0 0x0
-    \\scissor_start 16,100 1248x1812
-    \\rectangle 130,995 2x201 color=border radius=none
     \\scissor_end 0,0 0x0
-    \\scissor_start 16,100 1248x1812
-    \\rectangle 16,1062 216x2 color=border radius=none
+    \\scissor_start 16,120 1248x1792
+    \\rectangle 130,1015 2x201 color=border radius=none
     \\scissor_end 0,0 0x0
-    \\scissor_start 16,100 1248x1812
-    \\rectangle 16,1129 216x2 color=border radius=none
+    \\scissor_start 16,120 1248x1792
+    \\rectangle 16,1082 216x2 color=border radius=none
+    \\scissor_end 0,0 0x0
+    \\scissor_start 16,120 1248x1792
+    \\rectangle 16,1149 216x2 color=border radius=none
     \\scissor_end 0,0 0x0
     \\
 ;
