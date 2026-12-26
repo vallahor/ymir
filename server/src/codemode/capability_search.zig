@@ -221,7 +221,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .kind = .builtin,
         .summary = "View/crop images as multimodal attachments, run visual/numeric compare " ++
             "(side_by_side, diff heatmap, metrics, ROI crop, changed_regions), sample pixel hex/RGBA, " ++
-            "check WCAG contrast, or extract palette.",
+            "check WCAG contrast, or extract palette (full guide: help{load=\"img\"}).",
         .signature = "img{path?, paths?, label?, labels?, max_side?=1568, attach?, " ++
             "tile?=bool|1..6, crop?={x,y,w,h,label?}, crops?, " ++
             "compare?={ref,actual,crop?,ref_crop?,actual_crop?}, " ++

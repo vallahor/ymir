@@ -528,7 +528,7 @@ test "codemode description: strict role and capability segmentation (decision 39
     try testing.expect(std.mem.find(u8, main_text, "Collection (#ref:orm:") != null);
     try testing.expect(std.mem.find(u8, main_text, "#ref:Collection") == null);
     try testing.expect(std.mem.find(u8, main_text, "#ref:flow:") != null);
-    try testing.expect(std.mem.find(u8, main_text, "target_path,target_kind,target_line") != null);
+    try testing.expect(std.mem.find(u8, main_text, "#ref:ast:") != null);
 
     // orchestrator: workflow.run, msg{to?=parent}, wait_forms, done{} examples; no start/deliver.
     const orch_text = try build(arena, .{ .form = .orchestrator });
@@ -672,13 +672,11 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
     try testing.expect(std.mem.find(
         u8,
         direct_main,
-        "workflow.start{name|path|code,args?,model?,effort?,models?,context?}",
+        "workflow.start{name|path|code,args?}->{run,text}",
     ) != null);
-    try testing.expect(std.mem.find(
-        u8,
-        direct_main,
-        "plan{action=\"list\"|\"show\"|\"drop\",id=N}",
-    ) != null);
+    try testing.expect(std.mem.find(u8, direct_main, "help{load=\"img\"}") != null);
+    try testing.expect(std.mem.find(u8, direct_main, ":window{...} (help{load=\"data\"})") != null);
+    try testing.expect(std.mem.find(u8, direct_main, "signature(\"ask_user\")") != null);
     try testing.expect(std.mem.find(
         u8,
         direct_sub,
@@ -866,22 +864,18 @@ test "codemode description: structural integrity guards against prompt truncatio
     const main_desc = try build(arena, .{ .form = .main });
     // Sanity bounds only (Lesson 426: no bloat cap; correctness > speed > tokens).
     try testing.expect(main_desc.len >= 3_000 and main_desc.len <= 24_000);
+    try testing.expect(std.mem.find(u8, main_desc, "workflow.catalog{}") != null);
     try testing.expect(std.mem.find(
         u8,
         main_desc,
-        "workflow.catalog{match?,tag?,tier?}",
-    ) != null);
-    try testing.expect(std.mem.find(
-        u8,
-        main_desc,
-        "workflow.start{name|path|code,args?,model?,effort?,models?,context?}",
+        "workflow.start{name|path|code,args?}->{run,text}",
     ) != null);
     try testing.expect(std.mem.find(u8, main_desc, "cwd?, timeout?") != null);
     try testing.expect(std.mem.find(u8, main_desc, "Tagged raw strings [=e[...]=e]") != null);
     try testing.expect(std.mem.find(u8, main_desc, "try(json.decode(s)):or_else(fb)") != null);
     try testing.expect(std.mem.find(u8, main_desc, "check{") == null);
     try testing.expect(std.mem.find(u8, main_desc, "tests{") == null);
-    try testing.expect(std.mem.find(u8, main_desc, "into=\"<dir|file>\"") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "into?, glob?") != null);
     try testing.expect(std.mem.find(u8, main_desc, "never poll") != null);
     try testing.expect(std.mem.find(u8, main_desc, "schema=true") != null);
     try testing.expect(std.mem.find(u8, main_desc, "re.match(s,pat)->") != null);
@@ -900,7 +894,7 @@ test "codemode description: structural integrity guards against prompt truncatio
     try testing.expect(std.mem.find(u8, main_desc, "(:sort_by)") == null);
     try testing.expect(std.mem.find(u8, main_desc, "(:take)") == null);
     try testing.expect(std.mem.find(u8, main_desc, "(:join_by)") == null);
-    try testing.expect(std.mem.find(u8, main_desc, "workflow.wait{ids={...}") != null);
+    try testing.expect(std.mem.find(u8, main_desc, "workflow.{wait,status") != null);
     try testing.expect(std.mem.find(u8, main_desc, "{path,dir,line,col?,text,match") != null);
     try testing.expect(std.mem.find(u8, main_desc, "extract?=false, multiline?, kinds?") != null);
     try testing.expect(std.mem.find(u8, main_desc, ":entries") != null);
@@ -911,7 +905,7 @@ test "codemode description: structural integrity guards against prompt truncatio
         "plan{title,steps={\"...\"}} | " ++
             "plan{step=N,state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"}",
     ) != null);
-    const pos_edit = std.mem.find(u8, main_desc, "positional on read files").?;
+    const pos_edit = std.mem.find(u8, main_desc, "atomic edits={} in original line numbers").?;
     const anc_edit = std.mem.find(u8, main_desc, "anchor/bulk:").?;
     try testing.expect(pos_edit < anc_edit);
     try testing.expect(std.mem.find(u8, main_desc, "multi-file/literal only") == null);
@@ -1009,7 +1003,7 @@ test "codemode description: error forms, result states and the cuts of their rec
     try testing.expect(std.mem.find(u8, edit_desc, "\"\\n\" = 1 empty line") != null);
     // Several values of one :where op go in one list, not a repeated key.
     try testing.expect(std.mem.find(u8, edit_desc, "not_contains={\"a\",\"b\"}") != null);
-    try testing.expect(std.mem.find(u8, edit_desc, "throws on a tag/find mismatch") != null);
+    try testing.expect(std.mem.find(u8, edit_desc, "Throws on tag/find mismatch") != null);
     for ([_]Options{
         .{ .form = .subagent, .report = true, .can_edit = false },
         .{ .form = .oracle },
@@ -1130,7 +1124,7 @@ test "codemode description: dynamic check and tests projection respects capabili
     try testing.expect(std.mem.find(u8, both, ":top_per(") != null);
     try testing.expect(std.mem.find(u8, both, ":parse_files(") != null);
     try testing.expect(std.mem.find(u8, both, ":sections(") != null);
-    try testing.expect(std.mem.find(u8, both, "positional on read files") != null);
+    try testing.expect(std.mem.find(u8, both, "atomic edits={} in original line numbers") != null);
     try testing.expect(std.mem.find(u8, both, "check_ok=true") == null);
     try testing.expect(std.mem.find(u8, both, "Code structure -> symbols{}") != null);
     try testing.expect(std.mem.find(u8, both, ":slice(a,b?)->str (lines)") != null);

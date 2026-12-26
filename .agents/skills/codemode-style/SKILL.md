@@ -693,7 +693,7 @@ server-side pushdown and shared-scan caching:
 
 ## Images (`img{}`)
 
-Use `img{}` (never `read{}` or external shell tools like `python`, `sips`, or `convert`) to inspect, crop, visually compare, or sample colors from PNG/JPEG/GIF/WebP files:
+Use `img{}` (full guide: `help{load="img"}`; never `read{}` or external shell tools like `python`, `sips`, or `convert`) to inspect, crop, visually compare, or sample colors from PNG/JPEG/GIF/WebP files:
 
 ```lua
 -- View with positional labels (attaches multimodal blocks in order)

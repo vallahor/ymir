@@ -28,6 +28,7 @@ pub const Topic = enum(u8) {
     data,
     regex,
     waits,
+    img,
 
     pub fn name(topic: Topic) []const u8 {
         return @tagName(topic);
@@ -52,6 +53,7 @@ pub const Topic = enum(u8) {
             .regex,
             .waits,
             .fs,
+            .img,
             => null,
         };
     }
@@ -88,7 +90,7 @@ pub const ALL = std.enums.values(Topic);
 
 pub const VALID_NAMES_CSV =
     "http, db, db_session, db_project, db_planner, db_ymir, mcp, workflow, subagent, " ++
-    "plan, git, expect, lessons, data, regex, waits";
+    "plan, git, fs, expect, lessons, data, regex, waits, img";
 
 const ALIASES = std.StaticStringMap(Topic).initComptime(.{
     .{ "http", .http },
@@ -179,6 +181,16 @@ const ALIASES = std.StaticStringMap(Topic).initComptime(.{
     .{ "jobs", .waits },
     .{ "background", .waits },
     .{ "procs", .waits },
+    .{ "img", .img },
+    .{ "image", .img },
+    .{ "images", .img },
+    .{ "screenshot", .img },
+    .{ "screenshots", .img },
+    .{ "compare", .img },
+    .{ "crop", .img },
+    .{ "palette", .img },
+    .{ "contrast", .img },
+    .{ "eyedropper", .img },
 });
 
 /// Parses a topic name or canonical alias into `Topic` (case-insensitive ASCII).
@@ -232,6 +244,9 @@ test "topics: every enum variant parses canonically and has non-empty card" {
     }
     try testing.expectEqual(@as(?Topic, .http), parse("HTTPS"));
     try testing.expectEqual(@as(?Topic, .db), parse("sqlite"));
+    try testing.expectEqual(@as(?Topic, .img), parse("img"));
+    try testing.expectEqual(@as(?Topic, .img), parse("screenshot"));
+    try testing.expectEqual(@as(?Topic, .img), parse("contrast"));
     try testing.expectEqual(@as(?Topic, .db_session), for_db("session"));
     try testing.expectEqual(@as(?Topic, .db_session), for_db("s_1234"));
     try testing.expectEqual(@as(?Topic, .db_session), for_db("yw_abcd"));

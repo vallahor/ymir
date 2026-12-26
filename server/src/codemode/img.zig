@@ -441,7 +441,10 @@ fn parse_compare_table(ev: *Eval, v: Value, out: *ParsedArgs) LuaFailure!void {
         const k = next.k;
         const ev_val = next.v;
         if (ev_val.kind == .nil) continue;
-        if (k.kind != .string) return eval.throw(ev, "img.compare keys must be strings");
+        if (k.kind != .string) return eval.throw(
+            ev,
+            "img.compare keys must be strings; expected {ref=..., actual=..., crop?, ref_crop?, actual_crop?} (see help{load=\"img\"})",
+        );
         const kname = str_slice(ev, k);
         const f = std.meta.stringToEnum(CompareField, kname) orelse {
             return eval.throw(ev, try ev.arena.print(
@@ -634,7 +637,10 @@ fn parse_contrast_pair(ev: *Eval, item: Value, ctx_name: []const u8) LuaFailure!
         const ev_val = next.v;
         if (ev_val.kind == .nil) continue;
         if (k.kind != .string) {
-            return eval.throw(ev, try ev.arena.print("{s} keys must be strings (fg, bg, label)", .{ctx_name}));
+            return eval.throw(ev, try ev.arena.print(
+                "{s} keys must be strings; expected {{fg={{x,y}}, bg={{x,y}}, label?}} (see help{{load=\"img\"}})",
+                .{ctx_name},
+            ));
         }
         const kname = str_slice(ev, k);
         const f = std.meta.stringToEnum(ContrastField, kname) orelse {
@@ -1461,7 +1467,7 @@ fn run_view(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
     const can_attach = want_attach and ctx.takes_images;
     if (can_attach and ctx.images.items.len + parsed.paths.len > IMAGES_MAX) {
         return eval.throw(ev, try ev.arena.print(
-            "img: attaching {d} image(s) would exceed limit of {d} images per codemode call",
+            "img: attaching {d} image(s) would exceed limit of {d} images per codemode call; pass tile=false or attach=false when batching (see help{{load=\"img\"}})",
             .{ parsed.paths.len, IMAGES_MAX },
         ));
     }
@@ -1616,7 +1622,7 @@ fn run_crops(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
     const can_attach = want_attach and ctx.takes_images;
     if (can_attach and ctx.images.items.len + parsed.crops.len > IMAGES_MAX) {
         return eval.throw(ev, try ev.arena.print(
-            "img: attaching {d} crop(s) would exceed limit of {d} images per codemode call",
+            "img: attaching {d} crop(s) would exceed limit of {d} images per codemode call; pass tile=false or attach=false when batching (see help{{load=\"img\"}})",
             .{ parsed.crops.len, IMAGES_MAX },
         ));
     }
@@ -2104,7 +2110,7 @@ fn run_compare(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
         0;
     if (needed_slots > 0 and ctx.images.items.len + needed_slots > IMAGES_MAX) {
         return eval.throw(ev, try ev.arena.print(
-            "img: attaching {d} image(s) would exceed limit of {d} images per codemode call",
+            "img: attaching {d} image(s) would exceed limit of {d} images per codemode call; pass tile=false or attach=false when batching (see help{{load=\"img\"}})",
             .{ needed_slots, IMAGES_MAX },
         ));
     }

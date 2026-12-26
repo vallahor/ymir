@@ -598,6 +598,9 @@
     \\  contains(xs|str, val) -> boolean (list: exact element; string: substring)
     \\  agg(xs, group?, {col="count"|"count_if(expr)"|"count_distinct(f)"|"count_distinct_if(f,expr)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"|"collect(f)"|"collect_distinct(f)"}, order?)
     \\    -> list of grouped rows (uniform across files/symbols/grep/db/lists; group: "col"|{"c1","c2"}|fn|{alias=fn}; ungrouped :agg(spec) -> 1-row list; count_if supports f, !f (nil/false/""/0), ==/!=/</<=/>/>=, f [not_]prefix|suffix|contains 's', :starts_with/:ends_with/:contains, and `and`/`or`; optional 3rd positional order "-col", never order=)
+    \\  top_per(xs, group, order, n) -> top n rows per group (pushes down on Collection)
+    \\  window(xs, {partition?, order?, limit?, row_number?=true|"rn", rank?=true|"rk", pct?=true|"col", running_sum?="col"})
+    \\    -> list with window columns (row_number, rank, pct_<col>, running_<col>; pct never overwrites <col>; pushes down on Collection)
     \\  enumerate(xs|read|str, start?) -> list of {index, value} (1-based, or starting at read{}.first)
     \\  range(n) | range(a, b, step?) -> inclusive integer list (replaces numeric for loops)
     \\  iterate(init, fn(cur, step) -> next|nil, max?=1024) -> bounded state sequence (replaces while loops)
@@ -829,6 +832,44 @@
     \\
     \\  local m = wait{mail=true, seconds=60}
     \\  return { woke = m.woke, text = m.text }
+    \\
+    ,
+    .img_title =
+    \\Image view, crop, visual diff & pixel analysis (img{})
+    ,
+    .img_summary =
+    \\Multimodal viewing, tiling/cropping, ref-vs-actual compare, eyedropper sampling, WCAG contrast, and palette extraction.
+    ,
+    .img_body =
+    \\View / Crop:
+    \\  img{path="a.png", label?, max_side?=1568, attach?=true, tile?=bool|1..6}
+    \\  img{paths={"a.png", "b.png"}, labels={"A", "B"}, tile?=false, max_side?, attach?}
+    \\  img{path="a.png", crop={x, y, w, h, label?}} | crops={{x, y, w, h, label?}, ...}
+    \\    (crop coords: integer px or normalized 0..1; composes with compare/sample/contrast/palette)
+    \\  -> {images=[{path, width, height, orig_width, orig_height, mime, bytes, label, attached, crop?}],
+    \\      width?, height?, attached, text}
+    \\Compare (ref vs actual):
+    \\  img{compare={ref="r.png", actual="a.png", crop?, ref_crop?, actual_crop?},
+    \\      mode?="both"|"side_by_side"|"diff"|"metrics", threshold?=8, attach?}
+    \\  -> {diff_pct, mae, ref_size={w,h}, actual_size={w,h}, changed_bbox?={x,y,w,h},
+    \\      changed_regions?=[{x,y,w,h,diff_pct,pixels}], images?, attached, text}
+    \\Sample / WCAG Contrast / Palette (pure analysis defaults attach=false; pass attach=true to also view):
+    \\  sample={{x=N, y=N}, ...} | {{x, y}, ...} -> samples=[{x, y, hex, r, g, b, a}]
+    \\  contrast={fg=pt, bg=pt, label?} | {{fg=pt, bg=pt, label?}, ...}
+    \\    -> contrast=[{fg, bg, ratio, aa, aa_large, aaa, label?}] (composites fg alpha over bg)
+    \\  palette=true | 1..32 | {x?, y?, w?, h?, top?=6} -> palette=[{hex, pct}]
+    \\Rules & limits:
+    \\  - Max 6 attached images & 12 MiB base64 per codemode call; max_side cap 2048.
+    \\  - tile defaults true (auto-tiles tall images) and counts toward the 6-image limit:
+    \\    pass tile=false when batching multiple images.
+    \\  - sample/contrast/palette coords are in original image space; compare ROI crops return
+    \\    ROI-relative sizes & regions.
+    \\  - Text-only models return numeric results with attached=0 (never throws).
+    \\  - compare is standalone (do not combine compare with path/paths/sample/contrast/palette in one call).
+    \\Recipes:
+    \\  local v = img{paths={"before.png", "after.png"}, labels={"BEFORE", "AFTER"}, tile=false}
+    \\  local d = img{compare={ref="ref.png", actual="cur.png"}, mode="metrics"}
+    \\  local c = img{path="ui.png", sample={{10, 20}}, contrast={fg={10, 20}, bg={0, 0}}, palette={top=6}}
     \\
     ,
 }
