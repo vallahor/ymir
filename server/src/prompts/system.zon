@@ -14,12 +14,12 @@
     ,
     .ref_ast_body =
     \\file -imports-> file | enclosing -calls-> leaf@resolved_path | callers (enclosing->callee) | refs (definition|call|use) | defs (enclosing="" = top-level).
-    \\  into=P + path={consumers} -> +target, via, target_path, target_kind, target_line | unresolved ""/0, never nil (:where{target_path=""}). No refs on "." or >4KB regex; name= exact, match= regex; body=true -> N#tag; glob filters consumer path (not target_path); :where{test_block=false} drops inline tests; into=P includes intra-dir refs; refs kind="definition" includes own decl + alias LHS. Syntax line = workspace grammars (external path= needs one installed); none -> grep{extract=true}+:agg("path") (approx).
+    \\  into=P + path={consumers} -> +target, via, target_path, target_kind, target_line | unresolved ""/0, never nil (:where{target_path=""}). No refs on "." or >4KB regex; name= exact, match= regex; body=true -> N#tag; non-test filter = glob="!*test*,!*Test*" (consumer path) + :where{test_block=false} (inline tests; do not audit test filenames); into=P includes intra-dir refs; refs kind="definition" includes own decl + alias LHS. Syntax line = workspace grammars (external path= needs one installed); none -> grep{extract=true}+:agg("path") (approx).
     \\  ex: grep{kinds={"string"},extract=true,path="src",pattern=[=r[\b([A-Z]{4,}_[A-Z_]+)\b]=r]}:agg("cap1",{uses="count"}):rename{cap1="name"}:left_join(symbols{kind="defs",path={"src"}}:agg("name",{defs="count"}),{on="name"}):where{defs={null=true}}
     ,
     .ref_orm_body =
     \\src -> [ZIG FULL: :where{} | :agg | joins | :order_by | :limit | :top_per | :window | one_of=xs:pluck("k")] -|page cap|-> [LUA PAGE: :map | :extend | :where(fn) | :count | :sum | #xs | .count].
-    \\  :agg(nil|"col"|{"a","b"}, specs, "-out"?) (specs alone = totals); :order_by/:top_per/:window run on agg rows. local q=... = 1 scan; .more is always bool (true/false) on collections, :agg, and joins (read a.more before :limit(), which sets .more=true if it cuts; .total = pre-limit count; :all() cannot fix a cut scan). :entries() -> Collection{key,value}. db{schema=true} first (reports.run -> runs.id). No :where(fn)+:any(fn) across collections (:left_join/:index_by) or read/grep in :map() (files{}:parse_files()).
+    \\  :agg(nil|"col"|{"a","b"}, specs, "-out"?) (specs alone = totals); :order_by/:top_per/:window run on agg rows. local q=... = 1 scan; .more is always bool on collections/:agg/joins (read a.more before :limit(), never unaggregated q.more; :limit() sets .more=true if it cuts; .total = pre-limit count; :all() cannot fix a cut scan). :entries() -> Collection{key,value}. db{schema=true} first (reports.run -> runs.id). No :where(fn)+:any(fn) across collections (:left_join/:index_by) or read/grep in :map() (files{}:parse_files()).
     \\  ex: local q = files{path="src",glob="*.zig"}
     \\      local a = q:agg("dir",{n="count"},"-n")
     \\      return {top=a:limit(10).rows, more=a.more, total=q:agg({n="count"})[1].n}
@@ -31,7 +31,7 @@
     ,
     .ref_compose_body =
     \\Intent -> pattern (1 script: AST + read + git + db + mcp.<server>.<tool>{} + verification):
-    \\  Impact: symbols{kind="refs",into=P,path={consumers}}:where{test_block=false,kind={ne="definition"},target_path={ne=""}}:agg({"target","target_path","target_kind"},{n="count",files="count_distinct(path)",ext="count_if(path not_prefix P)",ext_files="count_distinct_if(path,path not_prefix P)"},"-n")
+    \\  Impact: local a=symbols{kind="refs",into=P,path={consumers},glob="*.ext,!*test*,!*Test*"}:where{test_block=false,kind={ne="definition"},target_path={ne=""}}:agg({"target","target_path","target_kind"},{n="count",files="count_distinct(path)",ext="count_if(path not_prefix P)",ext_files="count_distinct_if(path,path not_prefix P)"},"-n") -- re-sort via a:order_by("-ext"), not a 2nd :agg
     \\  Git+AST: git{args={"log","-n","40","--name-only","--pretty=format:"},expect="any"}.stdout:split("\n"):reduce(function(a,p) if p~="" then a[p]=(a[p] or 0)+1 end return a end,{}):entries():rename{key="path",value="n"}:inner_join(files{...},{on="path"})
     \\  DB+MCP: db{from="runs"}:rename{id="run"}:left_join(db{from="reports"}:agg("run",{reports="count"}),{on="run"}) (misses: reports={null=true}; check .more); mcp.<server>.<tool>{} rows join the same way.
     ,

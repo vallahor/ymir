@@ -4065,6 +4065,7 @@ fn code_ir_pushdown_of(
     var needles: []const []const u8 = &.{};
     for (cw.clauses[0..cw.len]) |clause| {
         if (count == predicates.len) break;
+        if (clause.strs != null) continue;
         const column = pushdown_column(entity, clause.slot) orelse continue;
         const op: query_eval.Op = switch (clause.op) {
             inline else => |tag_op| @field(query_eval.Op, @tagName(tag_op)),
@@ -5198,7 +5199,7 @@ fn entity_slot_index(entity: RepoEntity, col: []const u8) ?u8 {
 
 /// Pre-compiled slot-indexed `where` predicate for zero-HashMap row filtering on hot AST scans.
 /// Returns `null` on unsupported combinators/ops/unknown fields so `eval_where` handles diagnostics.
-const CompiledWhere = struct {
+pub const CompiledWhere = struct {
     const MAX_CLAUSES: usize = 8;
 
     const Op = enum(u8) {
@@ -5232,6 +5233,7 @@ const CompiledWhere = struct {
         slot: u8,
         op: Op,
         str: []const u8 = "",
+        strs: ?[]const []const u8 = null,
         int: i64 = 0,
         boolean: bool = false,
         str_set: ?*const std.hash_map.String(void) = null,
@@ -5242,7 +5244,7 @@ const CompiledWhere = struct {
     len: u8 = 0,
     needs_callee_parts: bool = false,
 
-    fn compile(arena: Allocator, entity: RepoEntity, where_val: ?JsonValue) Allocator.Error!?CompiledWhere {
+    pub fn compile(arena: Allocator, entity: RepoEntity, where_val: ?JsonValue) Allocator.Error!?CompiledWhere {
         var out: CompiledWhere = .{};
         const wv = where_val orelse return out;
         if (wv != .object) return null;
@@ -5292,14 +5294,14 @@ const CompiledWhere = struct {
                             .lt => if (arg == .integer) .{ .slot = slot, .op = .lt_int, .int = arg.integer } else return null,
                             .ge, .gte => if (arg == .integer) .{ .slot = slot, .op = .ge_int, .int = arg.integer } else return null,
                             .le, .lte => if (arg == .integer) .{ .slot = slot, .op = .le_int, .int = arg.integer } else return null,
-                            .prefix, .starts_with => if (arg == .string) .{ .slot = slot, .op = .prefix, .str = arg.string } else return null,
-                            .not_prefix, .not_starts_with => if (arg == .string) .{ .slot = slot, .op = .not_prefix, .str = arg.string } else return null,
-                            .suffix, .ends_with => if (arg == .string) .{ .slot = slot, .op = .suffix, .str = arg.string } else return null,
-                            .not_suffix, .not_ends_with => if (arg == .string) .{ .slot = slot, .op = .not_suffix, .str = arg.string } else return null,
-                            .contains => if (arg == .string) .{ .slot = slot, .op = .contains, .str = arg.string } else return null,
-                            .not_contains => if (arg == .string) .{ .slot = slot, .op = .not_contains, .str = arg.string } else return null,
-                            .icontains => if (arg == .string) .{ .slot = slot, .op = .icontains, .str = arg.string } else return null,
-                            .not_icontains => if (arg == .string) .{ .slot = slot, .op = .not_icontains, .str = arg.string } else return null,
+                            .prefix, .starts_with => (try compile_str_match_clause(arena, slot, .prefix, arg)) orelse return null,
+                            .not_prefix, .not_starts_with => (try compile_str_match_clause(arena, slot, .not_prefix, arg)) orelse return null,
+                            .suffix, .ends_with => (try compile_str_match_clause(arena, slot, .suffix, arg)) orelse return null,
+                            .not_suffix, .not_ends_with => (try compile_str_match_clause(arena, slot, .not_suffix, arg)) orelse return null,
+                            .contains => (try compile_str_match_clause(arena, slot, .contains, arg)) orelse return null,
+                            .not_contains => (try compile_str_match_clause(arena, slot, .not_contains, arg)) orelse return null,
+                            .icontains => (try compile_str_match_clause(arena, slot, .icontains, arg)) orelse return null,
+                            .not_icontains => (try compile_str_match_clause(arena, slot, .not_icontains, arg)) orelse return null,
                             .null => blk: {
                                 const want_null = if (arg == .bool) arg.bool else true;
                                 break :blk .{ .slot = slot, .op = if (want_null) .is_null else .not_null };
@@ -5348,7 +5350,45 @@ const CompiledWhere = struct {
         return out;
     }
 
-    inline fn matches(self: *const CompiledWhere, vals: []const CellValue) bool {
+    fn compile_str_match_clause(
+        arena: Allocator,
+        slot: u8,
+        op: Op,
+        arg: JsonValue,
+    ) Allocator.Error!?Clause {
+        switch (arg) {
+            .string => |s| return .{ .slot = slot, .op = op, .str = s },
+            .array => |arr| {
+                for (arr.items) |item| {
+                    if (item != .string) return null;
+                }
+                const is_ci = op == .icontains or op == .not_icontains;
+                if (arr.items.len == 1 and (!is_ci or arr.items[0].string.len > 0)) {
+                    return .{ .slot = slot, .op = op, .str = arr.items[0].string };
+                }
+                const list = try arena.alloc([]const u8, arr.items.len);
+                for (arr.items, 0..) |item, i| {
+                    list[i] = item.string;
+                }
+                return .{ .slot = slot, .op = op, .strs = list };
+            },
+            else => return null,
+        }
+    }
+
+    inline fn matches_str_list(
+        text: []const u8,
+        strs: []const []const u8,
+        kind: StringMatchKind,
+    ) bool {
+        for (strs) |needle| {
+            if ((kind != .icontains or needle.len > 0) and match_string_one(text, needle, kind)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    pub inline fn matches(self: *const CompiledWhere, vals: []const CellValue) bool {
         for (self.clauses[0..self.len]) |cl| {
             const c = vals[cl.slot];
             const ok = switch (cl.op) {
@@ -5362,14 +5402,38 @@ const CompiledWhere = struct {
                 .lt_int => c == .int and c.int < cl.int,
                 .ge_int => c == .int and c.int >= cl.int,
                 .le_int => c == .int and c.int <= cl.int,
-                .prefix => c == .string and std.mem.startsWith(u8, c.string, cl.str),
-                .not_prefix => c != .string or !std.mem.startsWith(u8, c.string, cl.str),
-                .suffix => c == .string and std.mem.endsWith(u8, c.string, cl.str),
-                .not_suffix => c != .string or !std.mem.endsWith(u8, c.string, cl.str),
-                .contains => c == .string and ast_query.fast_find(c.string, cl.str) != null,
-                .not_contains => c != .string or ast_query.fast_find(c.string, cl.str) == null,
-                .icontains => c == .string and contains_ci(c.string, cl.str),
-                .not_icontains => c != .string or !contains_ci(c.string, cl.str),
+                .prefix => c == .string and (if (cl.strs) |strs|
+                    matches_str_list(c.string, strs, .prefix)
+                else
+                    std.mem.startsWith(u8, c.string, cl.str)),
+                .not_prefix => c != .string or !(if (cl.strs) |strs|
+                    matches_str_list(c.string, strs, .prefix)
+                else
+                    std.mem.startsWith(u8, c.string, cl.str)),
+                .suffix => c == .string and (if (cl.strs) |strs|
+                    matches_str_list(c.string, strs, .suffix)
+                else
+                    std.mem.endsWith(u8, c.string, cl.str)),
+                .not_suffix => c != .string or !(if (cl.strs) |strs|
+                    matches_str_list(c.string, strs, .suffix)
+                else
+                    std.mem.endsWith(u8, c.string, cl.str)),
+                .contains => c == .string and (if (cl.strs) |strs|
+                    matches_str_list(c.string, strs, .contains)
+                else
+                    ast_query.fast_find(c.string, cl.str) != null),
+                .not_contains => c != .string or !(if (cl.strs) |strs|
+                    matches_str_list(c.string, strs, .contains)
+                else
+                    ast_query.fast_find(c.string, cl.str) != null),
+                .icontains => c == .string and (if (cl.strs) |strs|
+                    matches_str_list(c.string, strs, .icontains)
+                else
+                    contains_ci(c.string, cl.str)),
+                .not_icontains => c != .string or !(if (cl.strs) |strs|
+                    matches_str_list(c.string, strs, .icontains)
+                else
+                    contains_ci(c.string, cl.str)),
                 .is_null => c == .null or (c == .string and c.string.len == 0),
                 .not_null => c != .null and (c != .string or c.string.len > 0),
                 .in_str_set => c == .string and cl.str_set.?.contains(c.string),

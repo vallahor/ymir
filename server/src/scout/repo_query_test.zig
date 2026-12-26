@@ -4995,3 +4995,95 @@ const pushdown_cases = [_]PushdownCase{
         \\"match":"(call_expression function: (identifier) @f (#eq? @f \"alpha\"))"}
     , .pushdown = false },
 };
+
+test "repo_query: CompiledWhere compiles array string-match ops with eval_where parity" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Cases = [_]struct {
+        where_json: []const u8,
+        path: []const u8,
+        expected: bool,
+    }{
+        .{
+            .where_json = "{\"path\":{\"not_contains\":[\"/tests/\",\"_test.zig\",\"SpecTests.zig\"]}}",
+            .path = "server/src/codemode/catalog.zig",
+            .expected = true,
+        },
+        .{
+            .where_json = "{\"path\":{\"not_contains\":[\"/tests/\",\"_test.zig\",\"SpecTests.zig\"]}}",
+            .path = "server/src/codemode/SpecTests.zig",
+            .expected = false,
+        },
+        .{
+            .where_json = "{\"path\":{\"contains\":[\"ymui\",\"codemode\"]}}",
+            .path = "ui/ymui/context.zig",
+            .expected = true,
+        },
+        .{
+            .where_json = "{\"path\":{\"contains\":[\"ymui\",\"codemode\"]}}",
+            .path = "tools/gate.zig",
+            .expected = false,
+        },
+        .{
+            .where_json = "{\"path\":{\"prefix\":[\"ui/\",\"server/\"]}}",
+            .path = "server/src/main.zig",
+            .expected = true,
+        },
+        .{
+            .where_json = "{\"path\":{\"not_prefix\":[\"ui/\",\"server/\"]}}",
+            .path = "server/src/main.zig",
+            .expected = false,
+        },
+        .{
+            .where_json = "{\"path\":{\"suffix\":[\"_test.zig\",\"_bench.zig\"]}}",
+            .path = "foo_bench.zig",
+            .expected = true,
+        },
+        .{
+            .where_json = "{\"path\":{\"not_suffix\":[\"_test.zig\",\"_bench.zig\"]}}",
+            .path = "foo.zig",
+            .expected = true,
+        },
+        .{
+            .where_json = "{\"path\":{\"icontains\":[\"TEST\",\"SPEC\"]}}",
+            .path = "server/src/SpecTests.zig",
+            .expected = true,
+        },
+        .{
+            .where_json = "{\"path\":{\"not_icontains\":[\"\"]}}",
+            .path = "any.zig",
+            .expected = true,
+        },
+        .{
+            .where_json = "{\"path\":{\"not_contains\":[]}}",
+            .path = "any.zig",
+            .expected = true,
+        },
+        .{
+            .where_json = "{\"path\":{\"contains\":[]}}",
+            .path = "any.zig",
+            .expected = false,
+        },
+    };
+
+    for (Cases) |c| {
+        const parsed = try std.json.parseFromSlice(JsonValue, arena, c.where_json, .{});
+        const compiled = (try repo_query.CompiledWhere.compile(arena, .refs, parsed.value)) orelse {
+            return error.ExpectedCompiledWhere;
+        };
+        const row = [_]CellValue{
+            .{ .string = c.path },
+            .{ .int = 1 },
+            .{ .string = "Context" },
+            .{ .string = "" },
+            .{ .string = "" },
+            .{ .string = "use" },
+            .{ .string = "" },
+            .{ .boolean = false },
+        };
+        try testing.expectEqual(c.expected, compiled.matches(&row));
+    }
+}
