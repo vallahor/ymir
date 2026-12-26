@@ -866,6 +866,8 @@ pub const App = struct {
     subagent_bar_height: ?f32 = null,
     /// Pinned workflow opening block height and script expand state.
     workflow_opening: workflow_opening.State = .{},
+    /// Interactive live workflow run monitor state (pixel mode).
+    live_workflow_run: workflows_page.live_run_view.State = .{},
     /// Standalone prompt text queued by `Intent.send_prompt` (e.g., Diff comment Prompt).
     direct_prompt: std.ArrayList(u8) = .empty,
 
@@ -5785,20 +5787,63 @@ pub const App = struct {
         if (!show_opening) {
             app.workflow_opening.height = null;
             app.workflow_opening.content_height = null;
-        } else {
+        } else if (pixels) {
             const bar_height = app.subagent_bar_height orelse 0;
             const avail_h = @max(@as(f32, 0), center.body_height - bar_height - band.height());
-            const reserve: f32 = @min(@as(f32, 120), avail_h * 0.45);
+            const shown = app.subagent_shown(tab);
+            const has_transcript = shown and app.subagent_timeline.row_count() > 0;
+            const short_viewport = center.body_height < 350;
+            const reserve: f32 = if (has_transcript or short_viewport)
+                @min(@as(f32, 120), avail_h * 0.45)
+            else
+                0;
+            const live_h: f32 = if (has_transcript or short_viewport)
+                @min(center.body_height * 0.55, @max(@as(f32, 0), avail_h - reserve))
+            else
+                avail_h;
+            var wf_title_buf: [subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+            const wf_title = app.subagent_tab_display_title(tab, &wf_title_buf);
+            const live_action = try workflows_page.live_run_view.draw(ctx, .{
+                .tabs = &app.subagents,
+                .workflow_index = subagent_idx,
+                .workflow_title = wf_title,
+                .timeline = if (shown) &app.subagent_timeline else null,
+                .wall_ms = app.wall_ms,
+                .width = center.width,
+                .height = live_h,
+                .state = &app.live_workflow_run,
+                .opening_state = &app.workflow_opening,
+            });
+            switch (live_action) {
+                .none => {},
+                .open_member => |member_idx| {
+                    app.open_subagent(member_idx);
+                    ctx.refresh(@src());
+                    return;
+                },
+                .edit_in_builder => {
+                    const wf_name = app.subagents.meta[subagent_idx].workflow_name.get();
+                    app.open_workflows(ctx);
+                    if (wf_name.len > 0) {
+                        app.workflows.request_open_by_name(wf_name);
+                    }
+                    return;
+                },
+                .control => |ctrl_action| {
+                    const run_id = app.subagents.session_id(subagent_idx);
+                    app.workflows.selected_run = .of(run_id);
+                    app.workflows.request_control(ctrl_action);
+                    ctx.refresh(@src());
+                },
+            }
+        } else {
             const cell_cap: u16 = if (center.timeline_lines == 0)
                 0
             else if (center.timeline_lines <= 3)
                 @max(@as(u16, 1), center.timeline_lines - 1)
             else
                 @min(center.timeline_lines - 2, @max(@as(u16, 4), center.timeline_lines / 2));
-            const max_opening_h: f32 = if (pixels)
-                @min(center.body_height * 0.55, @max(@as(f32, 0), avail_h - reserve))
-            else
-                @floatFromInt(cell_cap);
+            const max_opening_h: f32 = @floatFromInt(cell_cap);
             var wf_title_buf: [subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
             const wf_title = app.subagent_tab_display_title(tab, &wf_title_buf);
             const shown = app.subagent_shown(tab);
@@ -5856,7 +5901,7 @@ pub const App = struct {
                     .root = app.project_root(),
                     .now_unix_ms = app.wall_ms,
                     .tz_offset_s = app.tz_offset_s,
-                    .empty = if (ready) "" else app.subagent_empty_text(&buffer),
+                    .empty = if (ready or (pixels and show_opening)) "" else app.subagent_empty_text(&buffer),
                     .images = &app.images,
                     .images_folded = app.client_settings.images_folded,
                     .subagent_view = true,
