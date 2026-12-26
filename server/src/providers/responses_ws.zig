@@ -235,10 +235,18 @@ pub fn prefix_digest(request: *const Request, message_count: usize) u64 {
                     h = fnv_bytes(h, r.call_id);
                     for (r.parts) |p| switch (p) {
                         .text => |t| h = fnv_bytes(h, t),
-                        .image => |img| h = fnv_bytes(h, img.data),
+                        .image => |img| {
+                            h = fnv_bytes(h, img.media_type);
+                            h = fnv_bytes(h, img.data);
+                            if (img.label.len > 0) h = fnv_bytes(h, img.label);
+                        },
                     };
                 },
-                .image => |img| h = fnv_bytes(h, img.data),
+                .image => |img| {
+                    h = fnv_bytes(h, img.media_type);
+                    h = fnv_bytes(h, img.data);
+                    if (img.label.len > 0) h = fnv_bytes(h, img.label);
+                },
                 .tool_addition => |t| {
                     h = fnv_bytes(h, t.name);
                     h = fnv_bytes(h, t.schema);
@@ -1683,4 +1691,27 @@ test "responses_ws: HTTP 426 Upgrade Required falls back cleanly to HTTP SSE in 
     try testing.expect(!out.failed);
     try testing.expect(session.fallback_http);
     try testing.expectEqualStrings("from-http", col.text.items);
+}
+
+test "responses_ws prefix_digest: changes when image label, media_type, or data changes" {
+    const p1 = [_]types.ResultPart{
+        .{ .text = "ok" },
+        .{ .image = .{ .media_type = "image/png", .data = "AAAA", .label = "REF" } },
+    };
+    const p2 = [_]types.ResultPart{
+        .{ .text = "ok" },
+        .{ .image = .{ .media_type = "image/png", .data = "AAAA", .label = "ACTUAL" } },
+    };
+    const p3 = [_]types.ResultPart{
+        .{ .text = "ok" },
+        .{ .image = .{ .media_type = "image/jpeg", .data = "AAAA", .label = "REF" } },
+    };
+    const m1 = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .tool_result = .{ .call_id = "c1", .parts = &p1 } }} }};
+    const m2 = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .tool_result = .{ .call_id = "c1", .parts = &p2 } }} }};
+    const m3 = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .tool_result = .{ .call_id = "c1", .parts = &p3 } }} }};
+    const r1: Request = .{ .model = "gpt-6.3-astra", .messages = &m1 };
+    const r2: Request = .{ .model = "gpt-6.3-astra", .messages = &m2 };
+    const r3: Request = .{ .model = "gpt-6.3-astra", .messages = &m3 };
+    try testing.expect(prefix_digest(&r1, 1) != prefix_digest(&r2, 1));
+    try testing.expect(prefix_digest(&r1, 1) != prefix_digest(&r3, 1));
 }

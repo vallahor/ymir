@@ -71,6 +71,22 @@ pub fn convert(
     return .{ .media_type = details.mime, .data = encoded };
 }
 
+/// Generalizes image extraction for both codemode `img{}` (multiple pre-encoded images on
+/// `result.images`) and legacy `"read"` `{"image":...}` refusal details.
+pub fn convert_all(
+    arena: Allocator,
+    io: std.Io,
+    result: *tools_module.Result,
+) Allocator.Error![]const types.Image {
+    if (result.images.len > 0) return result.images;
+    if (try convert(arena, io, result)) |single| {
+        const out = try arena.alloc(types.Image, 1);
+        out[0] = single;
+        return out;
+    }
+    return &.{};
+}
+
 const testing = std.testing;
 
 /// The 16 bytes of a PNG head: enough for the read to name the file an image.
@@ -277,4 +293,36 @@ test "read image: refuses PNG header exceeding DECODE_BYTES_MAX before decoding"
         @as(?[]u8, null),
         try image_shrink.shrink(arena_state.allocator(), &header),
     );
+}
+
+test "read image: convert_all handles multi-image codemode result and legacy read refusal" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    // 1. Multi-image codemode result passes through directly preserving order and labels.
+    const imgs = [_]types.Image{
+        .{ .media_type = "image/png", .data = "AAAA", .label = "REF" },
+        .{ .media_type = "image/png", .data = "BBBB", .label = "ACTUAL" },
+    };
+    var cm_res: tools_module.Result = .{
+        .text = "Attached images (in order): [1] REF · [2] ACTUAL",
+        .images = &imgs,
+    };
+    const out = try convert_all(arena, testing.io, &cm_res);
+    try testing.expectEqual(@as(usize, 2), out.len);
+    try testing.expectEqualStrings("REF", out[0].label);
+    try testing.expectEqualStrings("ACTUAL", out[1].label);
+
+    // 2. Legacy read refusal converts to a 1-element slice with empty label.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "shot.png", .data = PNG_HEAD });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "shot.png", arena);
+    var legacy = try refusal(arena, path, PNG_HEAD.len);
+    const out_legacy = try convert_all(arena, testing.io, &legacy);
+    try testing.expectEqual(@as(usize, 1), out_legacy.len);
+    try testing.expectEqualStrings("image/png", out_legacy[0].media_type);
+    try testing.expectEqualStrings("", out_legacy[0].label);
+    try testing.expect(!legacy.is_error);
 }

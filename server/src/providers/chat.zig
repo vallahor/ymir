@@ -572,9 +572,17 @@ fn flush_images(
         try w.writeAll("{\"type\":\"text\",\"text\":\"Image output of tool call ");
         try codec.write_string_inner(w, result.call_id);
         try w.writeAll(":\"}");
+        var img_index: usize = 0;
         for (result.parts) |part| {
             switch (part) {
                 .image => |image| {
+                    img_index += 1;
+                    if (image.label.len > 0) {
+                        try w.writeAll(",{\"type\":\"text\",\"text\":\"[");
+                        try w.print("{d}] ", .{img_index});
+                        try codec.write_string_inner(w, image.label);
+                        try w.writeAll("\"}");
+                    }
                     try w.writeByte(',');
                     try write_image_part(w, image);
                 },

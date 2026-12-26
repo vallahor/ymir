@@ -217,6 +217,23 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .args = &.{ "packages", "names", "seconds" },
     },
     .{
+        .name = "img",
+        .kind = .builtin,
+        .summary = "View/crop images as multimodal attachments, run visual/numeric compare " ++
+            "(side_by_side, diff heatmap, metrics), sample pixel hex/RGBA, or extract palette.",
+        .signature = "img{path?, paths?, label?, labels?, max_side?=1568, attach?, crop?, " ++
+            "crops?, compare?={ref,actual}, mode?=\"both\"|\"side_by_side\"|\"diff\"|\"metrics\", " ++
+            "threshold?=8, sample?, palette?}",
+        .example = "local r = img{compare={ref=\"ref.png\", actual=\"actual.png\"}, mode=\"both\"}; return {r = r}",
+        .tags = &.{ "image", "png", "jpeg", "gif", "webp", "screenshot", "crop", "compare", "diff", "color", "palette", "eyedropper", "vision" },
+        .args = &.{
+            "path",     "paths",  "label",     "labels",
+            "max_side", "attach", "crop",      "crops",
+            "compare",  "mode",   "threshold", "sample",
+            "palette",
+        },
+    },
+    .{
         .name = "http",
         .kind = .builtin,
         .summary = "Send vault-backed HTTP requests with redaction, auto r.json, and " ++

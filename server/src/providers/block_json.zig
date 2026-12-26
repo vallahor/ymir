@@ -82,6 +82,10 @@ pub fn write_image(w: *Writer, image: types.Image) Writer.Error!void {
     try codec.write_string(w, image.data);
     try w.writeAll(",\"mimeType\":");
     try codec.write_string(w, image.media_type);
+    if (image.label.len > 0) {
+        try w.writeAll(",\"label\":");
+        try codec.write_string(w, image.label);
+    }
     try w.writeByte('}');
 }
 

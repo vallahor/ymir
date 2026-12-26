@@ -3570,3 +3570,58 @@ test "providers golden: Responses context_management, compaction SSE, and compac
         "{\"type\":\"compaction\",\"id\":\"c_1\",\"encrypted_content\":\"ENC_BLOB\"}",
     ) != null);
 }
+
+test "providers multi-image tool_result: chat, anthropic (api + subscription), and responses emit positional labels" {
+    const gpa = testing.allocator;
+    const parts = [_]types.ResultPart{
+        .{ .text = "Attached images (in order): [1] REF · [2] ACTUAL" },
+        .{ .image = .{ .media_type = "image/png", .data = "AAAA", .label = "REF" } },
+        .{ .image = .{ .media_type = "image/webp", .data = "BBBB", .label = "ACTUAL" } },
+    };
+    const msgs = [_]types.Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "compare" }} },
+        .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{
+            .id = "call_img_1",
+            .name = "codemode",
+            .args_json = "{\"code\":\"return img{}\"}",
+        } }} },
+        .{ .role = .user, .blocks = &.{.{ .tool_result = .{
+            .call_id = "call_img_1",
+            .parts = &parts,
+        } }} },
+    };
+    const req: Request = .{ .model = "claude-sonnet-4-6", .messages = &msgs };
+
+    // 1. Chat Completions (`flush_images`): synthetic user message carries [1] REF and [2] ACTUAL before each image_url.
+    var chat_desc: Descriptor = .{ .id = "openai", .wire = .chat, .auth = .bearer, .base_url = "http://localhost" };
+    chat_desc.quirks.images = .all;
+    const chat_body = try adapter.body_alloc(gpa, &req, &chat_desc);
+    defer gpa.free(chat_body);
+    try testing.expect(contains(chat_body, "{\"type\":\"text\",\"text\":\"[1] REF\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAAA\"}}"));
+    try testing.expect(contains(chat_body, "{\"type\":\"text\",\"text\":\"[2] ACTUAL\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/webp;base64,BBBB\"}}"));
+
+    // 2. Anthropic API & claude-subscription (`claude_code`): emits [1] REF + image, [2] ACTUAL + image.
+    const anth_desc: Descriptor = .{ .id = "anthropic", .wire = .anthropic, .auth = .api_key_header, .base_url = "http://localhost" };
+    const anth_body = try adapter.body_alloc(gpa, &req, &anth_desc);
+    defer gpa.free(anth_body);
+    try testing.expect(contains(anth_body, "{\"type\":\"text\",\"text\":\"[1] REF\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"AAAA\"}}"));
+    try testing.expect(contains(anth_body, "{\"type\":\"text\",\"text\":\"[2] ACTUAL\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/webp\",\"data\":\"BBBB\"}}"));
+
+    const sub_desc: Descriptor = .{
+        .id = "claude-subscription",
+        .wire = .anthropic,
+        .auth = .subscription,
+        .base_url = "http://localhost",
+    };
+    const sub_body = try adapter.body_alloc(gpa, &req, &sub_desc);
+    defer gpa.free(sub_body);
+    try testing.expect(contains(sub_body, "{\"type\":\"text\",\"text\":\"[1] REF\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"AAAA\"}}"));
+    try testing.expect(contains(sub_body, "{\"type\":\"text\",\"text\":\"[2] ACTUAL\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/webp\",\"data\":\"BBBB\"}}"));
+
+    // 3. Responses API: emits input_text [i] <label> before each input_image.
+    const resp_desc: Descriptor = .{ .id = "openai", .wire = .responses, .auth = .bearer, .base_url = "http://localhost" };
+    const resp_body = try adapter.body_alloc(gpa, &req, &resp_desc);
+    defer gpa.free(resp_body);
+    try testing.expect(contains(resp_body, "{\"type\":\"input_text\",\"text\":\"[1] REF\"},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AAAA\"}"));
+    try testing.expect(contains(resp_body, "{\"type\":\"input_text\",\"text\":\"[2] ACTUAL\"},{\"type\":\"input_image\",\"image_url\":\"data:image/webp;base64,BBBB\"}"));
+}

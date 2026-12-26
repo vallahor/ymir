@@ -788,6 +788,14 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "max_response_bytes?:integer (262144, max 4194304)} -> " ++
         "{ok, status, headers, body, json?, truncated, redacted, text}: vault-backed HTTPS " ++
         "with response redaction and r.json auto-parse (when untruncated JSON)." },
+    .{ "img", "img{path?:string, paths?:string[], label?:string, labels?:string[], " ++
+        "max_side?:integer (1568, max 2048), attach?:boolean (true; false for sample/palette), " ++
+        "crop?:{x,y,w,h,label?}, crops?:table[], compare?:{ref:string,actual:string}, " ++
+        "mode?:\"both\"|\"side_by_side\"|\"diff\"|\"metrics\", threshold?:integer (8), " ++
+        "sample?:{{x,y},...}, palette?:{x?,y?,w?,h?,top?:integer (6)}} -> " ++
+        "{images?, diff_pct?, mae?, ref_size?, actual_size?, changed_bbox?, width?, height?, " ++
+        "samples?, palette?, attached, text}: view/crop/compare images, sample exact pixel hex/RGBA, " ++
+        "and extract dominant palette colors (max 6 images / 12 MiB per codemode call)." },
     .{ "help", "help(query?:string, " ++
         "opts?:{kind?:\"builtin\"|\"mcp\"|\"plugin\", limit?:integer}) | " ++
         "help{load:string|string[], full?:boolean} | help{db:string|string[], full?:boolean} | " ++
@@ -1069,6 +1077,17 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
                 "credentials", "credential_bindings", "timeout_ms", "max_response_bytes",
             },
             .required = &.{"url"},
+        },
+    } } },
+    .{ "img", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "path",     "paths",  "label",     "labels",
+                "max_side", "attach", "crop",      "crops",
+                "compare",  "mode",   "threshold", "sample",
+                "palette",
+            },
+            .required = &.{},
         },
     } } },
     .{ "read", Arguments{ .variants = &.{
@@ -1938,6 +1957,13 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         "http",
         "[{\"mode\":\"data\",\"optional\":[\"json\",\"truncated\",\"redacted\"]," ++
             "\"required\":[\"ok\",\"status\",\"headers\",\"body\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "img",
+        "[{\"mode\":\"data\",\"optional\":[\"images\",\"diff_pct\",\"mae\",\"ref_size\"," ++
+            "\"actual_size\",\"changed_bbox\",\"width\",\"height\",\"samples\",\"palette\"]," ++
+            "\"required\":[\"attached\",\"text\"]," ++
             "\"shape\":\"table\",\"when\":\"always\"}]",
     },
     .{

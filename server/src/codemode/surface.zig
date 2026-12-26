@@ -42,6 +42,7 @@ pub const Helper = enum {
     grep,
     edit,
     http,
+    img,
     files,
     symbols,
     db,
@@ -53,7 +54,7 @@ pub const Helper = enum {
     pub fn has_verb(helper: Helper) bool {
         return switch (helper) {
             .subagent => true,
-            .read, .grep, .edit, .http, .files, .symbols, .db, .git => false,
+            .read, .grep, .edit, .http, .img, .files, .symbols, .db, .git => false,
         };
     }
 
@@ -65,6 +66,7 @@ pub const Helper = enum {
             .grep => std.meta.stringToEnum(GrepField, name) != null,
             .edit => std.meta.stringToEnum(EditField, name) != null,
             .http => std.meta.stringToEnum(HttpField, name) != null,
+            .img => std.meta.stringToEnum(ImgField, name) != null,
             .files, .symbols, .db, .git, .subagent => null,
         };
     }
@@ -262,6 +264,34 @@ pub const HttpField = enum {
     }
 };
 
+/// The named fields of img{}.
+pub const ImgField = enum {
+    path,
+    paths,
+    label,
+    labels,
+    max_side,
+    attach,
+    crop,
+    crops,
+    compare,
+    mode,
+    threshold,
+    sample,
+    palette,
+
+    pub fn class(_: ImgField) FieldClass {
+        return .advertised;
+    }
+};
+/// The visual/numeric comparison modes accepted by `img{compare=..., mode=...}`.
+pub const ImgCompareMode = enum {
+    both,
+    side_by_side,
+    diff,
+    metrics,
+};
+
 fn any_field(comptime Field: type) fn (Field) bool {
     return struct {
         fn keep(_: Field) bool {
@@ -317,6 +347,8 @@ pub const EDIT_REQUEST_FIELDS = names_where(EditField, any_field(EditField));
 
 /// Each field name that http{} takes.
 pub const HTTP_FIELDS = names_where(HttpField, any_field(HttpField));
+/// Each field name that img{} takes.
+pub const IMG_FIELDS = names_where(ImgField, any_field(ImgField));
 
 /// A field that a text can show is a name that a Lua table constructor takes as it is.
 fn refuse_reserved_fields(comptime Field: type) void {
@@ -332,7 +364,7 @@ fn refuse_reserved_fields(comptime Field: type) void {
 comptime {
     // `stringToEnum` sorts the keyword set for each field name.
     @setEvalBranchQuota(200_000);
-    for (.{ ReadField, GrepField, EditField, HttpField }) |Field| refuse_reserved_fields(Field);
+    for (.{ ReadField, GrepField, EditField, HttpField, ImgField }) |Field| refuse_reserved_fields(Field);
     assert(GREP_FIELDS.len == GREP_REQUEST_FIELDS.len + 7);
     assert(READ_ACCEPTED.len == @typeInfo(ReadField).@"enum".field_names.len);
 }

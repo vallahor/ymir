@@ -144,8 +144,8 @@ pub fn idle_compact_due(
 }
 
 /// Token estimate for one tool_result block, matching `message_tokens`.
-pub fn result_block_tokens(text_len: usize, has_image: bool) u64 {
-    const size: u64 = @as(u64, text_len) + if (has_image) @as(u64, 6_000) else 0;
+pub fn result_block_tokens(text_len: usize, image_count: usize) u64 {
+    const size: u64 = @as(u64, text_len) + @as(u64, image_count) * @as(u64, 6_000);
     return @divFloor(size, 4) + 4;
 }
 
@@ -2062,4 +2062,18 @@ test "fold trigger: the context_budget mirror gives fold.trigger for every known
     try testing.expectEqual(@as(u64, 0), trigger(0, 0));
     try testing.expectEqual(AT_DEFAULT_MAX, context_budget.fold_trigger_tokens(0, 0));
     try testing.expectEqual(@as(u64, 50_000), context_budget.fold_trigger_tokens(0, 50_000));
+}
+
+test "fold result_block_tokens: scales linearly with N attached images and matches message_tokens" {
+    const img: types.Image = .{ .media_type = "image/png", .data = "AAAA", .label = "L" };
+    for ([_]usize{ 0, 1, 3, 6 }) |n| {
+        var parts_buf: [7]types.ResultPart = undefined;
+        parts_buf[0] = .{ .text = "summary text" };
+        for (0..n) |i| parts_buf[1 + i] = .{ .image = img };
+        const msg: Message = .{
+            .role = .user,
+            .blocks = &.{.{ .tool_result = .{ .call_id = "c1", .parts = parts_buf[0 .. 1 + n] } }},
+        };
+        try testing.expectEqual(message_tokens(msg), result_block_tokens("summary text".len, n));
+    }
 }

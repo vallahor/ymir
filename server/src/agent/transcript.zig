@@ -573,6 +573,7 @@ const BlockKey = enum {
     arguments,
     data,
     mime_type,
+    label,
     content,
 };
 
@@ -590,6 +591,7 @@ const BLOCK_KEYS = std.StaticStringMap(BlockKey).initComptime(.{
     .{ "arguments", .arguments },
     .{ "data", .data },
     .{ "mimeType", .mime_type },
+    .{ "label", .label },
     .{ "content", .content },
 });
 
@@ -748,6 +750,7 @@ const Reader = struct {
         var arguments: []const u8 = "";
         var data: []const u8 = "";
         var mime: []const u8 = "";
+        var label: []const u8 = "";
         var content_text: []const u8 = "";
         var first = true;
         var pass: usize = 0;
@@ -780,6 +783,7 @@ const Reader = struct {
                     try reader.value(),
                 .data => data = try reader.string(),
                 .mime_type => mime = try reader.string(),
+                .label => label = try reader.string(),
                 .content => content_text = try reader.string(),
             }
         } else return reader.fail(.not_json);
@@ -791,7 +795,7 @@ const Reader = struct {
                     .provenance = .{ .action = action, .name = skill_name },
                 } };
             } else .{ .text = text },
-            .image => .{ .image = .{ .media_type = mime, .data = data } },
+            .image => .{ .image = .{ .media_type = mime, .data = data, .label = label } },
             .tool_call => .{ .tool_call = .{ .id = id, .name = name, .args_json = arguments } },
             .thinking => if (redacted.len > 0)
                 .{ .redacted_thinking = redacted }
@@ -1457,4 +1461,34 @@ test "agent transcript: null_unreported writes null for missing fields without a
         "\"input\":10,\"output\":4,\"cacheRead\":0,\"cacheWrite\":null,\"thinking\":null",
     ) != null);
     try testing.expect(std.mem.find(u8, proxied_rows[0], "\"first_token_ms\":null") != null);
+}
+
+test "transcript: round-trips image labels and keeps unlabeled images byte-identical" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    const parts = [_]types.ResultPart{
+        .{ .text = "Attached images" },
+        .{ .image = .{ .media_type = "image/png", .data = "AAAA", .label = "REF" } },
+        .{ .image = .{ .media_type = "image/jpeg", .data = "BBBB" } },
+    };
+    const msg: types.Message = .{
+        .role = .user,
+        .blocks = &.{.{ .tool_result = .{ .call_id = "c_img", .parts = &parts } }},
+    };
+    const rows = try rows_of(arena, msg, null, .{}, 100);
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expect(std.mem.find(u8, rows[0], "\"label\":\"REF\"") != null);
+    try testing.expect(std.mem.find(u8, rows[0], "\"data\":\"BBBB\",\"mimeType\":\"image/jpeg\"}") != null);
+
+    var loader: Loader = .{ .arena = arena };
+    load_rows(&loader, rows);
+    try testing.expect(loader.failure == null);
+    const loaded = try loader.finish();
+    try testing.expectEqual(@as(usize, 1), loaded.messages.len);
+    const out_parts = loaded.messages[0].blocks[0].tool_result.parts;
+    try testing.expectEqual(@as(usize, 3), out_parts.len);
+    try testing.expectEqualStrings("REF", out_parts[1].image.label);
+    try testing.expectEqualStrings("", out_parts[2].image.label);
 }

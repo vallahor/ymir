@@ -23,6 +23,7 @@ const Stream = @This();
 
 const std = @import("std");
 const assert = std.debug.assert;
+const types = @import("../providers/types.zig");
 const Allocator = std.mem.Allocator;
 const Parser = @import("../lua/parser.zig");
 const Lexer = @import("../lua/lexer.zig");
@@ -177,6 +178,8 @@ pub const Config = struct {
     bash_preferred: ?bool = null,
     /// See `codemode.Options.loop_notes`.
     loop_notes: bool = false,
+    /// See `codemode.Options.takes_images`.
+    takes_images: bool = true,
     /// The session's kept run (codemode Options.kept): the run thread only tests it for null;
     /// `finish` keeps the run there on the agent's thread.
     kept: ?*resume_module.Slot = null,
@@ -452,6 +455,12 @@ pub fn finish(
         .patch_omitted = call.patch_omitted,
         .created_plan = call.created_plan,
     };
+    const images = try arena.alloc(types.Image, result.images.len);
+    for (images, result.images) |*copy, image| copy.* = .{
+        .media_type = try arena.dupe(u8, image.media_type),
+        .data = try arena.dupe(u8, image.data),
+        .label = if (image.label.len > 0) try arena.dupe(u8, image.label) else "",
+    };
     return .{
         .text = try arena.dupe(u8, result.text),
         .details_json = try arena.dupe(u8, result.details_json),
@@ -467,6 +476,7 @@ pub fn finish(
         .ops = result.ops,
         .ops_dropped = result.ops_dropped,
         .patch_coverage = result.patch_coverage,
+        .images = images,
     };
 }
 
@@ -645,6 +655,7 @@ fn run_main(stream: *Stream) void {
         .outcome = stream.config.outcome,
         .bash_preferred = stream.config.bash_preferred,
         .loop_notes = stream.config.loop_notes,
+        .takes_images = stream.config.takes_images,
         .kept = stream.config.kept,
         .budget_inputs = stream.config.budget_inputs,
     };

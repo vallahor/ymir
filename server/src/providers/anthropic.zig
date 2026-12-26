@@ -709,6 +709,7 @@ fn write_block(
             try w.writeAll("{\"type\":\"tool_result\",\"tool_use_id\":");
             try codec.write_string(w, result.call_id);
             try w.writeAll(",\"content\":[");
+            var img_index: usize = 0;
             for (result.parts, 0..) |part, index| {
                 if (index > 0) try w.writeByte(',');
                 switch (part) {
@@ -717,7 +718,16 @@ fn write_block(
                         try codec.write_string(w, if (text.len > 0) text else "(no output)");
                         try w.writeByte('}');
                     },
-                    .image => |image| try write_image(w, image),
+                    .image => |image| {
+                        img_index += 1;
+                        if (image.label.len > 0) {
+                            try w.writeAll("{\"type\":\"text\",\"text\":\"[");
+                            try w.print("{d}] ", .{img_index});
+                            try codec.write_string_inner(w, image.label);
+                            try w.writeAll("\"},");
+                        }
+                        try write_image(w, image);
+                    },
                 }
             }
             if (result.parts.len == 0)

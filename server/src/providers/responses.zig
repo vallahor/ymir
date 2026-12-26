@@ -581,9 +581,17 @@ fn write_result(w: *Writer, result: types.ToolResult) Writer.Error!void {
     }
     if (text_length == 0) try w.writeAll("(no output)");
     try w.writeAll("\"}");
+    var img_index: usize = 0;
     for (result.parts) |part| {
         switch (part) {
             .image => |image| {
+                img_index += 1;
+                if (image.label.len > 0) {
+                    try w.writeAll(",{\"type\":\"input_text\",\"text\":\"[");
+                    try w.print("{d}] ", .{img_index});
+                    try codec.write_string_inner(w, image.label);
+                    try w.writeAll("\"}");
+                }
                 try w.writeAll(",{\"type\":\"input_image\",\"image_url\":");
                 try write_data_url(w, image);
                 try w.writeByte('}');

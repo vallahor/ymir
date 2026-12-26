@@ -383,10 +383,11 @@ fn clone_block(arena: std.mem.Allocator, block: Block) error{OutOfMemory}!Block 
 }
 
 fn clone_image(arena: std.mem.Allocator, image: types.Image) error{OutOfMemory}!types.Image {
-    return .{ .media_type = try arena.dupe(
-        u8,
-        image.media_type,
-    ), .data = try arena.dupe(u8, image.data) };
+    return .{
+        .media_type = try arena.dupe(u8, image.media_type),
+        .data = try arena.dupe(u8, image.data),
+        .label = if (image.label.len > 0) try arena.dupe(u8, image.label) else "",
+    };
 }
 
 const testing = std.testing;

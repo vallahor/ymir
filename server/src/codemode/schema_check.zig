@@ -13,6 +13,7 @@ const Ast = ast_module.Ast;
 const NodeId = ast_module.NodeId;
 const data_helpers = @import("data_helpers.zig");
 const name_check = @import("name_check.zig");
+const surface = @import("surface.zig");
 const TestScope = @import("../scout/test_scope.zig");
 const def_kind = @import("../scout/def_kind.zig");
 
@@ -1285,5 +1286,50 @@ pub fn check_from(
     for (kinds[first..], first..) |k, idx| {
         if (k != .method_call or checked[idx] or protected[idx]) continue;
         _ = try checker.check_method(@intCast(idx), 0);
+    }
+    // 4. Static closed-world field & enum checks for `img{...}` calls.
+    for (kinds[first..], first..) |k, idx| {
+        if (k != .call or protected[idx]) continue;
+        try check_img_call(&checker, @intCast(idx));
+    }
+}
+fn check_img_call(self: *Checker, call_id: NodeId) Allocator.Error!void {
+    const node = self.tree.full(call_id);
+    const callee = self.tree.full(node.a);
+    if (callee.kind != .global or callee.a != 0) return;
+    if (!std.mem.eql(u8, self.tree.name_text(callee.name), "img")) return;
+    if (self.defined.has("img")) return;
+
+    const args = self.tree.span_ids(node.list);
+    if (args.len == 0) return;
+    const arg0 = self.strip_paren(args[0]);
+    if (arg0 == 0) return;
+    const tbl = self.tree.full(arg0);
+    if (tbl.kind != .table) return;
+
+    const vals = self.tree.span_ids(tbl.list);
+    const keys = self.tree.span_ids(tbl.list2);
+    for (vals, keys) |vid, kid| {
+        if (kid == 0) continue;
+        const key_name = self.literal_str(kid) orelse continue;
+        const field = std.meta.stringToEnum(surface.ImgField, key_name) orelse {
+            const msg = try self.arena.print(
+                "img: unknown field \"{s}\" (allowed: path, paths, label, labels, max_side, attach, crop, crops, compare, mode, threshold, sample, palette)",
+                .{key_name},
+            );
+            try self.report(node.line, msg);
+            continue;
+        };
+        if (field == .mode) {
+            if (self.literal_str(vid)) |mode_str| {
+                if (std.meta.stringToEnum(surface.ImgCompareMode, mode_str) == null) {
+                    const msg = try self.arena.print(
+                        "img: invalid mode \"{s}\" (allowed: both, side_by_side, diff, metrics)",
+                        .{mode_str},
+                    );
+                    try self.report(node.line, msg);
+                }
+            }
+        }
     }
 }
