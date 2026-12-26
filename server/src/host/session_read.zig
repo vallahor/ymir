@@ -1,6 +1,6 @@
 //! Direct host-side reads for persisted sessions when no live ready runner owns them.
-//! Serves `session/read` and session-scoped `settings/read` from the read-only session SQLite
-//! database and settings files without spawning a cold runner.
+//! Serves `session/read`, `session/stats`, `queue/list`, and session-scoped `settings/read` from
+//! the read-only session SQLite database and settings files without spawning a cold runner.
 
 const std = @import("std");
 const host = @import("host.zig");
@@ -88,6 +88,29 @@ pub fn serve_settings(
 ) void {
     read_settings(h, ref, id, raw, project_index, session) catch
         host.reply_error(h, ref, id, .internal, "session settings failed");
+}
+pub fn serve_stats(
+    h: *host.Host,
+    ref: host.Ref,
+    id: []const u8,
+    raw: []const u8,
+    project_index: u32,
+    session: []const u8,
+) void {
+    read_stats(h, ref, id, raw, project_index, session) catch
+        host.reply_error(h, ref, id, .internal, "session stats failed");
+}
+
+pub fn serve_queue_list(
+    h: *host.Host,
+    ref: host.Ref,
+    id: []const u8,
+    raw: []const u8,
+    project_index: u32,
+    session: []const u8,
+) void {
+    read_queue_list(h, ref, id, raw, project_index, session) catch
+        host.reply_error(h, ref, id, .internal, "queue list failed");
 }
 
 fn session_settings_files_of(
@@ -668,5 +691,106 @@ fn read_session(
         .settings = settings_out[0..setting_count],
         .stats = session_stats,
     });
+    host.reply_raw(h, ref, id, .result, writer.written());
+}
+fn read_stats(
+    h: *host.Host,
+    ref: host.Ref,
+    id: []const u8,
+    raw: []const u8,
+    project_index: u32,
+    session: []const u8,
+) !void {
+    const arena = h.arena.allocator();
+    _ = codec.decode(protocol.SessionParams, arena, raw, null) catch
+        return host.reply_error(h, ref, id, .invalid_params, "invalid session/stats params");
+    const root = h.projects.items[project_index].root;
+    const db_path = try session_module.db_path(arena, root, session);
+    var refusal: store.Refusal = .{};
+    var db = store.open(.session, db_path, .read_only, &refusal) catch
+        return host.reply_error(h, ref, id, .internal, "the session did not read");
+    defer db.close();
+
+    const backend = try read_backend(arena, db);
+    const last_answer = try read_last_answer(arena, db);
+    const saved_usage: MessageLog.SavedUsage = if (backend == .ymir)
+        MessageLog.restore_usage(h.gpa, db) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => .{},
+        }
+    else
+        .{};
+
+    const file_paths = try session_settings_files(h, arena, root, session);
+    const loaded = try files.load(arena, h.io, .cwd(), file_paths);
+    const resolved = try resolve_model(
+        arena,
+        &loaded.stack,
+        h.config.subagent_env,
+        last_answer,
+        backend,
+    );
+
+    const session_stats = build_stats(h, session, saved_usage, resolved.context_window);
+    var writer: std.Io.Writer.Allocating = .init(arena);
+    try codec.encode(&writer.writer, session_stats);
+    host.reply_raw(h, ref, id, .result, writer.written());
+}
+
+fn read_queue_list(
+    h: *host.Host,
+    ref: host.Ref,
+    id: []const u8,
+    raw: []const u8,
+    project_index: u32,
+    session: []const u8,
+) !void {
+    const arena = h.arena.allocator();
+    _ = codec.decode(protocol.SessionParams, arena, raw, null) catch
+        return host.reply_error(h, ref, id, .invalid_params, "invalid queue/list params");
+    const root = h.projects.items[project_index].root;
+    const db_path = try session_module.db_path(arena, root, session);
+    var refusal: store.Refusal = .{};
+    var db = store.open(.session, db_path, .read_only, &refusal) catch
+        return host.reply_error(h, ref, id, .internal, "the session did not read");
+    defer db.close();
+
+    var queue: std.ArrayList(protocol.QueueEntry) = .empty;
+    {
+        var statement = try db.prepare("SELECT author, text, mode, at, " ++
+            "CASE WHEN json_valid(images) THEN json_array_length(images) ELSE 0 END, " ++
+            "length(CAST(author AS BLOB)) + length(CAST(text AS BLOB)) FROM " ++
+            "(SELECT *, CASE WHEN json_valid(author) THEN json_extract(author, '$.item') END " ++
+            "AS item_id FROM queue) AS saved WHERE item_id <> '' AND NOT EXISTS " ++
+            "(SELECT 1 FROM item WHERE item.id = saved.item_id) ORDER BY pos, id LIMIT ?");
+        defer statement.finalize();
+        try statement.bind_int(1, protocol.QUEUE_MAX);
+        var size: i64 = 0;
+        while (try statement.step()) {
+            size += statement.column_int(5);
+            if (size > session_module.SNAPSHOT_BYTES) {
+                return host.reply_error(h, ref, id, .internal, "queue exceeds message limit");
+            }
+            const author = try arena.dupe(u8, statement.column_text(0));
+            const saved = codec.decode(session_module.QueueAuthor, arena, author, null) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            const mode = std.meta.stringToEnum(protocol.TurnMode, statement.column_text(2)) orelse
+                continue;
+            var time_buffer: [24]u8 = undefined;
+            try queue.append(arena, .{
+                .id = saved.item,
+                .author = saved.author,
+                .text = try arena.dupe(u8, statement.column_text(1)),
+                .mode = mode,
+                .at = try arena.dupe(u8, session_module.rfc3339_ms(&time_buffer, statement.column_int(3))),
+                .image_count = std.math.cast(u8, statement.column_int(4)) orelse continue,
+            });
+        }
+    }
+
+    var writer: std.Io.Writer.Allocating = .init(arena);
+    try codec.encode(&writer.writer, protocol.QueueResult{ .queue = queue.items });
     host.reply_raw(h, ref, id, .result, writer.written());
 }

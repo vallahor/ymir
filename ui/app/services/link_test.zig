@@ -642,14 +642,13 @@ test "subagent objective: session/read display title wins over the session name 
     const peer = try host.server.accept(testing.io);
     defer peer.close(testing.io);
     var writer = peer.writer(testing.io, &.{});
-    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{" ++
-        "\"session\":{\"id\":\"w\",\"title\":\"Run name\"," ++
-        "\"status\":\"running\",\"last_seq\":0}," ++
-        "\"settings\":[{\"key\":\"x-ymir/state\"," ++
-        "\"value\":{\"display_title\":\"Check the parser\"}}]}}\n" ++
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":0,\"snapshot\":{" ++
-        "\"snapshot_seq\":0,\"session\":{\"id\":\"w\",\"title\":\"Run name\"," ++
-        "\"status\":\"running\",\"last_seq\":0},\"items\":[]}}}\n");
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":0,\"snapshot\":{" ++
+            "\"snapshot_seq\":0,\"session\":{\"id\":\"w\",\"title\":\"Run name\"," ++
+            "\"status\":\"running\",\"last_seq\":0}," ++
+            "\"settings\":[{\"key\":\"x-ymir/state\"," ++
+            "\"value\":{\"display_title\":\"Check the parser\"}}],\"items\":[]}}}\n",
+    );
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var app: App = .init(gpa);
@@ -664,6 +663,7 @@ test "subagent objective: session/read display title wins over the session name 
     try app.subagents.update(subagent);
     app.open_subagent(0);
     try link.perform(&app, &client, arena.allocator(), .{ .id = "project" });
+    try settle_async_kind(&app, &client, arena.allocator(), .{ .id = "project" }, .session_subscribe);
     try testing.expectEqualStrings("", app.composer.notice());
     try testing.expectEqualStrings("root", app.current().?);
     try testing.expectEqualStrings("Check the parser", app.subagent_tab_label(0));
@@ -1277,12 +1277,13 @@ test "subagent timeline: the tab shows its own transcript and its live events" {
     const peer = try host.server.accept(testing.io);
     defer peer.close(testing.io);
     var writer = peer.writer(testing.io, &.{});
-    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{" ++
-        "\"session\":{\"id\":\"w\",\"title\":\"Run\",\"status\":\"running\",\"last_seq\":1}}}\n" ++
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
-        "\"snapshot_seq\":1,\"session\":{\"id\":\"w\",\"status\":\"running\",\"last_seq\":1}," ++
-        "\"items\":[{\"id\":\"a_1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
-        "\"data\":{\"text\":\"Subagent transcript\"}}]}}}\n");
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+            "\"snapshot_seq\":1,\"session\":{\"id\":\"w\",\"title\":\"Run\"," ++
+            "\"status\":\"running\",\"last_seq\":1}," ++
+            "\"items\":[{\"id\":\"a_1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"Subagent transcript\"}}]}}}\n",
+    );
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -1295,6 +1296,7 @@ test "subagent timeline: the tab shows its own transcript and its live events" {
         undefined;
     try testing.expectEqualStrings("Loading…", app.subagent_empty_text(&buffer));
     try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try settle_async_kind(&app, &client, scratch, .{ .id = "project" }, .session_subscribe);
     try testing.expectEqual(1, app.subagent_timeline.row_count());
     try testing.expectEqual(0, app.timeline.row_count());
     const event = try std.json.parseFromSliceLeaky(ymir_client.wire.Event, scratch,
@@ -1844,15 +1846,14 @@ test "subagent timeline: a finished subagent with no session reads its transcrip
     const peer = try host.server.accept(testing.io);
     defer peer.close(testing.io);
     var writer = peer.writer(testing.io, &.{});
-    // The host answers session/read for a run with not_found (host.zig `session_project`);
-    // its subscribe reads the run folder (work.zig `subscribe`).
-    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000," ++
-        "\"message\":\"no such session\",\"data\":{\"kind\":\"not_found\"}}}\n" ++
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
-        "\"snapshot_seq\":1,\"session\":{\"id\":\"yw_d\",\"title\":\"audit subagent\"," ++
-        "\"status\":\"idle\",\"last_seq\":1}," ++
-        "\"items\":[{\"id\":\"a_1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
-        "\"data\":{\"text\":\"Subagent transcript\"}}]}}}\n");
+    // Subscribe reads the run folder directly (work.zig `subscribe`) with no session/read.
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+            "\"snapshot_seq\":1,\"session\":{\"id\":\"yw_d\",\"title\":\"audit subagent\"," ++
+            "\"status\":\"idle\",\"last_seq\":1}," ++
+            "\"items\":[{\"id\":\"a_1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"Subagent transcript\"}}]}}}\n",
+    );
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var app: App = .init(gpa);
@@ -1861,6 +1862,7 @@ test "subagent timeline: a finished subagent with no session reads its transcrip
     try app.subagents.update(.{ .session = "yw_d", .state = "done" });
     app.open_subagent(0);
     try link.perform(&app, &client, arena.allocator(), .{ .id = "project" });
+    try settle_async_kind(&app, &client, arena.allocator(), .{ .id = "project" }, .session_subscribe);
     try testing.expectEqual(1, app.subagent_timeline.row_count());
     var buffer: [@import("../pages/chat/subagents/subagent_tabs.zig").EMPTY_TEXT_BYTES_MAX]u8 =
         undefined;
@@ -1912,14 +1914,14 @@ test "subagent run: a run read from its run folder shows each new thought, tool 
     const peer = try host.server.accept(testing.io);
     defer peer.close(testing.io);
     var writer = peer.writer(testing.io, &.{});
-    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000," ++
-        "\"message\":\"no such session\",\"data\":{\"kind\":\"not_found\"}}}\n" ++
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
-        "\"snapshot_seq\":1,\"session\":{\"id\":\"yw_r\",\"status\":\"idle\",\"last_seq\":1}," ++
-        "\"items\":[{\"id\":\"u_1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
-        "\"turn\":\"t1\",\"data\":{\"text\":\"Scan the tree.\"}}," ++
-        "{\"id\":\"r_1\",\"kind\":\"reasoning\",\"status\":\"running\",\"turn\":\"t1\"," ++
-        "\"data\":{\"text\":\"Plan the scan.\"}}]}}}\n");
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+            "\"snapshot_seq\":1,\"session\":{\"id\":\"yw_r\",\"status\":\"idle\",\"last_seq\":1}," ++
+            "\"items\":[{\"id\":\"u_1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"turn\":\"t1\",\"data\":{\"text\":\"Scan the tree.\"}}," ++
+            "{\"id\":\"r_1\",\"kind\":\"reasoning\",\"status\":\"running\",\"turn\":\"t1\"," ++
+            "\"data\":{\"text\":\"Plan the scan.\"}}]}}}\n",
+    );
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -1929,6 +1931,7 @@ test "subagent run: a run read from its run folder shows each new thought, tool 
     try app.subagents.update(.{ .session = "yw_r", .state = "running" });
     app.open_subagent(0);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try settle_async_kind(&app, &client, scratch, .{ .id = "project" }, .session_subscribe);
     try testing.expectEqual(2, app.subagent_timeline.row_count());
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -1938,7 +1941,7 @@ test "subagent run: a run read from its run folder shows each new thought, tool 
     try testing.expect(std.mem.find(u8, t.recorded(), "Thinking") != null);
 
     // The thought ends and a tool starts.
-    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"last_seq\":1}}\n" ++
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":1}}\n" ++
         "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"yw_r\",\"seq\":2," ++
         "\"type\":\"item.completed\",\"item\":\"r_1\",\"data\":{\"id\":\"r_1\"," ++
         "\"kind\":\"reasoning\",\"status\":\"completed\",\"turn\":\"t1\"," ++
@@ -1958,7 +1961,7 @@ test "subagent run: a run read from its run folder shows each new thought, tool 
     );
 
     // The tool's result, then the next tool.
-    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"last_seq\":3}}\n" ++
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"last_seq\":3}}\n" ++
         "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"yw_r\",\"seq\":4," ++
         "\"type\":\"item.completed\",\"item\":\"c_1\",\"data\":{\"id\":\"c_1\"," ++
         "\"kind\":\"tool_call\",\"status\":\"completed\",\"turn\":\"t1\"," ++
@@ -1978,7 +1981,7 @@ test "subagent run: a run read from its run folder shows each new thought, tool 
 
     // The subagent ends: one more ask brings its last events, then the asks stop.
     try app.subagents.update(.{ .session = "yw_r", .state = "done" });
-    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"last_seq\":5}}\n" ++
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"last_seq\":5}}\n" ++
         "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"yw_r\",\"seq\":6," ++
         "\"type\":\"item.started\",\"item\":\"a_1\",\"data\":{\"id\":\"a_1\"," ++
         "\"kind\":\"agent_message\",\"status\":\"completed\",\"turn\":\"t1\"," ++
@@ -2009,9 +2012,7 @@ test "subagent objective: subagents/list name shows on tab and survives empty se
     defer peer.close(testing.io);
     var writer = peer.writer(testing.io, &.{});
     try writer.interface.writeAll(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"session\":{\"id\":\"yw_n\"," ++
-            "\"title\":\"\",\"status\":\"running\",\"last_seq\":1},\"settings\":[]}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
             "\"snapshot_seq\":1,\"session\":{\"id\":\"yw_n\",\"title\":\"\"," ++
             "\"status\":\"running\",\"last_seq\":1},\"items\":[]}}}\n",
     );
@@ -2026,6 +2027,7 @@ test "subagent objective: subagents/list name shows on tab and survives empty se
     try testing.expectEqualStrings("Refactor parser", app.subagent_tab_label(0));
     // An empty session/read title must not wipe the run name back to "Unnamed subagent".
     try link.perform(&app, &client, arena.allocator(), .{ .id = "project" });
+    try settle_async_kind(&app, &client, arena.allocator(), .{ .id = "project" }, .session_subscribe);
     try testing.expectEqualStrings("", app.composer.notice());
     try testing.expectEqualStrings("Refactor parser", app.subagent_tab_label(0));
     // A subagent that first saw an empty name adopts the run name once subagent.updated brings it.
@@ -2819,26 +2821,21 @@ test "subagent timeline: the tab opens with the auto tail and loads older items 
     const scratch = arena.allocator();
     var replies: std.Io.Writer.Allocating = .init(scratch);
     try replies.writer.writeAll(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{" ++
-            "\"session\":{\"id\":\"w\",\"title\":\"Subagent\",\"status\":\"idle\"," ++
-            "\"last_seq\":140}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":140,\"snapshot\":{" ++
-            "\"snapshot_seq\":140,\"session\":{\"id\":\"w\",\"status\":\"idle\"," ++
-            "\"last_seq\":140},\"items\":[",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":140,\"snapshot\":{" ++
+            "\"snapshot_seq\":140,\"session\":{\"id\":\"w\",\"title\":\"Subagent\"," ++
+            "\"status\":\"idle\",\"last_seq\":140},\"items\":[",
     );
     try subagent_questions(&replies.writer, 100, 140);
     try replies.writer.writeAll(
         "],\"history_cursor\":\"100\"}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"items\":[",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"items\":[",
     );
     try subagent_questions(&replies.writer, 60, 100);
     try replies.writer.writeAll(
         "],\"next\":\"60\"}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{" ++
-            "\"session\":{\"id\":\"w2\",\"title\":\"W2\",\"status\":\"idle\",\"last_seq\":1}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
-            "\"snapshot_seq\":1,\"session\":{\"id\":\"w2\",\"status\":\"idle\",\"last_seq\":1}," ++
-            "\"items\":[]}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+            "\"snapshot_seq\":1,\"session\":{\"id\":\"w2\",\"title\":\"W2\"," ++
+            "\"status\":\"idle\",\"last_seq\":1},\"items\":[]}}}\n",
     );
     var writer = peer.writer(io, &.{});
     try writer.interface.writeAll(replies.written());
@@ -2850,6 +2847,7 @@ test "subagent timeline: the tab opens with the auto tail and loads older items 
     try app.subagents.update(.{ .session = "w2", .state = "done" });
     app.open_subagent(0);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try settle_async_kind(&app, &client, scratch, .{ .id = "project" }, .session_subscribe);
     try testing.expectEqualStrings("", app.composer.notice());
     try testing.expectEqual(40, app.subagent_timeline.row_count());
     try testing.expectEqualStrings("100", app.subagent_timeline.history_cursor().?);
@@ -2858,11 +2856,8 @@ test "subagent timeline: the tab opens with the auto tail and loads older items 
     var reader = peer.reader(io, &rbuf);
     const req1 = try reader.interface.takeDelimiterExclusive('\n');
     reader.interface.toss(1);
-    try testing.expect(std.mem.find(u8, req1, "\"method\":\"session/read\"") != null);
-    const req2 = try reader.interface.takeDelimiterExclusive('\n');
-    reader.interface.toss(1);
-    try testing.expect(std.mem.find(u8, req2, "\"method\":\"session/subscribe\"") != null);
-    try testing.expect(std.mem.find(u8, req2, "\"snapshot\":\"auto\"") != null);
+    try testing.expect(std.mem.find(u8, req1, "\"method\":\"session/subscribe\"") != null);
+    try testing.expect(std.mem.find(u8, req1, "\"snapshot\":\"auto\"") != null);
 
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -2897,12 +2892,11 @@ test "subagent timeline: the tab opens with the auto tail and loads older items 
     app.open_subagent(1);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try testing.expectEqualStrings("", app.composer.notice());
-    _ = try reader.interface.takeDelimiterExclusive('\n');
-    reader.interface.toss(1); // session/read w2
-    const req5 = try reader.interface.takeDelimiterExclusive('\n');
+    try settle_async_kind(&app, &client, scratch, .{ .id = "project" }, .session_subscribe);
+    const req3_sub = try reader.interface.takeDelimiterExclusive('\n');
     reader.interface.toss(1);
-    try testing.expect(std.mem.find(u8, req5, "\"method\":\"session/subscribe\"") != null);
-    try testing.expect(std.mem.find(u8, req5, "\"snapshot\":\"full\"") != null);
+    try testing.expect(std.mem.find(u8, req3_sub, "\"method\":\"session/subscribe\"") != null);
+    try testing.expect(std.mem.find(u8, req3_sub, "\"snapshot\":\"full\"") != null);
 }
 
 test "link: failed older-page fetch retries on a timer with bounded backoff and a cap" {
@@ -6046,7 +6040,7 @@ test "link: a late prompt past a fixed deadline does not hold the other replies"
     try testing.expectEqualStrings(link.HOST_SILENT, s.app.composer.notice());
 }
 
-test "link: a blocking open that times out keeps the subscribe of another session" {
+test "link: background subagent open stays non-blocking and keeps another session's subscribe" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const log_level = quiet_warnings();
@@ -6062,17 +6056,16 @@ test "link: a blocking open that times out keeps the subscribe of another sessio
         .{ .id = "s_y", .status = .idle },
     });
     try link.open_sidebar(&s.app, &s.client, arena, "s_y");
-    // A row of a subagent opens its parent session with a blocking subscribe.
+    // A row of a subagent opens its parent session non-blocking and preserves side.pending.
     s.app.side.pending = try subagent_tabs.RunId.from("run-a");
     s.app.intent = .{ .open = s.app.find_session("s_x") orelse return error.MissingSession };
     try link.perform(&s.app, &s.client, arena, .{ .root = "/repo" });
     try testing.expect(s.client.has_async_tag(.session_subscribe, "s_x"));
     try testing.expect(s.client.has_async_tag(.session_subscribe, "s_y"));
-    // The new subscribe is not late yet, and the user still waits for it.
-    s.client.config.timeout_ms = TIMEOUT_MS;
-    s.client.cancel_async_tag(.session_subscribe, "s_y");
-    s.client.cancel_async_tag(.session_subscribe, "s_x");
-    _ = try s.client.begin_subscribe(.{ .session = "s_x" });
+    try testing.expectEqualStrings("run-a", s.app.side.pending.?.get());
+    try testing.expectEqualStrings("", s.app.composer.notice());
+    // When the subscribe passes its deadline, the notice shows while the session is still opening.
+    try testing.io.sleep(.fromMilliseconds(40), .awake);
     _ = try link.drain_async(&s.app, &s.client, arena, .{ .root = "/repo" });
     try testing.expectEqualStrings(link.HOST_SILENT, s.app.composer.notice());
 }
@@ -6896,4 +6889,253 @@ test "link: queue retry error notice clears on empty status_line, queue shrink, 
     );
     _ = try link.apply(app, scratch, .{ .event = turn_ev });
     try testing.expectEqualStrings("", app.composer.notice());
+}
+test "link: background subagent click uses non-blocking open and opens subagent on snapshot without queue/list" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{
+        .name = "bg-subagent-open",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    client.served.insert(.@"session/subscribe");
+    client.served.insert(.@"session/unsubscribe");
+    client.served.insert(.@"session/read");
+    client.served.insert(.@"queue/list");
+    client.served.insert(.@"subagents/list");
+    client.served.insert(.@"session/items");
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s_cur", .status = .idle },
+        .{ .id = "s_bg", .status = .idle },
+        .{ .id = "s_bg2", .status = .idle },
+    });
+    try app.set_current("s_cur");
+
+    var rbuf: [4096]u8 = undefined;
+    var reader = peer.reader(io, &rbuf);
+    var writer = peer.writer(io, &.{});
+    const project: link.Project = .{ .root = "/repo" };
+
+    // Case 1: parent snapshot carries the subagent roster -> opens pending subagent non-blocking.
+    app.side.pending = try subagent_tabs.RunId.from("yw_sub1");
+    app.intent = .{ .open = app.find_session("s_bg") orelse return error.MissingSession };
+    // No reply is written yet: perform must return immediately without blocking.
+    try link.perform(&app, &client, arena, project);
+    try testing.expect(app.opening != null);
+    try testing.expectEqualStrings("s_bg", app.opening.?.text());
+    try testing.expect(app.side.pending != null);
+    try testing.expectEqualStrings("yw_sub1", app.side.pending.?.get());
+    try testing.expect(client.has_async_tag(.session_subscribe, "s_bg"));
+
+    const open_req = try reader.interface.takeDelimiterExclusive('\n');
+    reader.interface.toss(1);
+    try testing.expect(std.mem.find(u8, open_req, "\"method\":\"session/subscribe\"") != null);
+    try testing.expect(std.mem.find(u8, open_req, "\"session\":\"s_bg\"") != null);
+    try testing.expect(std.mem.find(u8, open_req, "\"queue/list\"") == null);
+
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":2,\"snapshot\":{" ++
+            "\"snapshot_seq\":2,\"session\":{\"id\":\"s_bg\",\"title\":\"Bg Parent\"," ++
+            "\"status\":\"idle\",\"last_seq\":2},\"items\":[]," ++
+            "\"subagents\":[{\"session\":\"yw_sub1\",\"state\":\"running\",\"name\":\"Worker 1\"}]}}}\n",
+    );
+    try settle_open_in(&app, &client, arena, project);
+    try testing.expectEqualStrings("s_bg", app.current().?);
+    try testing.expect(app.side.pending == null);
+    try testing.expectEqual(@as(?u32, 0), app.active_subagent_tab());
+    try testing.expectEqual(app_file.Intent.subagent_read, app.intent);
+
+    // Performing .subagent_read also returns immediately without blocking or sending session/read.
+    try link.perform(&app, &client, arena, project);
+    try testing.expect(client.has_async_tag(.session_subscribe, "yw_sub1"));
+
+    // Read all requests triggered by finish_open + .subagent_read: must not include queue/list
+    // or session/read for yw_sub1.
+    var sub_req_id: ?i64 = null;
+    for (0..4) |_| {
+        const line = try reader.interface.takeDelimiterExclusive('\n');
+        reader.interface.toss(1);
+        try testing.expect(std.mem.find(u8, line, "\"method\":\"queue/list\"") == null);
+        if (std.mem.find(u8, line, "\"yw_sub1\"") != null) {
+            try testing.expect(std.mem.find(u8, line, "\"method\":\"session/subscribe\"") != null);
+            const id_start = (std.mem.find(u8, line, "\"id\":") orelse return error.MissingId) + 5;
+            var id_end = id_start;
+            while (id_end < line.len and line[id_end] >= '0' and line[id_end] <= '9') id_end += 1;
+            sub_req_id = try std.fmt.parseInt(i64, line[id_start..id_end], 10);
+            break;
+        }
+    }
+    const sub_id = sub_req_id orelse return error.MissingSubagentSubscribe;
+
+    try writer.interface.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"last_seq\":1,\"snapshot\":{{" ++
+            "\"snapshot_seq\":1,\"session\":{{\"id\":\"yw_sub1\",\"title\":\"Worker 1\"," ++
+            "\"status\":\"running\",\"last_seq\":1}}," ++
+            "\"settings\":[{{\"key\":\"x-ymir/state\"," ++
+            "\"value\":{{\"display_title\":\"Audit locks\"}}}}]," ++
+            "\"items\":[{{\"id\":\"a_1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+            "\"data\":{{\"text\":\"Done\"}}}}]}}}}}}\n",
+        .{sub_id},
+    );
+    try settle_async_kind(&app, &client, arena, project, .session_subscribe);
+    try testing.expectEqual(@import("../pages/chat/subagents/subagent_tabs.zig").Load.ready, app.subagent_load.state);
+    try testing.expectEqual(@as(usize, 1), app.subagent_timeline.row_count());
+    try testing.expectEqualStrings("Audit locks", app.subagent_tab_label(0));
+
+    // Case 2: parent snapshot has empty subagents -> pending opens once async subagents/list arrives.
+    app.side.pending = try subagent_tabs.RunId.from("yw_sub2");
+    app.intent = .{ .open = app.find_session("s_bg2") orelse return error.MissingSession };
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqualStrings("yw_sub2", app.side.pending.?.get());
+
+    var bg2_req_id: ?i64 = null;
+    for (0..4) |_| {
+        const line = try reader.interface.takeDelimiterExclusive('\n');
+        reader.interface.toss(1);
+        if (std.mem.find(u8, line, "\"method\":\"session/subscribe\"") != null and
+            std.mem.find(u8, line, "\"session\":\"s_bg2\"") != null)
+        {
+            const id_start = (std.mem.find(u8, line, "\"id\":") orelse return error.MissingId) + 5;
+            var id_end = id_start;
+            while (id_end < line.len and line[id_end] >= '0' and line[id_end] <= '9') id_end += 1;
+            bg2_req_id = try std.fmt.parseInt(i64, line[id_start..id_end], 10);
+            break;
+        }
+    }
+    try writer.interface.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"last_seq\":1,\"snapshot\":{{" ++
+            "\"snapshot_seq\":1,\"session\":{{\"id\":\"s_bg2\",\"title\":\"Bg Parent 2\"," ++
+            "\"status\":\"idle\",\"last_seq\":1}},\"items\":[],\"subagents\":[]}}}}}}\n",
+        .{bg2_req_id.?},
+    );
+    try settle_open_in(&app, &client, arena, project);
+    try testing.expectEqualStrings("s_bg2", app.current().?);
+    try testing.expectEqualStrings("yw_sub2", app.side.pending.?.get());
+
+    // Next perform triggers finish_open -> async subagents/list.
+    try link.perform(&app, &client, arena, project);
+    try testing.expect(client.has_async(.subagents_list));
+
+    var list_req_id: ?i64 = null;
+    for (0..16) |_| {
+        const line = try reader.interface.takeDelimiterExclusive('\n');
+        reader.interface.toss(1);
+        if (std.mem.find(u8, line, "\"method\":\"subagents/list\"") != null) {
+            const id_start = (std.mem.find(u8, line, "\"id\":") orelse return error.MissingId) + 5;
+            var id_end = id_start;
+            while (id_end < line.len and line[id_end] >= '0' and line[id_end] <= '9') id_end += 1;
+            list_req_id = try std.fmt.parseInt(i64, line[id_start..id_end], 10);
+            break;
+        }
+    }
+    try writer.interface.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"subagents\":[" ++
+            "{{\"session\":\"yw_sub2\",\"state\":\"done\",\"name\":\"Worker 2\"}}]}}}}\n",
+        .{list_req_id.?},
+    );
+    try settle_async_kind(&app, &client, arena, project, .subagents_list);
+    try testing.expect(app.side.pending == null);
+    try testing.expectEqual(@as(?u32, 0), app.active_subagent_tab());
+    try testing.expectEqual(app_file.Intent.subagent_read, app.intent);
+}
+test "subagent run: switching away and back restores cache without flicker and resumes polling" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "subagent-run-cache-poll",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    const peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    var writer = peer.writer(testing.io, &.{});
+
+    // Initial subscribe reply for a run-folder subagent (no settings => polled = true).
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+            "\"snapshot_seq\":1,\"session\":{\"id\":\"yw_r\",\"status\":\"idle\",\"last_seq\":1}," ++
+            "\"items\":[{\"id\":\"u_1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"turn\":\"t1\",\"data\":{\"text\":\"Scan the tree.\"}}," ++
+            "{\"id\":\"r_1\",\"kind\":\"reasoning\",\"status\":\"running\",\"turn\":\"t1\"," ++
+            "\"data\":{\"text\":\"Plan the scan.\"}}]}}}\n",
+    );
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.subagents.update(.{ .session = "yw_r", .state = "running" });
+    app.open_subagent(0);
+    app.toggle_subagent_tab_pin(0);
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try settle_async_kind(&app, &client, scratch, .{ .id = "project" }, .session_subscribe);
+    try testing.expectEqual(@import("../pages/chat/subagents/subagent_tabs.zig").Load.ready, app.subagent_load.state);
+    try testing.expect(app.subagent_load.polled);
+    try testing.expectEqual(2, app.subagent_timeline.row_count());
+
+    // Switch away to main tab: caches the timeline and resets app.subagent_load (polled = false).
+    app.activate_subagent_tab(null);
+    try testing.expect(app.subagent_loaded() == null);
+    try testing.expect(!app.subagent_load.polled);
+
+    // Switch back to the pinned subagent tab: restores cached timeline as .ready with polled = false.
+    app.activate_subagent_tab(0);
+    try testing.expectEqual(@import("../pages/chat/subagents/subagent_tabs.zig").Load.ready, app.subagent_load.state);
+    try testing.expect(!app.subagent_load.polled);
+    try testing.expectEqual(2, app.subagent_timeline.row_count());
+    try testing.expectEqual(app_file.Intent.subagent_read, app.intent);
+
+    // Performing .subagent_read keeps cached timeline visible (.ready) and starts async subscribe.
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqual(@import("../pages/chat/subagents/subagent_tabs.zig").Load.ready, app.subagent_load.state);
+    try testing.expectEqual(2, app.subagent_timeline.row_count());
+    try testing.expect(client.has_async_tag(.session_subscribe, "yw_r"));
+
+    // Reply restores polled = true and refreshes timeline without freezing the tab.
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+            "\"snapshot_seq\":1,\"session\":{\"id\":\"yw_r\",\"status\":\"idle\",\"last_seq\":1}," ++
+            "\"items\":[{\"id\":\"u_1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"turn\":\"t1\",\"data\":{\"text\":\"Scan the tree.\"}}," ++
+            "{\"id\":\"r_1\",\"kind\":\"reasoning\",\"status\":\"running\",\"turn\":\"t1\"," ++
+            "\"data\":{\"text\":\"Plan the scan.\"}}]}}}\n",
+    );
+    try settle_async_kind(&app, &client, scratch, .{ .id = "project" }, .session_subscribe);
+    try testing.expectEqual(@import("../pages/chat/subagents/subagent_tabs.zig").Load.ready, app.subagent_load.state);
+    try testing.expect(app.subagent_load.polled);
+    try testing.expectEqual(2, app.subagent_timeline.row_count());
+
+    // Live polling resumes on the restored tab and receives new tool events.
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(100, 30));
+    defer t.deinit();
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"last_seq\":1}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"yw_r\",\"seq\":2," ++
+            "\"type\":\"item.started\",\"item\":\"c_1\",\"data\":{\"id\":\"c_1\"," ++
+            "\"kind\":\"tool_call\",\"status\":\"running\",\"turn\":\"t1\"," ++
+            "\"data\":{\"tool\":\"bash\",\"args\":{\"command\":\"ls\"}}}}}\n",
+    );
+    try poll_subagent(&t, ctx, &app, &client, scratch);
+    try testing.expectEqual(1, try drain_events(&app, &client, scratch));
+    try testing.expectEqual(3, app.subagent_timeline.row_count());
 }

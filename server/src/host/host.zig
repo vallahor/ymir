@@ -1525,6 +1525,24 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
                     session,
                     .session,
                 ),
+                .@"session/stats" => return session_read.serve_stats(
+                    h,
+                    ref,
+                    id,
+                    raw,
+                    h.runners[slot].project,
+                    session,
+                ),
+                .@"queue/list" => return session_read.serve_queue_list(
+                    h,
+                    ref,
+                    id,
+                    raw,
+                    h.runners[slot].project,
+                    session,
+                ),
+                .@"subagents/list" => return subagents.serve_list(h, ref, id, session),
+                .@"inbox/list" => return inbox.serve(h, ref, id, session),
                 else => {},
             };
         }
@@ -1550,12 +1568,12 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
             };
         } else if (launch != .failed and runners.runner_of(h, session) == null) {
             // No live runner: the project's list answers without a cold runner start.
-            if (session_project(h, session, params, known)) |project_index| {
-                switch (model_catalog.submit(h, ref, id, project_index)) {
-                    .taken => return,
-                    .busy => {},
-                }
-            }
+            const project_index = session_project(h, session, params, known) orelse
+                return reply_error(h, ref, id, .not_found, "no such session");
+            return switch (model_catalog.submit(h, ref, id, project_index)) {
+                .taken => {},
+                .busy => reply_overloaded(h, ref, id, "a model catalog read is in progress"),
+            };
         },
         .@"x-ymir/providers/list",
         .@"x-ymir/providers/key",
@@ -1590,6 +1608,24 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
                     session,
                     target.held,
                 );
+            }
+            if (runners.runner_of(h, session) == null) {
+                return reply_error(h, ref, id, .not_found, "no such session");
+            }
+        },
+        .@"session/stats" => {
+            if (idle_session_project(h, session, params, known, launch)) |target| {
+                const raw = if (members_module.find(list, "params")) |m| m.value else "{}";
+                return session_read.serve_stats(h, ref, id, raw, target.project, session);
+            }
+            if (runners.runner_of(h, session) == null) {
+                return reply_error(h, ref, id, .not_found, "no such session");
+            }
+        },
+        .@"queue/list" => {
+            if (idle_session_project(h, session, params, known, launch)) |target| {
+                const raw = if (members_module.find(list, "params")) |m| m.value else "{}";
+                return session_read.serve_queue_list(h, ref, id, raw, target.project, session);
             }
             if (runners.runner_of(h, session) == null) {
                 return reply_error(h, ref, id, .not_found, "no such session");

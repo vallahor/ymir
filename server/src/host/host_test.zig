@@ -514,13 +514,13 @@ fn handshake_and_exit(source: ExitSource) !void {
     try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
 
     // A runner method: the runner starts and gets the request under a host id.
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/stats\",\"params\":" ++
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"commands/list\",\"params\":" ++
         "{\"session\":\"s_1\"}}\n");
     _ = try stub.wait_runner_fd(testing.io);
     var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
     try testing.expect(runner.fd >= 0);
     defer host.fd_module.close(runner.fd);
-    const forwarded = try runner.expect("\"method\":\"session/stats\"");
+    const forwarded = try runner.expect("\"method\":\"commands/list\"");
     const id_start = (std.mem.find(u8, forwarded, "\"id\":") orelse return error.NoId) + 5;
     var id_end = id_start;
     while (id_end < forwarded.len and forwarded[id_end] >= '0' and
@@ -3673,13 +3673,13 @@ fn subagent_recovery(recorded: bool) !void {
         try expect_subagent_recovery(db, false);
         try testing.expectError(error.FileNotFound, cwd.access(io, roots_file, .{}));
 
-        try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/stats\"," ++
+        try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"commands/list\"," ++
             "\"params\":{\"session\":\"" ++ SESSION ++ "\"}}\n");
         _ = try stub.wait_runner_fd(testing.io);
         var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
         try testing.expect(runner.fd >= 0);
         defer host.fd_module.close(runner.fd);
-        _ = try runner.expect("\"method\":\"session/stats\"");
+        _ = try runner.expect("\"method\":\"commands/list\"");
         try expect_subagent_recovery(db, true);
     }
     const roots = try cwd.readFileAlloc(io, roots_file, arena, .limited(std.fs.max_path_bytes + 1));
@@ -4948,14 +4948,14 @@ test "host: session/read with root opens a session of a project the host did not
     try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
 
     // A runner-only method now starts the session's runner in the newly registered project.
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/stats\",\"params\":" ++
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"commands/list\",\"params\":" ++
         "{\"session\":\"s_1\"}}\n");
     _ = try stub.wait_runner_fd(testing.io);
     var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
     try testing.expect(runner.fd >= 0);
     defer host.fd_module.close(runner.fd);
     try testing.expectEqualStrings("s_1", stub.session[0..stub.session_len]);
-    const forwarded = try runner.expect("\"method\":\"session/stats\"");
+    const forwarded = try runner.expect("\"method\":\"commands/list\"");
     const id_start = (std.mem.find(u8, forwarded, "\"id\":") orelse return error.NoId) + 5;
     var id_end = id_start;
     while (id_end < forwarded.len and forwarded[id_end] >= '0' and
@@ -5048,13 +5048,13 @@ test "host subagents: subagent.updated is durable and replays via after_seq" {
     );
 
     // A runner method starts the root session's runner; its reply makes it live.
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/stats\",\"params\":" ++
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"commands/list\",\"params\":" ++
         "{\"session\":\"s_1\"}}\n");
     _ = try stub.wait_runner_fd(testing.io);
     var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
     try testing.expect(runner.fd >= 0);
     defer host.fd_module.close(runner.fd);
-    const forwarded = try runner.expect("\"method\":\"session/stats\"");
+    const forwarded = try runner.expect("\"method\":\"commands/list\"");
     const id_start = (std.mem.find(u8, forwarded, "\"id\":") orelse return error.NoId) + 5;
     var id_end = id_start;
     while (id_end < forwarded.len and forwarded[id_end] >= '0' and
@@ -5331,13 +5331,13 @@ test "host oracle: the app forks main's current capture by its seed file's path;
     try testing.expect(std.mem.find(u8, unsupported, "\"kind\":\"unsupported\"") != null);
 
     // Main's runner starts for a request.
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/stats\",\"params\":" ++
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"commands/list\",\"params\":" ++
         "{\"session\":\"s_1\"}}\n");
     _ = try stub.wait_runner_fd(testing.io);
     var main: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
     try testing.expect(main.fd >= 0);
     defer host.fd_module.close(main.fd);
-    const forwarded = try main.expect("\"method\":\"session/stats\"");
+    const forwarded = try main.expect("\"method\":\"commands/list\"");
     const id_start = (std.mem.find(u8, forwarded, "\"id\":") orelse return error.NoId) + 5;
     var id_end = id_start;
     while (id_end < forwarded.len and forwarded[id_end] >= '0' and
@@ -7754,10 +7754,10 @@ test "host: read methods reply while runner launches and forward once ready" {
     try c2.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
 
     // Start a runner launch for the existing persisted session (!creates_db).
-    try write_request(&c1, &line, 2, "session/stats", "{\"session\":\"s_launch\"}");
+    try write_request(&c1, &line, 2, "commands/list", "{\"session\":\"s_launch\"}");
     try starter.entered.waitTimeout(io, seconds(5));
 
-    // Stage A: runner state is `.launching` (!creates_db). All 3 reads must answer immediately.
+    // Stage A: runner state is `.launching` (!creates_db). All 5 reads must answer immediately.
     const r_read_a = try send_request(&c2, &line, 10, "session/read", "{\"session\":\"s_launch\"}");
     try testing.expect(std.mem.find(u8, r_read_a, "\"Launching chat\"") != null);
     try testing.expect(std.mem.find(u8, r_read_a, "\"anthropic/claude-opus-4-7\"") != null);
@@ -7771,7 +7771,17 @@ test "host: read methods reply while runner launches and forward once ready" {
         "{\"session\":\"s_launch\"}",
     );
     try testing.expect(std.mem.find(u8, r_items_a, "\"Persisted msg\"") != null);
-
+    const r_stats_a = try send_request(
+        &c2,
+        &line,
+        13,
+        "session/stats",
+        "{\"session\":\"s_launch\"}",
+    );
+    try testing.expect(std.mem.find(u8, r_stats_a, "\"tokens\":0") != null);
+    const r_queue_a = try send_request(&c2, &line, 14, "queue/list", "{\"session\":\"s_launch\"}");
+    const q_a = try codec.decode(protocol.QueueResult, arena, try result_of(r_queue_a), null);
+    try testing.expectEqual(@as(usize, 0), q_a.queue.len);
     // Release starter: runner transitions to `.live` with `ready == false` (no runner/ready).
     starter.release.set(io);
     var runner_fd: c.fd_t = host.FD_NONE;
@@ -7797,21 +7807,32 @@ test "host: read methods reply while runner launches and forward once ready" {
         "{\"session\":\"s_launch\"}",
     );
     try testing.expect(std.mem.find(u8, r_items_b, "\"Persisted msg\"") != null);
+    const r_stats_b = try send_request(
+        &c2,
+        &line,
+        24,
+        "session/stats",
+        "{\"session\":\"s_launch\"}",
+    );
+    try testing.expect(std.mem.find(u8, r_stats_b, "\"tokens\":0") != null);
+    const r_queue_b = try send_request(&c2, &line, 25, "queue/list", "{\"session\":\"s_launch\"}");
+    const q_b = try codec.decode(protocol.QueueResult, arena, try result_of(r_queue_b), null);
+    try testing.expectEqual(@as(usize, 0), q_b.queue.len);
 
     // Stage C: runner sends `runner/ready` -> becomes authoritative and receives forwarded reads.
     var runner: LineIn = .{ .fd = runner_fd };
     try runner.send("{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":" ++
         "{\"session\":\"s_launch\",\"last_seq\":1}}\n");
-    const stats_fwd = try runner.expect("\"method\":\"session/stats\"");
-    const stats_id_start = (std.mem.find(u8, stats_fwd, "\"id\":") orelse return error.NoId) + 5;
-    var stats_id_end = stats_id_start;
-    while (stats_id_end < stats_fwd.len and stats_fwd[stats_id_end] >= '0' and
-        stats_fwd[stats_id_end] <= '9') stats_id_end += 1;
+    const cmd_fwd = try runner.expect("\"method\":\"commands/list\"");
+    const cmd_id_start = (std.mem.find(u8, cmd_fwd, "\"id\":") orelse return error.NoId) + 5;
+    var cmd_id_end = cmd_id_start;
+    while (cmd_id_end < cmd_fwd.len and cmd_fwd[cmd_id_end] >= '0' and
+        cmd_fwd[cmd_id_end] <= '9') cmd_id_end += 1;
     var reply_buf: [256]u8 = undefined;
     try runner.send(try std.mem.print(
         &reply_buf,
         "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"live\":true}}}}\n",
-        .{stats_fwd[stats_id_start..stats_id_end]},
+        .{cmd_fwd[cmd_id_start..cmd_id_end]},
     ));
     _ = try c1.expect("\"id\":2,");
 
@@ -7820,11 +7841,14 @@ test "host: read methods reply while runner launches and forward once ready" {
         "\"s_launch\",\"input\":{\"text\":\"go\"},\"before\":\"i0\"}");
     try testing.expect(std.mem.find(u8, refused_before, "older than the host") != null);
 
-    // Live ready runner now receives forwarded session/read, settings/read, and session/items.
+    // Live ready runner now receives forwarded session/read, settings/read, session/items,
+    // session/stats, and queue/list.
     const methods_to_check = [_]struct { id: u32, name: []const u8, marker: []const u8 }{
         .{ .id = 30, .name = "session/read", .marker = "from_live_read" },
         .{ .id = 31, .name = "settings/read", .marker = "from_live_settings" },
         .{ .id = 32, .name = "session/items", .marker = "from_live_items" },
+        .{ .id = 33, .name = "session/stats", .marker = "from_live_stats" },
+        .{ .id = 34, .name = "queue/list", .marker = "from_live_queue" },
     };
     for (methods_to_check) |m| {
         try write_request(&c2, &line, m.id, m.name, "{\"session\":\"s_launch\"}");
@@ -9189,4 +9213,128 @@ fn expect_held(client: *LineIn, session: []const u8, count: u32) !void {
     const data = try std.mem.print(&data_buffer, "\"data\":{{\"count\":{d}}}", .{count});
     try testing.expect(std.mem.find(u8, text, data) != null);
     try testing.expectEqual(null, std.mem.find(u8, text, "\"seq\""));
+}
+test "host: held_outside session answers subscribe, read, stats, and queue/list without spawning a runner" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base = try safe_root.create_host_root(gpa, io);
+    defer gpa.free(base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err|
+        std.log.warn("held_outside read test cleanup: {t}", .{err});
+
+    const root = try paths.join(arena, .native, &.{ base, "p" });
+    const listen_dir = try paths.join(arena, .native, &.{ base, "l" });
+    try std.Io.Dir.cwd().createDirPath(io, root);
+    try std.Io.Dir.cwd().createDirPath(io, listen_dir);
+
+    const db_path = try session_module.db_path(arena, root, "s_ext");
+    {
+        var writer = try session_module.Writer.open(gpa, io, db_path, "s_ext", 1_700_000_000_000);
+        defer writer.close();
+        try writer.db.exec("UPDATE meta SET title = 'Held Elsewhere' WHERE k = 0");
+        try append_test_item(&writer, "s_ext", 1_700_000_001_000, 1, "m1", "Saved message");
+        try writer.db.exec(
+            "INSERT INTO queue (pos, mode, author, text, images, at) VALUES " ++
+                "(1, 'steer', json_object('item', 'q_1', 'author', json_object('id', 'u', " ++
+                "'name', 'User', 'via', 'local')), 'Follow up', '[]', 1700000002000)",
+        );
+    }
+
+    // Hold an external writer flock on s_ext (simulating another process owning the session).
+    var ext_lock = try session_module.lock.WriterLock.acquire(gpa, io, db_path);
+    defer ext_lock.release();
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = "p", .root = root }},
+        .starter = .{ .context = &stub, .vtable = &.{ .start = StubStarter.start } },
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+    }
+    try ready.wait(io);
+
+    const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var line: [4096]u8 = undefined;
+    _ = try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    const sub_reply = try send_request(&client, &line, 2, "session/subscribe", "{\"session\":\"s_ext\"}");
+    try testing.expect(std.mem.find(u8, sub_reply, "\"Held Elsewhere\"") != null);
+    try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
+
+    const read_raw = try result_of(try send_request(
+        &client,
+        &line,
+        3,
+        "session/read",
+        "{\"session\":\"s_ext\"}",
+    ));
+    const read_res = try codec.decode(protocol.SessionReadResult, arena, read_raw, null);
+    try testing.expect(read_res.session.held);
+    try testing.expect(read_res.session.held_outside);
+    try testing.expectEqual(protocol.SessionLockState.held_outside, read_res.session.lock.?);
+    try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
+
+    const stats_raw = try result_of(try send_request(
+        &client,
+        &line,
+        4,
+        "session/stats",
+        "{\"session\":\"s_ext\"}",
+    ));
+    const stats_res = try codec.decode(protocol.SessionStats, arena, stats_raw, null);
+    try testing.expectEqual(@as(i64, 0), stats_res.tokens);
+    try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
+
+    const queue_raw = try result_of(try send_request(
+        &client,
+        &line,
+        5,
+        "queue/list",
+        "{\"session\":\"s_ext\"}",
+    ));
+    const queue_res = try codec.decode(protocol.QueueResult, arena, queue_raw, null);
+    try testing.expectEqual(@as(usize, 1), queue_res.queue.len);
+    try testing.expectEqualStrings("q_1", queue_res.queue[0].id);
+    try testing.expectEqualStrings("Follow up", queue_res.queue[0].text);
+    try testing.expectEqual(protocol.TurnMode.steer, queue_res.queue[0].mode);
+    try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
+
+    // Unknown sessions also answer not_found without spawning any runner.
+    const missing_stats = try send_request(
+        &client,
+        &line,
+        6,
+        "session/stats",
+        "{\"session\":\"s_missing\"}",
+    );
+    try testing.expect(std.mem.find(u8, missing_stats, "no such session") != null);
+    const missing_queue = try send_request(
+        &client,
+        &line,
+        7,
+        "queue/list",
+        "{\"session\":\"s_missing\"}",
+    );
+    try testing.expect(std.mem.find(u8, missing_queue, "no such session") != null);
+    try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
 }
