@@ -1117,11 +1117,6 @@ test "workflows studio v2: graph_canvas propagates OutOfMemory fail-closed" {
     _ = gdata.push_node(.{ .id = "root", .title = "root.zon", .kind = .defaults });
     var cam: graph_canvas.Camera = .{};
 
-    var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
-    const orig_gpa = ctx.canvas.gpa;
-    ctx.canvas.gpa = failing.allocator();
-    defer ctx.canvas.gpa = orig_gpa;
-
     const Harness = struct {
         gdata: *graph_canvas.GraphData,
         cam: *graph_canvas.Camera,
@@ -1130,7 +1125,35 @@ test "workflows studio v2: graph_canvas propagates OutOfMemory fail-closed" {
         }
     };
     var h: Harness = .{ .gdata = &gdata, .cam = &cam };
-    try testing.expectError(error.OutOfMemory, t.settle(ctx, &h));
+
+    // 1. OOM inside canvas_begin propagates fail-closed with clean canvas state.
+    {
+        var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+        const orig_gpa = ctx.canvas.gpa;
+        ctx.canvas.gpa = failing.allocator();
+        defer ctx.canvas.gpa = orig_gpa;
+        try testing.expectError(error.OutOfMemory, t.settle(ctx, &h));
+        try testing.expect(ctx.canvas.active == null);
+    }
+
+    // 2. Settle one real frame so canvas.rect() is non-null and recordings has capacity,
+    //    then free ops and trigger OOM inside paint_scene: defer Canvas.canvas_end must clean up.
+    _ = try t.settle(ctx, &h);
+    ctx.canvas.ops.clearAndFree(ctx.canvas.gpa);
+    ctx.refresh(@src());
+    {
+        var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+        const orig_gpa = ctx.canvas.gpa;
+        ctx.canvas.gpa = failing.allocator();
+        defer ctx.canvas.gpa = orig_gpa;
+        try testing.expectError(error.OutOfMemory, t.settle(ctx, &h));
+        try testing.expect(ctx.canvas.active == null);
+    }
+
+    // 3. Subsequent frame with real allocator succeeds without active-canvas assert failure.
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, &h);
+    try testing.expect(ctx.canvas.active == null);
 }
 
 test "workflows studio v2: Edit .zon in Builder resolves pending open after catalog reply" {

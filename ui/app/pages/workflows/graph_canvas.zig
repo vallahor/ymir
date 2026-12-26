@@ -367,38 +367,40 @@ pub fn draw(
         .overflow_hidden());
     defer stage.end(ctx);
 
-    // Canvas drawing surface
-    const canvas = titan.canvas_begin(ctx, @src(), .{
-        .tag = "wf_graph_canvas",
-        .label = "Workflow graph canvas",
-        .width = .grow,
-        .height = .grow,
-    }) catch |err| switch (err) {
-        error.CanvasFull, error.InvalidGeometry => return action,
-        else => |e| return e,
-    };
-
-    if (canvas.rect()) |area| {
-        if (cam.needs_fit and area.width >= 60 and area.height >= 60) {
-            fit_to_view(cam, data, area);
-        }
-
-        const evt_action = handle_canvas_events(ctx, canvas.id, area, data, cam, opts);
-        if (evt_action != .none) action = evt_action;
-
-        paint_scene(canvas, area, data, cam, tokens, is_light) catch |err| switch (err) {
-            error.CanvasFull, error.InvalidGeometry => {},
+    var hud_w: f32 = 800;
+    {
+        // Canvas drawing surface
+        const canvas = titan.canvas_begin(ctx, @src(), .{
+            .tag = "wf_graph_canvas",
+            .label = "Workflow graph canvas",
+            .width = .grow,
+            .height = .grow,
+        }) catch |err| switch (err) {
+            error.CanvasFull, error.InvalidGeometry => return action,
             else => |e| return e,
         };
+        defer Canvas.canvas_end(ctx);
+
+        if (canvas.rect()) |area| {
+            hud_w = area.width;
+            if (cam.needs_fit and area.width >= 60 and area.height >= 60) {
+                fit_to_view(cam, data, area);
+            }
+
+            const evt_action = handle_canvas_events(ctx, canvas.id, area, data, cam, opts);
+            if (evt_action != .none) action = evt_action;
+
+            paint_scene(canvas, area, data, cam, tokens, is_light) catch |err| switch (err) {
+                error.CanvasFull, error.InvalidGeometry => {},
+                else => |e| return e,
+            };
+        }
     }
-    Canvas.canvas_end(ctx);
 
     if (opts.show_hud) {
-        const hud_w = if (canvas.rect()) |a| a.width else 800;
         const hud_action = try draw_bottom_hud(ctx, data, cam, opts, tokens, hud_w);
         if (hud_action != .none) action = hud_action;
     }
-
     return action;
 }
 
