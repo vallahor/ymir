@@ -1070,21 +1070,21 @@ fn format_run_stats(
 ) []const u8 {
     var out = std.ArrayList(u8).initBuffer(buf);
     if (elapsed.len > 0) {
-        out.appendSliceBounded("Elapsed ") catch {};
-        out.appendSliceBounded(elapsed) catch {};
+        out.appendSliceBounded("Elapsed ") catch return out.items;
+        out.appendSliceBounded(elapsed) catch return out.items;
     }
     if (cost > 0.0005) {
         var cb: [24]u8 = undefined;
         const cs = std.mem.print(&cb, "${d:.2}", .{cost}) catch "";
-        if (out.items.len > 0) out.appendSliceBounded(" · ") catch {};
-        out.appendSliceBounded("Spend ") catch {};
-        out.appendSliceBounded(cs) catch {};
+        if (out.items.len > 0) out.appendSliceBounded(" · ") catch return out.items;
+        out.appendSliceBounded("Spend ") catch return out.items;
+        out.appendSliceBounded(cs) catch return out.items;
     }
     if (any_diff) {
         var db: [32]u8 = undefined;
         const ds = std.mem.print(&db, "+{d} -{d}", .{ add, del }) catch "";
-        if (out.items.len > 0) out.appendSliceBounded(" · ") catch {};
-        out.appendSliceBounded(ds) catch {};
+        if (out.items.len > 0) out.appendSliceBounded(" · ") catch return out.items;
+        out.appendSliceBounded(ds) catch return out.items;
     }
     return out.items;
 }

@@ -8,7 +8,7 @@ Each line is `qualified.name | kind | file:line | signature | first doc line`. M
 public container, and of the struct that a public type function returns, follow their
 parent. Search a name with `grep -n` and open the file at the line.
 
-3803 entries.
+3804 entries.
 
 ## levi (506)
 
@@ -521,7 +521,7 @@ levi.style.DecodedStyle | struct | ui/ymui/levi/style.zig:1613 | const DecodedSt
 levi.style.unpack | fn | ui/ymui/levi/style.zig:1696 | inline fn unpack(hot: HotStyle, cold: ?*const BoxCold, ov: ?*const OverflowSizes) DecodedStyle
 ```
 
-## titan (3297)
+## titan (3298)
 
 ```text
 titan.base.dismiss.DismissReason | enum | ui/ymui/titan/base/dismiss.zig:5 | const DismissReason = enum(u8) { none, escape, outside_press, focus_loss }
@@ -1271,7 +1271,7 @@ titan.content.fx2_output.Parsed.has_structure | fn | ui/ymui/titan/content/fx2_o
 titan.content.fx2_output.Parsed.is_ok | fn | ui/ymui/titan/content/fx2_output.zig:66 | fn is_ok(self: *const Parsed) ?bool
 titan.content.fx2_output.parse | fn | ui/ymui/titan/content/fx2_output.zig:155 | fn parse(raw: []const u8) Parsed | Parses Ymir fx2 / TOON output into zero-allocation structured KV pills, tables, and
 titan.content.fx2_output.measure_height | fn | ui/ymui/titan/content/fx2_output.zig:292 | fn measure_height(ctx: *const Context, width: f32, parsed: *const Parsed, row_height: f32) f32 | Computes the exact pixel height drawn by `draw()` for `parsed` at `width` and `row_height`,
-titan.content.fx2_output.draw | fn | ui/ymui/titan/content/fx2_output.zig:369 | fn draw(ctx: *Context, width: f32, parsed: *const Parsed, row_height: f32) Error!void | Renders structured fx2 output inside a Codemode card output body.
+titan.content.fx2_output.draw | fn | ui/ymui/titan/content/fx2_output.zig:374 | fn draw(ctx: *Context, width: f32, parsed: *const Parsed, row_height: f32) Error!void | Renders structured fx2 output inside a Codemode card output body.
 titan.content.kit_badge.Options | struct | ui/ymui/titan/content/kit_badge.zig:23 | const Options = struct { key, tag, tone, disabled }
 titan.content.kit_badge.new | fn | ui/ymui/titan/content/kit_badge.zig:31 | fn new(text: []const u8, tone: Tone) Element
 titan.content.kit_badge.draw | fn | ui/ymui/titan/content/kit_badge.zig:50 | fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!void | The badge in begin/end code.
@@ -1502,31 +1502,32 @@ titan.content.rope.check | fn | ui/ymui/titan/content/rope.zig:388 | fn check(ro
 titan.content.script_card.Scope | struct | ui/ymui/titan/content/script_card.zig:20 | const Scope = struct { tree }
 titan.content.script_card.Scope.end | fn | ui/ymui/titan/content/script_card.zig:23 | fn end(self: Scope, ctx: *Context) void
 titan.content.script_card.ValueTone | enum | ui/ymui/titan/content/script_card.zig:28 | const ValueTone = enum { plain, ok, err, warn, number, link }
-titan.content.script_card.begin_header | fn | ui/ymui/titan/content/script_card.zig:39 | fn begin_header(ctx: *Context, comptime src: std.builtin.SourceLocation, failure: bool, has_body: bool) Error!Scope | Opens the Workbench v2 `.cm-hdr` bar (`surface_2` fill, `border` / `danger` frame,
-titan.content.script_card.begin_code_body | fn | ui/ymui/titan/content/script_card.zig:65 | fn begin_code_body(ctx: *Context, id: Id, width: f32, failure: bool, is_last: bool) Error!Scope | Opens the flush `.cm-code` body directly under `.cm-hdr` with continuous left/right borders
-titan.content.script_card.begin_section_bar | fn | ui/ymui/titan/content/script_card.zig:88 | fn begin_section_bar(ctx: *Context, comptime src: std.builtin.SourceLocation, failure: bool, is_last: bool) Error!Scope | Opens a full-width `.cm-sec-hdr` / `.cm-sec-hdr-bar` section divider bar inside `.cm-card`
-titan.content.script_card.begin_output_body | fn | ui/ymui/titan/content/script_card.zig:108 | fn begin_output_body(ctx: *Context, id: Id, width: f32, failure: bool, is_last: bool) Error!Scope | Opens the flush `.cm-output` / structured output area inside `.cm-card`.
-titan.content.script_card.begin_inline_diff | fn | ui/ymui/titan/content/script_card.zig:130 | fn begin_inline_diff(ctx: *Context, id: Id, width: f32) Error!Scope | Opens a nested rounded `.cm-inline-diff` preview card inside `Executed calls`.
-titan.content.script_card.begin_trace_box | fn | ui/ymui/titan/content/script_card.zig:143 | fn begin_trace_box(ctx: *Context, id: Id, width: f32) Error!Scope | Opens the inner `.cm-out-trace` dark card for `trace[] / net / verified` receipts.
-titan.content.script_card.draw_kv_pill | fn | ui/ymui/titan/content/script_card.zig:156 | fn draw_kv_pill(ctx: *Context, idx: usize, key_text: []const u8, val_text: []const u8, tone: ValueTone) Error!void | Draws a single scalar KV pill (`[ok ✓ true]`, `[edits 1]`, `[check_ms 115]`).
-titan.content.script_card.draw_trace_badge | fn | ui/ymui/titan/content/script_card.zig:186 | fn draw_trace_badge(ctx: *Context, ok: bool, label: []const u8) Error!void | Draws a semantic outcome pill (`[✓ ok]` green or `[✕ err]` red) inside the trace card.
-titan.content.script_card.ModeClick | struct | ui/ymui/titan/content/script_card.zig:202 | const ModeClick = struct { structured, raw }
-titan.content.script_card.draw_mode_switch | fn | ui/ymui/titan/content/script_card.zig:208 | fn draw_mode_switch(ctx: *Context, id_structured: Id, id_raw: Id, is_raw: bool) Error!ModeClick | Draws the `[Structured | Raw fx2]` segmented pill switch in the Codemode Output header bar.
-titan.content.script_card.draw_lang_badge | fn | ui/ymui/titan/content/script_card.zig:252 | fn draw_lang_badge(ctx: *Context, lang: []const u8) Error!void | Draws a compact language badge (`zig`, `lua`, `zon`) inside inline diff and code headers.
-titan.content.script_card.BulkBarAction | enum | ui/ymui/titan/content/script_card.zig:265 | const BulkBarAction = enum(u8) { none, toggle_all, open_dock }
-titan.content.script_card.BulkFileAction | enum | ui/ymui/titan/content/script_card.zig:271 | const BulkFileAction = enum(u8) { none, toggle, open_file }
-titan.content.script_card.LuaToken | enum | ui/ymui/titan/content/script_card.zig:278 | const LuaToken = enum(u8) { plain, keyword, function, type_name, macro, string, number, property, comment } | Exact Targino Lua syntax token roles (HTML 1933-2030 / `ui/ymui/themes.zig:1150-1187`).
-titan.content.script_card.lua_token_rgba | fn | ui/ymui/titan/content/script_card.zig:291 | fn lua_token_rgba(theme: *const command.Theme, token: LuaToken) command.Rgba | Returns the exact Targino Dark / Light RGBA color for a Lua syntax token (HTML 1933-2030).
-titan.content.script_card.lua_token_for_role | fn | ui/ymui/titan/content/script_card.zig:307 | fn lua_token_for_role(role: command.CodeRole) LuaToken | Maps a tree-sitter `CodeRole` to a Workbench v2 `LuaToken` role.
-titan.content.script_card.bulk_bar_height | fn | ui/ymui/titan/content/script_card.zig:324 | fn bulk_bar_height(ctx: *const Context) f32 | Fixed height of `.cm-bulk-bar` for zero-drift timeline virtualization.
-titan.content.script_card.bulk_file_header_height | fn | ui/ymui/titan/content/script_card.zig:330 | fn bulk_file_header_height(ctx: *const Context) f32 | Fixed height of one `.cm-bulk-file-hdr` row for zero-drift timeline virtualization.
-titan.content.script_card.begin_bulk_diffs | fn | ui/ymui/titan/content/script_card.zig:336 | fn begin_bulk_diffs(ctx: *Context, id: Id, width: f32) Error!Scope | Opens the `.cm-bulk-diffs` container for multi-file edit/refactor calls (`HTML 14988-15036`).
-titan.content.script_card.draw_bulk_bar | fn | ui/ymui/titan/content/script_card.zig:349 | fn draw_bulk_bar(ctx: *Context, comptime src: std.lang.SourceLocation, file_count: u32, total_add: u32, total_del: u32, all_open: bool) Error!BulkBarAction | Draws the `.cm-bulk-bar` header (`N files modified · +add -del`, expand, open diff).
-titan.content.script_card.draw_bulk_file_header | fn | ui/ymui/titan/content/script_card.zig:439 | fn draw_bulk_file_header(ctx: *Context, comptime src: std.lang.SourceLocation, index: usize, path: []const u8, lang: []const u8, add: u32, del: u32, hunks: u... | Draws one collapsible file header row inside `.cm-bulk-diffs` (`HTML 15007-15032`).
-titan.content.script_card.selection_bar | fn | ui/ymui/titan/content/script_card.zig:532 | fn selection_bar(rgba: command.Rgba) elements.Element | Reusable 3px left selection bar (`diff_sel_bar`) for inline diff selected rows.
-titan.content.script_card.FloatingCardOptions | struct | ui/ymui/titan/content/script_card.zig:536 | const FloatingCardOptions = struct { tag, x, y, width, row, modal }
-titan.content.script_card.begin_floating_card | fn | ui/ymui/titan/content/script_card.zig:547 | fn begin_floating_card(ctx: *Context, src: std.lang.SourceLocation, options: FloatingCardOptions) Error!void | Opens a floating anchored Workbench v2 overlay card (selection pill or comment modal)
-titan.content.script_card.end_floating_card | fn | ui/ymui/titan/content/script_card.zig:572 | fn end_floating_card(ctx: *Context) void
+titan.content.script_card.begin_header | fn | ui/ymui/titan/content/script_card.zig:43 | fn begin_header(ctx: *Context, comptime src: std.builtin.SourceLocation, failure: bool, has_body: bool) Error!Scope | Opens the Workbench v2 `.cm-hdr` bar (`surface_2` fill, `border` / muted error frame,
+titan.content.script_card.begin_code_body | fn | ui/ymui/titan/content/script_card.zig:68 | fn begin_code_body(ctx: *Context, id: Id, width: f32, failure: bool, is_last: bool) Error!Scope | Opens the flush `.cm-code` body directly under `.cm-hdr` with continuous left/right borders
+titan.content.script_card.begin_section_bar | fn | ui/ymui/titan/content/script_card.zig:91 | fn begin_section_bar(ctx: *Context, comptime src: std.builtin.SourceLocation, failure: bool, is_last: bool) Error!Scope | Opens a full-width `.cm-sec-hdr` / `.cm-sec-hdr-bar` section divider bar inside `.cm-card`
+titan.content.script_card.begin_output_body | fn | ui/ymui/titan/content/script_card.zig:111 | fn begin_output_body(ctx: *Context, id: Id, width: f32, failure: bool, is_last: bool) Error!Scope | Opens the flush `.cm-output` / structured output area inside `.cm-card`.
+titan.content.script_card.begin_inline_diff | fn | ui/ymui/titan/content/script_card.zig:133 | fn begin_inline_diff(ctx: *Context, id: Id, width: f32) Error!Scope | Opens a nested rounded `.cm-inline-diff` preview card inside `Executed calls`.
+titan.content.script_card.begin_trace_box | fn | ui/ymui/titan/content/script_card.zig:146 | fn begin_trace_box(ctx: *Context, id: Id, width: f32) Error!Scope | Opens the inner `.cm-out-trace` dark card for `trace[] / net / verified` receipts.
+titan.content.script_card.kv_pill_extra | fn | ui/ymui/titan/content/script_card.zig:159 | fn kv_pill_extra(ctx: *const Context) f32 | Horizontal padding and internal key-value gap of `draw_kv_pill` for zero-drift wrap math.
+titan.content.script_card.draw_kv_pill | fn | ui/ymui/titan/content/script_card.zig:164 | fn draw_kv_pill(ctx: *Context, idx: usize, key_text: []const u8, val_text: []const u8, tone: ValueTone) Error!void | Draws a single scalar KV pill (`[ok ✓ true]`, `[edits 1]`, `[check_ms 115]`).
+titan.content.script_card.draw_trace_badge | fn | ui/ymui/titan/content/script_card.zig:196 | fn draw_trace_badge(ctx: *Context, ok: bool, label: []const u8) Error!void | Draws a semantic outcome pill (`[✓ ok]` green or `[✕ err]` red) inside the trace card.
+titan.content.script_card.ModeClick | struct | ui/ymui/titan/content/script_card.zig:213 | const ModeClick = struct { structured, raw }
+titan.content.script_card.draw_mode_switch | fn | ui/ymui/titan/content/script_card.zig:219 | fn draw_mode_switch(ctx: *Context, id_structured: Id, id_raw: Id, is_raw: bool) Error!ModeClick | Draws the `[Structured | Raw fx2]` segmented pill switch in the Codemode Output header bar.
+titan.content.script_card.draw_lang_badge | fn | ui/ymui/titan/content/script_card.zig:263 | fn draw_lang_badge(ctx: *Context, lang: []const u8) Error!void | Draws a compact language badge (`zig`, `lua`, `zon`) inside inline diff and code headers.
+titan.content.script_card.BulkBarAction | enum | ui/ymui/titan/content/script_card.zig:276 | const BulkBarAction = enum(u8) { none, toggle_all, open_dock }
+titan.content.script_card.BulkFileAction | enum | ui/ymui/titan/content/script_card.zig:282 | const BulkFileAction = enum(u8) { none, toggle, open_file }
+titan.content.script_card.LuaToken | enum | ui/ymui/titan/content/script_card.zig:289 | const LuaToken = enum(u8) { plain, keyword, function, type_name, macro, string, number, property, comment } | Exact Targino Lua syntax token roles (HTML 1933-2030 / `ui/ymui/themes.zig:1150-1187`).
+titan.content.script_card.lua_token_rgba | fn | ui/ymui/titan/content/script_card.zig:302 | fn lua_token_rgba(theme: *const command.Theme, token: LuaToken) command.Rgba | Returns the exact Targino Dark / Light RGBA color for a Lua syntax token (HTML 1933-2030).
+titan.content.script_card.lua_token_for_role | fn | ui/ymui/titan/content/script_card.zig:318 | fn lua_token_for_role(role: command.CodeRole) LuaToken | Maps a tree-sitter `CodeRole` to a Workbench v2 `LuaToken` role.
+titan.content.script_card.bulk_bar_height | fn | ui/ymui/titan/content/script_card.zig:335 | fn bulk_bar_height(ctx: *const Context) f32 | Fixed height of `.cm-bulk-bar` for zero-drift timeline virtualization.
+titan.content.script_card.bulk_file_header_height | fn | ui/ymui/titan/content/script_card.zig:341 | fn bulk_file_header_height(ctx: *const Context) f32 | Fixed height of one `.cm-bulk-file-hdr` row for zero-drift timeline virtualization.
+titan.content.script_card.begin_bulk_diffs | fn | ui/ymui/titan/content/script_card.zig:347 | fn begin_bulk_diffs(ctx: *Context, id: Id, width: f32) Error!Scope | Opens the `.cm-bulk-diffs` container for multi-file edit/refactor calls (`HTML 14988-15036`).
+titan.content.script_card.draw_bulk_bar | fn | ui/ymui/titan/content/script_card.zig:360 | fn draw_bulk_bar(ctx: *Context, comptime src: std.lang.SourceLocation, file_count: u32, total_add: u32, total_del: u32, all_open: bool) Error!BulkBarAction | Draws the `.cm-bulk-bar` header (`N files modified · +add -del`, expand, open diff).
+titan.content.script_card.draw_bulk_file_header | fn | ui/ymui/titan/content/script_card.zig:450 | fn draw_bulk_file_header(ctx: *Context, comptime src: std.lang.SourceLocation, index: usize, path: []const u8, lang: []const u8, add: u32, del: u32, hunks: u... | Draws one collapsible file header row inside `.cm-bulk-diffs` (`HTML 15007-15032`).
+titan.content.script_card.selection_bar | fn | ui/ymui/titan/content/script_card.zig:543 | fn selection_bar(rgba: command.Rgba) elements.Element | Reusable 3px left selection bar (`diff_sel_bar`) for inline diff selected rows.
+titan.content.script_card.FloatingCardOptions | struct | ui/ymui/titan/content/script_card.zig:547 | const FloatingCardOptions = struct { tag, x, y, width, row, modal }
+titan.content.script_card.begin_floating_card | fn | ui/ymui/titan/content/script_card.zig:558 | fn begin_floating_card(ctx: *Context, src: std.lang.SourceLocation, options: FloatingCardOptions) Error!void | Opens a floating anchored Workbench v2 overlay card (selection pill or comment modal)
+titan.content.script_card.end_floating_card | fn | ui/ymui/titan/content/script_card.zig:583 | fn end_floating_card(ctx: *Context) void
 titan.content.shimmer.Motion | struct | ui/ymui/titan/content/shimmer.zig:15 | const Motion = struct { enabled, period_ms, band_lines, direction }
 titan.content.shimmer.Direction | enum | ui/ymui/titan/content/shimmer.zig:23 | const Direction = enum(u8) { right, left }
 titan.content.shimmer.TextOptions | struct | ui/ymui/titan/content/shimmer.zig:25 | const TextOptions = struct { label, motion }

@@ -600,7 +600,7 @@ pub fn close_draft(studio: *Studio) void {
     studio.pending_open = .{};
 
     if (builder.source.bytes.len > 0) {
-        builder.source.set("") catch {};
+        builder.source.set("") catch unreachable;
         builder.source.caret_to = 0;
     }
     builder.name = .{};
