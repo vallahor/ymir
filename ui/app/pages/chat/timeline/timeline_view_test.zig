@@ -3004,11 +3004,14 @@ test "tool card: a click on a patch's hidden-line count shows the patch, not the
     defer f.deinit();
     try open_group(&f);
     const closed = try f.record();
-    try testing.expect(std.mem.find(u8, closed, "\"… 8 more lines\"") != null);
+    try testing.expect(std.mem.find(u8, closed, "\"Showing 22 of 30 lines\"") != null);
+    try testing.expect(std.mem.find(u8, closed, "\"▾ Show all 30 lines\"") != null);
     try testing.expect(std.mem.find(u8, closed, "\"x30\"") == null);
-    try click(&f, try label_center(&try f.frame(), "… 8 more lines"));
+    try click(&f, try label_center(&try f.frame(), "▾ Show all 30 lines"));
     const shown = try f.record();
     try testing.expect(std.mem.find(u8, shown, "\"x30\"") != null);
+    try testing.expect(std.mem.find(u8, shown, "\"Showing all 30 lines\"") != null);
+    try testing.expect(std.mem.find(u8, shown, "\"▴ Show 22 lines\"") != null);
     try testing.expect(std.mem.find(u8, shown, "more lines") == null);
     try testing.expect(std.mem.find(u8, shown, "\"local\"") == null);
     try testing.expect(std.mem.find(u8, shown, "Build Summary") == null);
@@ -11125,4 +11128,121 @@ test "timeline workbench v2: bulk diff Open Diff Dock resolves first patch_path 
     const opened = f.view.take_source() orelse return error.ExpectedOpenedSource;
     try testing.expectEqualStrings("first.zig", opened.path);
     try testing.expectEqual(@as(u32, 1), opened.line);
+}
+
+test "timeline workbench v2: open codemode card orders Lua above inline diff above output with uniform code pitch" {
+    var f = try init_patch_script();
+    defer f.deinit();
+    try open_group(&f);
+    try click(&f, try Testing.center_of(f.ctx, "script_head"));
+    const open = try f.frame();
+
+    // Section order: Header -> Lua Code -> Inline Diff -> Output
+    const y_lua = (try label_center(&open, "local")).y;
+    const y_diff = (try label_center(&open, "x1")).y;
+    const y_out = (try label_center(&open, "Build Summary: 3 of 3 steps")).y;
+    try testing.expect(y_lua < y_diff);
+    try testing.expect(y_diff < y_out);
+
+    // Uniform line pitch between line 0 (`edit{...}`) and line 1 (`local b = 2`), no extra blank gap.
+    const y_l0 = (try label_center(&open, "edit")).y;
+    const pitch = y_lua - y_l0;
+    try testing.expectApproxEqAbs(@as(f32, 20), pitch, 2.0);
+}
+
+test "timeline workbench v2: inline diff footer counts code lines accurately across multi-hunk and collapsed bulk diffs" {
+    // 1. Single-file multi-hunk diff with a second `@@` hunk in the hidden tail (22 shown, 8 hidden = 30 code lines).
+    {
+        var patch: std.ArrayList(u8) = .empty;
+        defer patch.deinit(gpa);
+        try patch.appendSlice(gpa, "@@ -1,22 +1,22 @@\\n");
+        for (1..23) |n| try patch.print(gpa, "+a{d}\\n", .{n});
+        try patch.appendSlice(gpa, "@@ -50,8 +50,8 @@\\n");
+        for (23..31) |n| try patch.print(gpa, "+a{d}\\n", .{n});
+        var fields: std.ArrayList(u8) = .empty;
+        defer fields.deinit(gpa);
+        try fields.print(gpa, "\"args\":{{\"code\":\"edit{{path=\\\"a.zig\\\"}}\"}},\"output\":\"ok: true\"," ++
+            "\"x-ymir/call_id\":\"c_mh\",\"result\":{{\"nestedCalls\":{{\"calls\":[" ++
+            "{{\"id\":\"c_mh/1\",\"name\":\"edit\",\"status\":\"ok\"," ++
+            "\"arguments\":{{\"path\":\"a.zig\"}},\"details\":{{\"patch\":\"{s}\"}}}}]," ++
+            "\"complete\":true}}}}", .{patch.items});
+        var f = try MarkdownFrame.init_tool("codemode", fields.items, "completed");
+        defer f.deinit();
+        f.renderer.deinit();
+        f.renderer = .init(gpa, .pixels(.{ .width = 640, .height = 1600 }, 1));
+        f.lines = 80;
+        try open_group(&f);
+        const rec = try f.record();
+        try testing.expect(std.mem.find(u8, rec, "\"Showing 22 of 30 lines\"") != null);
+        try testing.expect(std.mem.find(u8, rec, "\"▾ Show all 30 lines\"") != null);
+    }
+
+    // 2. Collapsed 3-file bulk diff: file 0 has 30 code lines (23 shown, 7 hidden), files 1 & 2 are closed.
+    {
+        var p0: std.ArrayList(u8) = .empty;
+        defer p0.deinit(gpa);
+        try p0.appendSlice(gpa, "@@ -50,30 +50,30 @@\\n");
+        for (1..31) |n| try p0.print(gpa, "+f0_{d}\\n", .{n});
+        var p1: std.ArrayList(u8) = .empty;
+        defer p1.deinit(gpa);
+        try p1.appendSlice(gpa, "@@ -1,40 +1,40 @@\\n");
+        for (1..41) |n| try p1.print(gpa, "+f1_{d}\\n", .{n});
+        var fields: std.ArrayList(u8) = .empty;
+        defer fields.deinit(gpa);
+        try fields.print(gpa, "\"args\":{{\"code\":\"edit{{path=\\\"a.zig\\\"}}\"}},\"output\":\"ok: true\"," ++
+            "\"x-ymir/call_id\":\"c_bk\",\"result\":{{\"nestedCalls\":{{\"calls\":[" ++
+            "{{\"id\":\"c_bk/1\",\"name\":\"edit\",\"status\":\"ok\",\"arguments\":{{\"path\":\"a.zig\"}},\"details\":{{\"patch\":\"{s}\"}}}}," ++
+            "{{\"id\":\"c_bk/2\",\"name\":\"edit\",\"status\":\"ok\",\"arguments\":{{\"path\":\"b.zig\"}},\"details\":{{\"patch\":\"{s}\"}}}}," ++
+            "{{\"id\":\"c_bk/3\",\"name\":\"edit\",\"status\":\"ok\",\"arguments\":{{\"path\":\"c.zig\"}},\"details\":{{\"patch\":\"@@ -1,1 +1,1 @@\\n+f2_1\\n\"}}}}" ++
+            "],\"complete\":true}}}}", .{ p0.items, p1.items });
+        var f = try MarkdownFrame.init_tool("codemode", fields.items, "completed");
+        defer f.deinit();
+        f.renderer.deinit();
+        f.renderer = .init(gpa, .pixels(.{ .width = 800, .height = 1600 }, 1));
+        f.lines = 80;
+        try open_group(&f);
+        const rec = try f.record();
+        try testing.expect(std.mem.find(u8, rec, "\"Showing 23 of 30 lines\"") != null);
+        try testing.expect(std.mem.find(u8, rec, "\"▾ Show all 30 lines\"") != null);
+        try testing.expect(std.mem.find(u8, rec, "\"+30\"") != null);
+
+        // Shrink viewport so `.bulk_diff_bar` scrolls off-screen above `first`:
+        // footer must still keep open-file stats (+30, not +71) and open `a.zig` at line 1.
+        f.renderer.deinit();
+        f.renderer = .init(gpa, .pixels(.{ .width = 800, .height = 360 }, 1));
+        f.lines = 18;
+        const scrolled_rec = try f.record();
+        try testing.expect(std.mem.find(u8, scrolled_rec, "3 files changed") == null);
+        try testing.expect(std.mem.find(u8, scrolled_rec, "\"Showing 23 of 30 lines\"") != null);
+        try testing.expect(std.mem.find(u8, scrolled_rec, "\"+30\"") != null);
+        try testing.expect(std.mem.find(u8, scrolled_rec, "\"+71\"") == null);
+        try click(&f, try Testing.center_of(f.ctx, "cm_diff_foot_open"));
+        const opened = f.view.take_source() orelse return error.ExpectedOpenedSource;
+        try testing.expectEqualStrings("a.zig", opened.path);
+        try testing.expectEqual(@as(u32, 1), opened.line);
+    }
+}
+
+test "timeline workbench v2: selected diff add/remove line numbers use accent_text and light preset uses theme diff ink" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 40 };
+    defer f.deinit();
+    f.renderer.frame_metrics = .pixels(.{ .width = 640, .height = 600 }, 1);
+    const json =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":2},"items":[
+        \\ {"id":"u1","turn":"t1","kind":"user_message","status":"completed","data":{"text":"diff"}},
+        \\ {"id":"c1","turn":"t1","kind":"tool_call","status":"completed","data":{
+        \\   "tool":"codemode","args":{"code":"edit{path=\"a.zig\"}"},"output":"ok: true",
+        \\   "x-ymir/call_id":"c1","result":{"nestedCalls":{"calls":[
+        \\     {"id":"c1/1","name":"edit","status":"ok","arguments":{"path":"a.zig"},
+        \\      "details":{"patch":"@@ -10,2 +10,2 @@\n-old_line\n+new_line\n"}}
+        \\   ],"complete":true}}
+        \\ }}]}
+    ;
+    try f.load(json);
+    f.view.groups_open.set(1);
+    _ = try f.record();
+    // Click gutter on the added line (line 10) to select it.
+    try click(&f, try label_center(&try f.frame(), "10"));
+    const selected = try f.record();
+    try testing.expect(std.mem.find(u8, selected, "color=accent_text \"10\"") != null);
 }

@@ -4412,9 +4412,19 @@ pub const View = struct {
         }
         // A click on the count of hidden lines shows the whole diff, not the open row.
         const diff_open = entry.open or view.diff_full.isSet(row.index);
+        if (is_card) {
+            if (entry.open) {
+                try view.add_script(gpa, timeline, row, layout, entry, diff_open);
+                return true;
+            }
+            if (!entry.covered) {
+                const allow_bulk = layout.pixel_scale > 0;
+                if (!try view.add_patch(gpa, row, diff_open, allow_bulk)) return false;
+            }
+            return view.add_block(gpa, row, diff_open, entry.covered);
+        }
         if (!entry.covered) {
-            const allow_bulk = layout.pixel_scale > 0 and
-                (is_card or script_of(timeline, row) != null);
+            const allow_bulk = layout.pixel_scale > 0 and script_of(timeline, row) != null;
             if (!try view.add_patch(gpa, row, diff_open, allow_bulk)) return false;
         }
         // reference: src/gui/app_layout.odin:737-738 (expanded ask_user: Q and A pairs)
@@ -4423,14 +4433,10 @@ pub const View = struct {
         {
             return view.add_ask_pairs(gpa, row, layout);
         }
-        if (entry.open and !is_script(row)) {
+        if (entry.open) {
             if (!try view.add_input(gpa, row, layout)) return false;
         }
         if (!try view.add_block(gpa, row, diff_open, entry.covered)) return false;
-        if (is_card) {
-            if (entry.open) try view.add_script(gpa, timeline, row, layout);
-            return true;
-        }
         // A file change's body is its diff: the block shows it.
         if (!entry.open or row.kind == .file_change) return true;
         // reference: src/gui/app_layout.odin:740-741 (every open tool: tool_output_block)
@@ -4444,14 +4450,17 @@ pub const View = struct {
     }
 
     /// The sections of open script `row` after its head: its summary when a press opened it, the
-    /// code, the title of its calls, and with no call the output (with calls, the lines of the
-    /// last call end with it). The code and the output show only at the full level.
+    /// code, any inline diff or calls header, and with no child call rows the output (with child
+    /// call rows, the lines of the last call end with it). Order matches Workbench v2:
+    /// Header -> Lua Code -> Executed calls / Inline Diff -> Output.
     fn add_script(
         view: *View,
         gpa: Allocator,
         timeline: *const Timeline,
         row: RowView,
         layout: Layout,
+        entry: RowLines,
+        diff_open: bool,
     ) Allocator.Error!void {
         const pixels = layout.pixel_scale > 0;
         if (!pixels and view.script_summary.isSet(row.index)) {
@@ -4466,6 +4475,10 @@ pub const View = struct {
         if (is_full and !try view.add_script_code(gpa, row, layout)) return;
         const calls = calls_of(timeline, row.index);
         if (calls == 0) {
+            if (!entry.covered) {
+                if (!try view.add_patch(gpa, row, diff_open, pixels)) return;
+            }
+            if (!try view.add_block(gpa, row, diff_open, entry.covered)) return;
             if (is_full) try view.add_script_output(gpa, row, layout);
             return;
         }
@@ -4481,6 +4494,10 @@ pub const View = struct {
             .start = failed,
             .len = calls,
         });
+        if (!entry.covered) {
+            if (!try view.add_patch(gpa, row, diff_open, pixels)) return;
+        }
+        _ = try view.add_block(gpa, row, diff_open, entry.covered);
     }
 
     /// The code of open script `row`: its title, then its lines, the failed statement in them;
@@ -5509,6 +5526,9 @@ pub const View = struct {
         var lines: markdown.Lines = .init(row.patch, false);
         var shown: u32 = 0;
         var hidden: u32 = 0;
+        var shown_code: u32 = 0;
+        var hidden_code: u32 = 0;
+        var preview_code: u32 = 0;
         var file_idx: u32 = 0;
         var file_open: bool = true;
         while (lines.next()) |line| {
@@ -5518,6 +5538,10 @@ pub const View = struct {
                 .start = line.start,
                 .len = line.len,
                 .patch = true,
+            };
+            const is_code = switch (patch_line.kind) {
+                .diff_add, .diff_remove, .diff_context => true,
+                else => false,
             };
             if (patch_line.kind == .patch_path) {
                 // The path without its mark.
@@ -5538,13 +5562,44 @@ pub const View = struct {
             }
             if (!open and shown >= PATCH_LINES_COLLAPSED) {
                 hidden += 1;
+                if (is_code) hidden_code += 1;
                 continue;
             }
             if (!try view.add(gpa, patch_line)) return false;
+            if (is_code) {
+                shown_code += 1;
+                if (shown < PATCH_LINES_COLLAPSED) preview_code += 1;
+            }
             shown += 1;
         }
-        if (hidden == 0) return true;
-        return view.add(gpa, .{ .row = row.index, .kind = .more, .len = hidden });
+        const total_code = shown_code + hidden_code;
+        if (hidden > 0) {
+            return view.add(gpa, .{
+                .row = row.index,
+                .kind = .more,
+                .start = shown,
+                .len = hidden,
+                .piece_start = shown_code,
+                .piece_end = total_code,
+                .block_start = preview_code,
+                .patch = true,
+            });
+        }
+        if (allow_bulk and view.diff_full.isSet(row.index) and
+            !view.open.isSet(row.index) and shown > PATCH_LINES_COLLAPSED)
+        {
+            return view.add(gpa, .{
+                .row = row.index,
+                .kind = .more,
+                .start = shown,
+                .len = 0,
+                .piece_start = shown_code,
+                .piece_end = total_code,
+                .block_start = preview_code,
+                .patch = true,
+            });
+        }
+        return true;
     }
 
     /// The block of a tool row under its line: all of it when `open`, else its first
@@ -6785,6 +6840,9 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
         },
         .script_code => b.body = rich.MONO_PITCH * scale,
         .bulk_diff_bar => b.body = kit.ScriptCard.bulk_bar_height(ctx),
+        .more => if (line.patch) {
+            b.body = kit.ScriptCard.bulk_bar_height(ctx);
+        },
         .patch_path => if (line.display) {
             b.body = kit.ScriptCard.bulk_file_header_height(ctx);
         },
@@ -8418,6 +8476,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 .diff_add,
                 .diff_remove,
                 .diff_context,
+                .more,
                 => if (line.patch and
                     (is_script(row) or script_of(timeline, row) != null))
                 {
@@ -8501,6 +8560,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 const script_row = timeline.row(script.?);
                 const script_fail = script_card.Phase.of(script_row).is_failure();
                 const fail_border = titan.themes.mix(tokens.border, tokens.danger, 30);
+                if (line.kind == .script_code) {
+                    row_box = row_box.fill_override(titan.themes.mix(tokens.code, tokens.danger, 10));
+                }
                 row_box = row_box
                     .border(.thin).border_color(if (script_fail) .danger else .border)
                     .border_override(if (script_fail) fail_border else tokens.border)
@@ -9508,7 +9570,6 @@ fn draw_fence(
         break :blk shown.failed.get(form);
     } else null;
     const mark_w = @min(FAILED_MARK_W * scale, pad_x);
-    if (of_script) try vertical_gap(ctx, @src(), first, rich.FENCE_PAD_Y * scale);
     var i = first;
     while (i < end) : (i += 1) {
         const line = view.line_at(i);
@@ -9577,8 +9638,9 @@ fn draw_fence(
             }
             continue;
         }
-        // The code of a script has no language line, so its first line has the inset of the box.
-        const is_top = line.input and i > 0 and view.line_at(i - 1).kind == .section;
+        // The code of a script has no language line, so its first line owns the top inset.
+        const is_top = line.input and i > 0 and
+            (view.line_at(i - 1).kind == .section or view.line_at(i - 1).kind == .tool);
         const inset = if (is_top) rich.FENCE_PAD_Y * scale else 0;
         try vertical_gap(ctx, @src(), i, inset);
         var lane_open = elements.open(ctx);
@@ -9983,7 +10045,7 @@ fn draw_inline_diff_box(
         const ln = view.line_at(run_end);
         if (ln.row != row.index or !ln.patch) break;
         switch (ln.kind) {
-            .bulk_diff_bar, .patch_path, .diff_meta, .diff_add, .diff_remove, .diff_context => {},
+            .bulk_diff_bar, .patch_path, .diff_meta, .diff_add, .diff_remove, .diff_context, .more => {},
             else => break,
         }
     }
@@ -10026,7 +10088,10 @@ fn draw_inline_diff_box(
     var outer = div().at(@src()).key(diff_key).flex_col().w(.{ .fixed = width });
     if (in_script) {
         const b_tok: ColorToken = if (script_fail) .danger else .border;
-        const b_rgba = if (script_fail) tokens.danger else tokens.border;
+        const b_rgba = if (script_fail)
+            titan.themes.mix(tokens.border, tokens.danger, 30)
+        else
+            tokens.border;
         outer = outer.bg(.surface).fill_override(tokens.surface).px(.md)
             .border(.thin).border_color(b_tok).border_override(b_rgba)
             .border_sides(.{
@@ -10068,7 +10133,10 @@ fn draw_inline_diff_box(
             const pl = view.line_at(pre);
             const pt = clip(view_part_of(view, pl, row));
             switch (pl.kind) {
-                .patch_path => file_path = pt,
+                .patch_path => {
+                    file_path = pt;
+                    hunk_title = "";
+                },
                 .diff_meta => if (std.mem.startsWith(u8, pt, "@@")) {
                     hunk_title = pt;
                     const parsed = parse_hunk_lines(pt);
@@ -10137,6 +10205,13 @@ fn draw_inline_diff_box(
                 div().at(@src()).w(.grow).overflow_x_hidden().items_center().child(cap_txt),
             );
 
+            if (card_w >= 460 * rich_scale(ctx)) {
+                try hdr_tree.lower(
+                    ctx,
+                    elements.text("hover gutter + to cite").text_role(.small)
+                        .text_color(.faint_text).whitespace_nowrap(),
+                );
+            }
             if (file_path.len > 0 and file_path.len <= view.source_bytes.len) {
                 const open_id = try ctx.make_id(@src(), .{ .number = diff_key });
                 const open_hit = try titan.element.interact(ctx, @src(), open_id, .{ .tab = null });
@@ -10209,6 +10284,7 @@ fn draw_inline_diff_box(
         }
         if (ln.kind == .patch_path) {
             active_path = text;
+            if (!is_bulk) hunk_title = "";
             if (is_bulk) {
                 const hdr_num = (@as(u64, diff_key) << 32) | ln.block_start;
                 const hdr_wrap_id = try ctx.make_id(@src(), .{ .number = hdr_num });
@@ -10253,8 +10329,118 @@ fn draw_inline_diff_box(
                 .whitespace_nowrap()));
             continue;
         }
+        if (ln.kind == .more) {
+            const foot_id = try ctx.make_id(@src(), .{ .number = diff_key });
+            view.selection.add_skip(foot_id);
+            const foot_open = elements.open(ctx);
+            const foot_scope = try foot_open.begin_and_close(
+                ctx,
+                div().with_id(foot_id).tag("cm_inline_diff_foot").flex_row().w(.grow)
+                    .h(.{ .fixed = row_h }).px(.sm).gap(.sm).items_center()
+                    .bg(.bubble).fill_override(tokens.surface_2)
+                    .border(.thin).border_color(.border).border_override(tokens.border_soft)
+                    .border_sides(.{ .top = true, .left = false, .right = false, .bottom = false })
+                    .overlay_border(),
+            );
+            defer foot_scope.end(ctx);
+
+            const stats = if (is_bulk)
+                patch_open_stats(view, row.index, row.patch)
+            else
+                patch_stats(row.patch);
+            const is_expanded = ln.len == 0;
+            const total_code = if (ln.piece_end > 0) ln.piece_end else ln.start + ln.len;
+            const shown_code = if (is_expanded)
+                total_code
+            else if (ln.piece_end > 0)
+                ln.piece_start
+            else
+                ln.start;
+            const preview_code = if (ln.block_start > 0)
+                ln.block_start
+            else
+                @min(total_code, PATCH_LINES_COLLAPSED);
+
+            var info_buf: [64]u8 = undefined;
+            const info_txt = if (is_expanded)
+                std.mem.print(&info_buf, "Showing all {d} lines", .{total_code}) catch
+                    "Showing all lines"
+            else
+                std.mem.print(&info_buf, "Showing {d} of {d} lines", .{
+                    shown_code,
+                    total_code,
+                }) catch "Showing lines";
+            var add_buf: [20]u8 = undefined;
+            const add_txt = std.mem.print(&add_buf, "+{d}", .{stats.add}) catch "+0";
+            var del_buf: [20]u8 = undefined;
+            const del_txt = std.mem.print(&del_buf, "-{d}", .{stats.del}) catch "-0";
+
+            var ftree = elements.open(ctx);
+            defer ftree.close();
+            try ftree.lower(
+                ctx,
+                div().at(@src()).flex_row().w(.grow).items_center().gap(.xs).overflow_x_hidden()
+                    .child(elements.text(info_txt).text_role(.small).text_color(.muted)
+                        .whitespace_nowrap())
+                    .child(elements.text("·").text_role(.mono).text_color(.faint_text)
+                        .whitespace_nowrap())
+                    .child(elements.text(add_txt).text_role(.mono).text_color(.success)
+                        .whitespace_nowrap())
+                    .child(elements.text(del_txt).text_role(.mono).text_color(.danger)
+                    .whitespace_nowrap()),
+            );
+
+            var tog_buf: [48]u8 = undefined;
+            const tog_lbl = if (is_expanded)
+                std.mem.print(&tog_buf, "▴ Show {d} lines", .{preview_code}) catch "▴ Show less"
+            else
+                std.mem.print(&tog_buf, "▾ Show all {d} lines", .{total_code}) catch "▾ Show all";
+            const tog_id = try ctx.make_id(@src(), .{ .number = diff_key });
+            const tog_hit = try titan.element.interact(ctx, @src(), tog_id, .{ .tab = null });
+            const tog_btn = div().with_id(tog_id).hit(tog_hit).tag("cm_diff_toggle")
+                .semantic(.button).accessible_label(tog_lbl).px(.sm).rounded(.pill).items_center()
+                .bg(.code).fill_override(if (tog_hit.hovered) tokens.hover else tokens.code)
+                .border(.thin).border_color(.border).border_override(tokens.border)
+                .overlay_border()
+                .child(elements.text(tog_lbl).text_role(.small)
+                .text_color(if (tog_hit.hovered) .strong else .text).whitespace_nowrap());
+            try ftree.lower(ctx, tog_btn);
+            if (tog_hit.fired()) {
+                view.diff_full.toggle(row.index);
+                view.flags_toggled.set(row.index);
+                view.check_from = @min(view.check_from, row.index);
+                ctx.refresh(@src());
+            }
+
+            const foot_path = if (is_bulk and patch_first.len > 0) patch_first else active_path;
+            if (foot_path.len > 0 and foot_path.len <= view.source_bytes.len) {
+                const fopen_id = try ctx.make_id(@src(), .{ .number = diff_key });
+                const fopen_hit = try titan.element.interact(ctx, @src(), fopen_id, .{ .tab = null });
+                const fopen_bg = if (fopen_hit.hovered) tokens.hover else tokens.code;
+                const fopen_btn = div().with_id(fopen_id).hit(fopen_hit).tag("cm_diff_foot_open")
+                    .semantic(.button).accessible_label("Open in Diff").px(.sm).rounded(.inner)
+                    .items_center().bg(.code).fill_override(fopen_bg)
+                    .border(.thin).border_color(.border).border_override(tokens.border_soft)
+                    .overlay_border()
+                    .child(elements.text("Open in Diff ↗").text_role(.small)
+                    .text_color(if (fopen_hit.hovered) .strong else .muted).whitespace_nowrap());
+                try ftree.lower(ctx, fopen_btn);
+                if (fopen_hit.fired()) {
+                    const start_ln = if (!is_bulk and hunk_title.len > 0)
+                        parse_hunk_lines(hunk_title).new
+                    else
+                        1;
+                    try open_path(view, ctx, diff, fopen_id, .{
+                        .path = foot_path,
+                        .line = start_ln,
+                    });
+                }
+            }
+            continue;
+        }
         if (ln.kind == .diff_meta) {
             if (std.mem.startsWith(u8, text, "@@")) {
+                if (!is_bulk and hunk_title.len == 0) hunk_title = text;
                 const parsed = parse_hunk_lines(text);
                 old_ln = parsed.old;
                 new_ln = parsed.new;
@@ -10264,19 +10450,27 @@ fn draw_inline_diff_box(
             const hunk_gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
             try mtree.lower(ctx, div().at(@src()).key(i).flex_row().w(.grow).h(.{ .fixed = row_h })
                 .items_center().bg(.bubble).fill_override(tokens.surface_2)
+                .border(.thin).border_color(.border).border_override(tokens.border_soft)
+                .border_sides(.{ .top = true, .left = false, .right = false, .bottom = true })
+                .overlay_border()
                 .child(div().w(.{ .fixed = gutter_w }).h(.grow)
                     .border(.thin).border_color(.border).border_override(tokens.border_soft)
                     .border_sides(.{ .top = false, .left = false, .right = true, .bottom = false })
                     .overlay_border())
                 .child(kit.Gap.w(hunk_gap))
-                .child(elements.text(text).text_role(.mono).text_color(.faint_text)
+                .child(elements.text(text).text_role(.mono).text_color(.muted)
                 .whitespace_nowrap()));
             continue;
         }
         const row_bg: ColorToken = switch (ln.kind) {
             .diff_add => .diff_add,
             .diff_remove => .diff_remove,
-            else => .none,
+            else => .code,
+        };
+        const row_bg_rgba: titan.command.Rgba = switch (ln.kind) {
+            .diff_add => tokens.diff_add,
+            .diff_remove => tokens.diff_del,
+            else => tokens.code,
         };
         const ln_num: u32 = switch (ln.kind) {
             .diff_remove => blk: {
@@ -10331,20 +10525,14 @@ fn draw_inline_diff_box(
             .items_center().overflow_x_hidden();
         if (is_sel) {
             line_div = line_div.bg(.text_selection).fill_override(tokens.diff_sel_bg);
-        } else if (row_bg != .none) {
-            line_div = line_div.bg(row_bg);
+        } else {
+            line_div = line_div.bg(row_bg).fill_override(row_bg_rgba);
         }
         const line_scope = try row_open.begin_and_close(ctx, line_div);
         defer line_scope.end(ctx);
 
         const theme = &ctx.options.theme;
-        const gutter_bg_rgba: ?titan.command.Rgba = if (is_sel)
-            null
-        else switch (ln.kind) {
-            .diff_add => theme.diff_add_gutter,
-            .diff_remove => theme.diff_remove_gutter,
-            else => null,
-        };
+        const is_light = theme.tone == .light;
         const bar_w: f32 = if (is_sel)
             3
         else if (ln.kind == .diff_add or ln.kind == .diff_remove)
@@ -10361,33 +10549,39 @@ fn draw_inline_diff_box(
         const bar_rgba: ?titan.command.Rgba = if (is_sel)
             tokens.diff_sel_bar
         else switch (ln.kind) {
-            .diff_add => theme.diff_add_ink orelse tokens.success,
-            .diff_remove => theme.diff_remove_ink orelse tokens.danger,
+            .diff_add => theme.diff_add_gutter orelse tokens.diff_add,
+            .diff_remove => theme.diff_remove_gutter orelse tokens.diff_del,
             else => null,
         };
-        const num_color: ColorToken = if (is_sel)
-            .accent_text
-        else switch (ln.kind) {
-            .diff_add => .success,
-            .diff_remove => .danger,
-            else => .line_number,
+        const num_color: ColorToken = if (is_sel) .accent_text else .line_number;
+        const num_ink: ?titan.command.Rgba = if (is_sel) null else switch (ln.kind) {
+            .diff_add => theme.diff_add_ink orelse if (is_light)
+                .{ .r = 0x15, .g = 0x80, .b = 0x3d, .a = 255 }
+            else
+                .{ .r = 0x1a, .g = 0x56, .b = 0x3f, .a = 255 },
+            .diff_remove => theme.diff_remove_ink orelse if (is_light)
+                .{ .r = 0xb9, .g = 0x1c, .b = 0x1c, .a = 255 }
+            else
+                .{ .r = 0x9d, .g = 0x26, .b = 0x40, .a = 255 },
+            else => tokens.diff_ln_color,
         };
         var num_buf: [16]u8 = undefined;
         const num_txt = std.mem.print(&num_buf, "{d}", .{ln_num}) catch "";
         var gtree = elements.open(ctx);
         defer gtree.close();
         var gwrap = div().at(@src()).flex_row().w(.{ .fixed = gutter_w }).h(.grow).items_center();
-        if (gutter_bg_rgba) |bg_rgba| {
-            gwrap = gwrap.bg(row_bg).fill_override(bg_rgba);
+        if (!is_sel) {
+            gwrap = gwrap.bg(row_bg).fill_override(row_bg_rgba);
         }
         if (bar_w > 0) {
             var sign_bar = div().w(.{ .fixed = bar_w }).h(.grow).bg(bar_color);
             if (bar_rgba) |rgba| sign_bar = sign_bar.fill_override(rgba);
             gwrap = gwrap.child(sign_bar);
         }
-        const num_el = elements.text(num_txt).text_role(.mono)
+        var num_el = elements.text(num_txt).text_role(.mono)
             .text_color(num_color)
             .whitespace_nowrap();
+        if (num_ink) |ink| num_el = num_el.ink(ink);
         gwrap = gwrap.child(div().with_id(gutter_id).hit(gutter_hit)
             .semantic(.button).accessible_label("Select diff line")
             .w(.grow).h(.grow).px(.xs)
@@ -12876,7 +13070,12 @@ fn draw_script_code(ctx: *Context, row: RowView, line: Line, text: []const u8) E
     try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
     const cells = ctx.metrics.unit == .cell;
     const mark_w = if (cells) 1 else FAILED_MARK_W * rich_scale(ctx);
-    try tree.lower(ctx, div().w(.{ .fixed = mark_w }).h(.grow).bg(.danger));
+    var mark_bar = div().w(.{ .fixed = mark_w }).h(.grow).bg(.danger);
+    if (!cells) {
+        const tokens = titan.themes.tokens_of(&ctx.options.theme);
+        mark_bar = mark_bar.fill_override(tokens.btn_danger_border);
+    }
+    try tree.lower(ctx, mark_bar);
     const id = try ctx.make_id(@src(), .none);
     const more_text = " …";
     const more = line.more and text.len + more_text.len <= LINE_BYTES_MAX;
@@ -15367,15 +15566,57 @@ fn first_patch_path(patch: []const u8) []const u8 {
     return "";
 }
 
-const PatchStats = struct { files: u32 = 0, add: u32 = 0, del: u32 = 0 };
+const PatchStats = struct {
+    files: u32 = 0,
+    add: u32 = 0,
+    del: u32 = 0,
+    code_lines: u32 = 0,
+};
 fn patch_stats(patch: []const u8) PatchStats {
     var st: PatchStats = .{};
     var lines: markdown.Lines = .init(patch, false);
     while (lines.next()) |line| {
         switch (patch_line_kind(lines.bytes(line))) {
             .patch_path => st.files += 1,
-            .diff_add => st.add += 1,
-            .diff_remove => st.del += 1,
+            .diff_add => {
+                st.add += 1;
+                st.code_lines += 1;
+            },
+            .diff_remove => {
+                st.del += 1;
+                st.code_lines += 1;
+            },
+            .diff_context => st.code_lines += 1,
+            else => {},
+        }
+    }
+    return st;
+}
+
+fn patch_open_stats(view: *const View, row_index: u32, patch: []const u8) PatchStats {
+    var st: PatchStats = .{};
+    var lines: markdown.Lines = .init(patch, false);
+    var file_idx: u32 = 0;
+    var file_open: bool = true;
+    while (lines.next()) |line| {
+        switch (patch_line_kind(lines.bytes(line))) {
+            .patch_path => {
+                const key: BlockKey = .{ .row = row_index, .start = line.start + 1 };
+                file_open = view.bulk_diff_open.get(key) orelse (file_idx == 0);
+                file_idx += 1;
+                if (file_open) st.files += 1;
+            },
+            .diff_add => if (file_open) {
+                st.add += 1;
+                st.code_lines += 1;
+            },
+            .diff_remove => if (file_open) {
+                st.del += 1;
+                st.code_lines += 1;
+            },
+            .diff_context => if (file_open) {
+                st.code_lines += 1;
+            },
             else => {},
         }
     }
