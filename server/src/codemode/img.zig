@@ -124,6 +124,7 @@ const ParsedArgs = struct {
     labels: []const []const u8 = &.{},
     max_side: u32 = DEFAULT_MAX_SIDE,
     attach: ?bool = null,
+    tile_max: ?u32 = null,
     crops: []const RectInput = &.{},
     compare_ref: ?[]const u8 = null,
     compare_actual: ?[]const u8 = null,
@@ -181,12 +182,12 @@ pub fn call(ev: *Eval, ctx: Context, args: []const Value) LuaFailure![]const Val
         const tbl = try run_compare(ev, ctx, parsed);
         return ret_table(ev, tbl);
     }
-    if (parsed.samples.len > 0 or parsed.palette != null) {
-        const tbl = try run_inspect(ev, ctx, parsed);
-        return ret_table(ev, tbl);
-    }
     if (parsed.crops.len > 0) {
         const tbl = try run_crops(ev, ctx, parsed);
+        return ret_table(ev, tbl);
+    }
+    if (parsed.samples.len > 0 or parsed.palette != null) {
+        const tbl = try run_inspect(ev, ctx, parsed);
         return ret_table(ev, tbl);
     }
     const tbl = try run_view(ev, ctx, parsed);
@@ -263,7 +264,8 @@ fn parse_args(ev: *Eval, tbl: TableId) LuaFailure!ParsedArgs {
         const key_name = str_slice(ev, k);
         const field = std.meta.stringToEnum(surface.ImgField, key_name) orelse {
             return eval.throw(ev, try ev.arena.print(
-                "img: unknown field '{s}' (allowed: path, paths, label, labels, max_side, attach, crop, crops, compare, mode, threshold, sample, palette)",
+                "img: unknown field '{s}' (allowed: path, paths, label, labels, max_side, " ++
+                    "attach, tile, crop, crops, compare, mode, threshold, sample, palette)",
                 .{key_name},
             ));
         };
@@ -291,6 +293,25 @@ fn parse_args(ev: *Eval, tbl: TableId) LuaFailure!ParsedArgs {
             .attach => {
                 if (v.kind != .bool) return eval.throw(ev, "img.attach must be a boolean");
                 out.attach = v.u.b;
+            },
+            .tile => {
+                if (v.kind == .bool) {
+                    out.tile_max = if (v.u.b) null else 1;
+                } else if (v.kind == .int or v.kind == .float) {
+                    const n = try expect_int(ev, v, "img.tile");
+                    if (n < 1 or n > @as(i64, @intCast(IMAGES_MAX))) {
+                        return eval.throw(ev, try ev.arena.print(
+                            "img.tile must be a boolean or integer between 1 and {d}",
+                            .{IMAGES_MAX},
+                        ));
+                    }
+                    out.tile_max = @intCast(n);
+                } else {
+                    return eval.throw(ev, try ev.arena.print(
+                        "img.tile must be a boolean or integer between 1 and {d}",
+                        .{IMAGES_MAX},
+                    ));
+                }
             },
             .crop => single_crop = try parse_rect_table(ev, v, "img.crop", true),
             .crops => multi_crops = try parse_crops_list(ev, v),
@@ -376,9 +397,6 @@ fn parse_args(ev: *Eval, tbl: TableId) LuaFailure!ParsedArgs {
     if (out.samples.len > 0 or out.palette != null) {
         if (out.paths.len != 1) {
             return eval.throw(ev, "img: 'sample' and 'palette' require a single 'path'");
-        }
-        if (out.crops.len > 0) {
-            return eval.throw(ev, "img: 'crop'/'crops' cannot be combined with 'sample'/'palette'");
         }
     }
 
@@ -531,11 +549,29 @@ fn parse_samples_list(ev: *Eval, v: Value) LuaFailure![]const SamplePoint {
 
 fn parse_palette_table(ev: *Eval, v: Value) LuaFailure!PaletteSpec {
     if (v.kind == .bool) {
-        if (!v.u.b) return eval.throw(ev, "img.palette must be true or a table {x?, y?, w?, h?, top?}");
+        if (!v.u.b) {
+            return eval.throw(
+                ev,
+                "img.palette must be true, a positive integer N, or a table {x?, y?, w?, h?, top?}",
+            );
+        }
         return .{};
     }
+    if (v.kind == .int or v.kind == .float) {
+        const n = try expect_int(ev, v, "img.palette");
+        if (n < 1 or n > PALETTE_TOP_MAX) {
+            return eval.throw(ev, try ev.arena.print(
+                "img.palette top count must be between 1 and {d}",
+                .{PALETTE_TOP_MAX},
+            ));
+        }
+        return .{ .rect = null, .top = @intCast(n) };
+    }
     if (v.kind != .table) {
-        return eval.throw(ev, "img.palette must be a table {x?, y?, w?, h?, top?}");
+        return eval.throw(
+            ev,
+            "img.palette must be true, a positive integer N, or a table {x?, y?, w?, h?, top?}",
+        );
     }
     var x: ?f64 = null;
     var y: ?f64 = null;
@@ -937,6 +973,11 @@ fn slots_for_item(used_slots: usize, remaining_items: usize) usize {
     const avail = IMAGES_MAX - used_slots;
     return @max(avail / remaining_items, 1);
 }
+fn tile_budget_for_item(used_slots: usize, remaining_items: usize, tile_max: ?u32) usize {
+    const avail = slots_for_item(used_slots, remaining_items);
+    if (tile_max) |cap| return @min(avail, @as(usize, cap));
+    return avail;
+}
 
 fn choose_tile_grid(w: u32, h: u32, max_tiles: usize) struct { cols: u32, rows: u32 } {
     if (max_tiles >= 6) {
@@ -1272,14 +1313,24 @@ fn run_view(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
     var summary: std.ArrayList(u8) = .empty;
     var attached_count: usize = 0;
     var item_out_idx: usize = 0;
+    var single_w: u32 = 0;
+    var single_h: u32 = 0;
 
     for (parsed.paths, 0..) |raw_path, idx| {
         const file = try read_guarded_image(ev, ctx, raw_path);
+        if (idx == 0) {
+            single_w = file.width;
+            single_h = file.height;
+        }
         const explicit_label = if (idx < parsed.labels.len) parsed.labels[idx] else "";
         const display_label = if (explicit_label.len > 0) explicit_label else raw_path;
 
         if (can_attach) {
-            const tile_budget = slots_for_item(ctx.images.items.len, parsed.paths.len - idx);
+            const tile_budget = tile_budget_for_item(
+                ctx.images.items.len,
+                parsed.paths.len - idx,
+                parsed.tile_max,
+            );
             const blocks = try prepare_view_blocks(
                 ev,
                 file,
@@ -1351,6 +1402,10 @@ fn run_view(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
 
     const res = try new_obj_table(ev);
     try set_val(ev, res, "images", table_val(items_tbl));
+    if (parsed.paths.len == 1) {
+        try set_int(ev, res, "width", single_w);
+        try set_int(ev, res, "height", single_h);
+    }
     try set_int(ev, res, "attached", attached_count);
     try set_str(ev, res, "text", summary.items);
     return res;
@@ -1423,7 +1478,11 @@ fn run_crops(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
             try ev.arena.print("CROP {d}", .{idx + 1});
 
         if (can_attach) {
-            const tile_budget = slots_for_item(ctx.images.items.len, parsed.crops.len - idx);
+            const tile_budget = tile_budget_for_item(
+                ctx.images.items.len,
+                parsed.crops.len - idx,
+                parsed.tile_max,
+            );
             const blocks = try prepare_rgba_blocks(
                 ev,
                 crop_buf,
@@ -1499,6 +1558,20 @@ fn run_crops(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
 
     const res = try new_obj_table(ev);
     try set_val(ev, res, "images", table_val(items_tbl));
+    try set_int(ev, res, "width", decoded.w);
+    try set_int(ev, res, "height", decoded.h);
+
+    if (parsed.samples.len > 0) {
+        try append_samples(ev, decoded, raw_path, parsed.samples, res, &summary);
+    }
+    if (parsed.palette) |pal| {
+        const default_region: PixelRect = if (parsed.crops.len == 1)
+            resolve_rect(parsed.crops[0], decoded.w, decoded.h)
+        else
+            .{ .x = 0, .y = 0, .w = decoded.w, .h = decoded.h };
+        try append_palette(ev, decoded, raw_path, pal, default_region, res, &summary);
+    }
+
     try set_int(ev, res, "attached", attached_count);
     try set_str(ev, res, "text", summary.items);
     return res;
@@ -1751,7 +1824,7 @@ fn run_compare(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
     if (can_attach and want_sbs) {
         const sbs = try build_side_by_side_rgba(ev.arena, ref_img, act_img);
         const rem_items: usize = 1 + @as(usize, @intFromBool(want_diff));
-        const tile_budget = slots_for_item(ctx.images.items.len, rem_items);
+        const tile_budget = tile_budget_for_item(ctx.images.items.len, rem_items, parsed.tile_max);
         const blocks = try prepare_rgba_blocks(
             ev,
             sbs.rgba,
@@ -1776,7 +1849,7 @@ fn run_compare(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
             "DIFF HEATMAP (divergent pixels highlighted, diff_pct={d:.1}%)",
             .{m.diff_pct},
         );
-        const tile_budget = slots_for_item(ctx.images.items.len, 1);
+        const tile_budget = tile_budget_for_item(ctx.images.items.len, 1, parsed.tile_max);
         const blocks = try prepare_rgba_blocks(
             ev,
             heat.rgba,
@@ -1878,7 +1951,7 @@ fn run_inspect(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
             parsed.labels[0]
         else
             raw_path;
-        const tile_budget = slots_for_item(ctx.images.items.len, 1);
+        const tile_budget = tile_budget_for_item(ctx.images.items.len, 1, parsed.tile_max);
         const blocks = try prepare_view_blocks(
             ev,
             file,
@@ -1908,125 +1981,153 @@ fn run_inspect(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
     try set_int(ev, res, "height", decoded.h);
 
     if (parsed.samples.len > 0) {
-        const samples_tbl = try new_arr_table(ev, parsed.samples.len);
-        try text_buf.appendSlice(ev.arena, try ev.arena.print(
-            "Samples ({s}, {d}x{d}):",
-            .{ raw_path, decoded.w, decoded.h },
-        ));
-        for (parsed.samples, 0..) |pt, i| {
-            if (pt.x < 0 or pt.y < 0 or pt.x >= decoded.w or pt.y >= decoded.h) {
-                return eval.throw(ev, try ev.arena.print(
-                    "img.sample[{d}] ({d},{d}) out of bounds for {d}x{d} image",
-                    .{ i + 1, pt.x, pt.y, decoded.w, decoded.h },
-                ));
-            }
-            const ux: u32 = @intCast(pt.x);
-            const uy: u32 = @intCast(pt.y);
-            const off = (@as(usize, uy) * @as(usize, decoded.w) + @as(usize, ux)) * 4;
-            const r = decoded.rgba[off + 0];
-            const g = decoded.rgba[off + 1];
-            const b = decoded.rgba[off + 2];
-            const a = decoded.rgba[off + 3];
-            const hex = try ev.arena.print("#{x:0>2}{x:0>2}{x:0>2}", .{ r, g, b });
-
-            const s_tbl = try new_obj_table(ev);
-            try set_int(ev, s_tbl, "x", ux);
-            try set_int(ev, s_tbl, "y", uy);
-            try set_str(ev, s_tbl, "hex", hex);
-            try set_int(ev, s_tbl, "r", r);
-            try set_int(ev, s_tbl, "g", g);
-            try set_int(ev, s_tbl, "b", b);
-            try set_int(ev, s_tbl, "a", a);
-            try set_idx(ev, samples_tbl, i + 1, table_val(s_tbl));
-
-            try text_buf.appendSlice(ev.arena, try ev.arena.print(
-                " ({d},{d})={s}",
-                .{ ux, uy, hex },
-            ));
-        }
-        try set_val(ev, res, "samples", table_val(samples_tbl));
+        try append_samples(ev, decoded, raw_path, parsed.samples, res, &text_buf);
     }
-
     if (parsed.palette) |pal| {
-        const region: PixelRect = if (pal.rect) |r|
-            resolve_rect(r, decoded.w, decoded.h)
-        else
-            .{ .x = 0, .y = 0, .w = decoded.w, .h = decoded.h };
-
-        var counts: std.hash_map.Auto(u24, u64) = .empty;
-        var opaque_total: u64 = 0;
-        var y: u32 = region.y;
-        while (y < region.y + region.h) : (y += 1) {
-            const row_base = @as(usize, y) * @as(usize, decoded.w) * 4;
-            var x: u32 = region.x;
-            while (x < region.x + region.w) : (x += 1) {
-                const off = row_base + @as(usize, x) * 4;
-                if (decoded.rgba[off + 3] == 0) continue;
-                const rgb: u24 = (@as(u24, decoded.rgba[off + 0]) << 16) |
-                    (@as(u24, decoded.rgba[off + 1]) << 8) |
-                    @as(u24, decoded.rgba[off + 2]);
-                const gop = try counts.getOrPut(ev.arena, rgb);
-                if (gop.found_existing) gop.value_ptr.* += 1 else gop.value_ptr.* = 1;
-                opaque_total += 1;
-            }
-        }
-        var total_px = opaque_total;
-        if (total_px == 0) {
-            y = region.y;
-            while (y < region.y + region.h) : (y += 1) {
-                const row_base = @as(usize, y) * @as(usize, decoded.w) * 4;
-                var x: u32 = region.x;
-                while (x < region.x + region.w) : (x += 1) {
-                    const off = row_base + @as(usize, x) * 4;
-                    const rgb: u24 = (@as(u24, decoded.rgba[off + 0]) << 16) |
-                        (@as(u24, decoded.rgba[off + 1]) << 8) |
-                        @as(u24, decoded.rgba[off + 2]);
-                    const gop = try counts.getOrPut(ev.arena, rgb);
-                    if (gop.found_existing) gop.value_ptr.* += 1 else gop.value_ptr.* = 1;
-                    total_px += 1;
-                }
-            }
-        }
-
-        const list = try ev.arena.alloc(ColorCount, counts.count());
-        var ci: usize = 0;
-        var it = counts.iterator();
-        while (it.next()) |e| {
-            list[ci] = .{ .rgb = e.key_ptr.*, .count = e.value_ptr.* };
-            ci += 1;
-        }
-        std.mem.sort(ColorCount, list, {}, color_count_desc);
-
-        const keep = @min(list.len, @as(usize, pal.top));
-        const pal_tbl = try new_arr_table(ev, keep);
-        if (text_buf.items.len > 0 and text_buf.items[text_buf.items.len - 1] != '\n') {
-            try text_buf.append(ev.arena, '\n');
-        }
-        try text_buf.appendSlice(ev.arena, try ev.arena.print(
-            "Palette ({s} @{d},{d} {d}x{d}):",
-            .{ raw_path, region.x, region.y, region.w, region.h },
-        ));
-        for (list[0..keep], 0..) |cc, idx| {
-            const r: u8 = @intCast((cc.rgb >> 16) & 0xFF);
-            const g: u8 = @intCast((cc.rgb >> 8) & 0xFF);
-            const b: u8 = @intCast(cc.rgb & 0xFF);
-            const hex = try ev.arena.print("#{x:0>2}{x:0>2}{x:0>2}", .{ r, g, b });
-            const raw_pct = (100.0 * @as(f64, @floatFromInt(cc.count))) / @as(f64, @floatFromInt(total_px));
-            const pct = @round(raw_pct * 10.0) / 10.0;
-
-            const entry_tbl = try new_obj_table(ev);
-            try set_str(ev, entry_tbl, "hex", hex);
-            try set_float(ev, entry_tbl, "pct", pct);
-            try set_idx(ev, pal_tbl, idx + 1, table_val(entry_tbl));
-
-            try text_buf.appendSlice(ev.arena, try ev.arena.print(" {s} ({d:.1}%)", .{ hex, pct }));
-        }
-        try set_val(ev, res, "palette", table_val(pal_tbl));
+        const full_region: PixelRect = .{ .x = 0, .y = 0, .w = decoded.w, .h = decoded.h };
+        try append_palette(ev, decoded, raw_path, pal, full_region, res, &text_buf);
     }
 
     try set_int(ev, res, "attached", attached_count);
     try set_str(ev, res, "text", text_buf.items);
     return res;
+}
+
+fn append_samples(
+    ev: *Eval,
+    decoded: DecodedImage,
+    raw_path: []const u8,
+    samples: []const SamplePoint,
+    res: TableId,
+    text_buf: *std.ArrayList(u8),
+) LuaFailure!void {
+    const samples_tbl = try new_arr_table(ev, samples.len);
+    if (text_buf.items.len > 0 and text_buf.items[text_buf.items.len - 1] != '\n') {
+        try text_buf.append(ev.arena, '\n');
+    }
+    try text_buf.appendSlice(ev.arena, try ev.arena.print(
+        "Samples ({s}, {d}x{d}):",
+        .{ raw_path, decoded.w, decoded.h },
+    ));
+    for (samples, 0..) |pt, i| {
+        if (pt.x < 0 or pt.y < 0 or pt.x >= decoded.w or pt.y >= decoded.h) {
+            return eval.throw(ev, try ev.arena.print(
+                "img.sample[{d}] ({d},{d}) out of bounds for {d}x{d} image",
+                .{ i + 1, pt.x, pt.y, decoded.w, decoded.h },
+            ));
+        }
+        const ux: u32 = @intCast(pt.x);
+        const uy: u32 = @intCast(pt.y);
+        const off = (@as(usize, uy) * @as(usize, decoded.w) + @as(usize, ux)) * 4;
+        const r = decoded.rgba[off + 0];
+        const g = decoded.rgba[off + 1];
+        const b = decoded.rgba[off + 2];
+        const a = decoded.rgba[off + 3];
+        const hex = try ev.arena.print("#{x:0>2}{x:0>2}{x:0>2}", .{ r, g, b });
+
+        const s_tbl = try new_obj_table(ev);
+        try set_int(ev, s_tbl, "x", ux);
+        try set_int(ev, s_tbl, "y", uy);
+        try set_str(ev, s_tbl, "hex", hex);
+        try set_int(ev, s_tbl, "r", r);
+        try set_int(ev, s_tbl, "g", g);
+        try set_int(ev, s_tbl, "b", b);
+        try set_int(ev, s_tbl, "a", a);
+        try set_idx(ev, samples_tbl, i + 1, table_val(s_tbl));
+
+        try text_buf.appendSlice(ev.arena, try ev.arena.print(
+            " ({d},{d})={s}",
+            .{ ux, uy, hex },
+        ));
+    }
+    try set_val(ev, res, "samples", table_val(samples_tbl));
+}
+
+fn append_palette(
+    ev: *Eval,
+    decoded: DecodedImage,
+    raw_path: []const u8,
+    pal: PaletteSpec,
+    default_region: PixelRect,
+    res: TableId,
+    text_buf: *std.ArrayList(u8),
+) LuaFailure!void {
+    const region: PixelRect = if (pal.rect) |r|
+        resolve_rect(r, decoded.w, decoded.h)
+    else
+        default_region;
+
+    var counts: std.hash_map.Auto(u24, u64) = .empty;
+    var opaque_total: u64 = 0;
+    var y: u32 = region.y;
+    while (y < region.y + region.h) : (y += 1) {
+        const row_base = @as(usize, y) * @as(usize, decoded.w) * 4;
+        var x: u32 = region.x;
+        while (x < region.x + region.w) : (x += 1) {
+            const off = row_base + @as(usize, x) * 4;
+            if (decoded.rgba[off + 3] == 0) continue;
+            const rgb: u24 = (@as(u24, decoded.rgba[off + 0]) << 16) |
+                (@as(u24, decoded.rgba[off + 1]) << 8) |
+                @as(u24, decoded.rgba[off + 2]);
+            const gop = try counts.getOrPut(ev.arena, rgb);
+            if (gop.found_existing) gop.value_ptr.* += 1 else gop.value_ptr.* = 1;
+            opaque_total += 1;
+        }
+    }
+    var total_px = opaque_total;
+    if (total_px == 0) {
+        y = region.y;
+        while (y < region.y + region.h) : (y += 1) {
+            const row_base = @as(usize, y) * @as(usize, decoded.w) * 4;
+            var x: u32 = region.x;
+            while (x < region.x + region.w) : (x += 1) {
+                const off = row_base + @as(usize, x) * 4;
+                const rgb: u24 = (@as(u24, decoded.rgba[off + 0]) << 16) |
+                    (@as(u24, decoded.rgba[off + 1]) << 8) |
+                    @as(u24, decoded.rgba[off + 2]);
+                const gop = try counts.getOrPut(ev.arena, rgb);
+                if (gop.found_existing) gop.value_ptr.* += 1 else gop.value_ptr.* = 1;
+                total_px += 1;
+            }
+        }
+    }
+
+    const list = try ev.arena.alloc(ColorCount, counts.count());
+    var ci: usize = 0;
+    var it = counts.iterator();
+    while (it.next()) |e| {
+        list[ci] = .{ .rgb = e.key_ptr.*, .count = e.value_ptr.* };
+        ci += 1;
+    }
+    std.mem.sort(ColorCount, list, {}, color_count_desc);
+
+    const keep = @min(list.len, @as(usize, pal.top));
+    const pal_tbl = try new_arr_table(ev, keep);
+    if (text_buf.items.len > 0 and text_buf.items[text_buf.items.len - 1] != '\n') {
+        try text_buf.append(ev.arena, '\n');
+    }
+    try text_buf.appendSlice(ev.arena, try ev.arena.print(
+        "Palette ({s} @{d},{d} {d}x{d}):",
+        .{ raw_path, region.x, region.y, region.w, region.h },
+    ));
+    for (list[0..keep], 0..) |cc, idx| {
+        const r: u8 = @intCast((cc.rgb >> 16) & 0xFF);
+        const g: u8 = @intCast((cc.rgb >> 8) & 0xFF);
+        const b: u8 = @intCast(cc.rgb & 0xFF);
+        const hex = try ev.arena.print("#{x:0>2}{x:0>2}{x:0>2}", .{ r, g, b });
+        const count_f = @as(f64, @floatFromInt(cc.count));
+        const total_f = @as(f64, @floatFromInt(total_px));
+        const raw_pct = (100.0 * count_f) / total_f;
+        const pct = @round(raw_pct * 10.0) / 10.0;
+
+        const entry_tbl = try new_obj_table(ev);
+        try set_str(ev, entry_tbl, "hex", hex);
+        try set_float(ev, entry_tbl, "pct", pct);
+        try set_idx(ev, pal_tbl, idx + 1, table_val(entry_tbl));
+
+        try text_buf.appendSlice(ev.arena, try ev.arena.print(" {s} ({d:.1}%)", .{ hex, pct }));
+    }
+    try set_val(ev, res, "palette", table_val(pal_tbl));
 }
 
 // ---------------------------------------------------------------------------
@@ -2579,6 +2680,116 @@ test "img{}: backend max_image_bytes fits large PNGs into <=9KB JPEG/tiled block
     try testing.expect(!r_cmp.failed);
     try testing.expect(r_cmp.images.len >= 2 and r_cmp.images.len <= IMAGES_MAX);
     for (r_cmp.images) |attached_img| {
+        const raw_len = try dec.calcSizeForSlice(attached_img.data);
+        try testing.expect(raw_len > 0 and raw_len <= 9_000);
+    }
+}
+
+test "img{}: top-level width/height, palette=N shorthand, crop+palette/sample, and tile control" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+
+    // 40x20 image: left half #102030, right half #aa5522.
+    const split_png = try test_make_png(arena, 40, 20, .{ 0x10, 0x20, 0x30, 0xFF }, .{
+        .x = 20,
+        .y = 0,
+        .w = 20,
+        .h = 20,
+        .rgba = .{ 0xAA, 0x55, 0x22, 0xFF },
+    });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "split.png", .data = split_png });
+
+    // 1. Single-image view (attach=false and attach=true) exposes top-level width/height.
+    // 2. palette = N shorthand returns top-N colors.
+    // 3. crop + palette (no rect) scopes palette to the crop region; crop + sample also works.
+    const r_erg = try run_img_script(arena, root,
+        \\local meta = img{path="split.png", attach=false}
+        \\local pal_n = img{path="split.png", palette=1}
+        \\local combo = img{
+        \\  path="split.png",
+        \\  crop={x=20, y=0, w=20, h=20, label="RIGHT"},
+        \\  palette=2,
+        \\  sample={{x=5, y=5}, {x=25, y=5}},
+        \\}
+        \\local combo_noatt = img{
+        \\  path="split.png",
+        \\  crop={x=0, y=0, w=20, h=20},
+        \\  palette=2,
+        \\  attach=false,
+        \\}
+        \\return {
+        \\  mw = meta.width,
+        \\  mh = meta.height,
+        \\  pal_n_len = #pal_n.palette,
+        \\  combo_att = combo.attached,
+        \\  combo_w = combo.width,
+        \\  combo_h = combo.height,
+        \\  combo_pal_len = #combo.palette,
+        \\  combo_pal_hex = combo.palette[1].hex,
+        \\  combo_s1 = combo.samples[1].hex,
+        \\  combo_s2 = combo.samples[2].hex,
+        \\  noatt = combo_noatt.attached,
+        \\  noatt_hex = combo_noatt.palette[1].hex,
+        \\}
+    , true, null);
+    try testing.expect(!r_erg.failed);
+    try testing.expectEqual(@as(usize, 1), r_erg.images.len);
+    try testing.expectEqualStrings("RIGHT", r_erg.images[0].label);
+    try testing.expect(std.mem.find(u8, r_erg.text, "mw: 40") != null);
+    try testing.expect(std.mem.find(u8, r_erg.text, "mh: 20") != null);
+    try testing.expect(std.mem.find(u8, r_erg.text, "pal_n_len: 1") != null);
+    try testing.expect(std.mem.find(u8, r_erg.text, "combo_att: 1") != null);
+    try testing.expect(std.mem.find(u8, r_erg.text, "combo_w: 40") != null);
+    try testing.expect(std.mem.find(u8, r_erg.text, "combo_h: 20") != null);
+    try testing.expect(std.mem.find(u8, r_erg.text, "combo_pal_len: 1") != null);
+    try testing.expect(std.mem.find(u8, r_erg.text, "combo_pal_hex: \"#aa5522\"") != null);
+    try testing.expect(std.mem.find(u8, r_erg.text, "combo_s1: \"#102030\"") != null);
+    try testing.expect(std.mem.find(u8, r_erg.text, "combo_s2: \"#aa5522\"") != null);
+    try testing.expect(std.mem.find(u8, r_erg.text, "noatt: 0") != null);
+    try testing.expect(std.mem.find(u8, r_erg.text, "noatt_hex: \"#102030\"") != null);
+
+    // 4. tile=false forces 1 block under 9KB cap; tile=2 caps at 2 blocks so multiple calls fit.
+    const w: u32 = 640;
+    const h: u32 = 400;
+    const rgba = try arena.alloc(u8, @as(usize, w) * @as(usize, h) * 4);
+    var prng = std.Random.DefaultPrng.init(0x1337c0de);
+    const rand = prng.random();
+    var y: u32 = 0;
+    while (y < h) : (y += 1) {
+        var x: u32 = 0;
+        while (x < w) : (x += 1) {
+            const off = (@as(usize, y) * @as(usize, w) + @as(usize, x)) * 4;
+            rgba[off + 0] = @intCast((x * 5 + y * 3 + rand.int(u8)) & 0xFF);
+            rgba[off + 1] = @intCast((x * 2 + y * 7 + rand.int(u8)) & 0xFF);
+            rgba[off + 2] = @intCast((x * 13 + y * 11 + rand.int(u8)) & 0xFF);
+            rgba[off + 3] = 255;
+        }
+    }
+    const noisy_png = (try encode_png(arena, rgba, w, h)).?;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "noisy.png", .data = noisy_png });
+
+    const guard = codemode.ImageBudgetGuard.enter(9_000);
+    defer guard.exit();
+
+    const r_tile = try run_img_script(arena, root,
+        \\local a = img{path="noisy.png", crop={x=0, y=0, w=640, h=200, label="TOP"}, tile=false}
+        \\local b = img{path="noisy.png", crop={x=0, y=200, w=640, h=200, label="BOT"}, tile=2}
+        \\return {a_att = a.attached, b_att = b.attached, aw = a.width, ah = a.height}
+    , true, null);
+    try testing.expect(!r_tile.failed);
+    try testing.expectEqual(@as(usize, 3), r_tile.images.len);
+    try testing.expectEqualStrings("TOP", r_tile.images[0].label);
+    try testing.expect(std.mem.find(u8, r_tile.text, "a_att: 1") != null);
+    try testing.expect(std.mem.find(u8, r_tile.text, "b_att: 2") != null);
+    try testing.expect(std.mem.find(u8, r_tile.text, "aw: 640") != null);
+    try testing.expect(std.mem.find(u8, r_tile.text, "ah: 400") != null);
+    const dec = std.base64.standard.Decoder;
+    for (r_tile.images) |attached_img| {
         const raw_len = try dec.calcSizeForSlice(attached_img.data);
         try testing.expect(raw_len > 0 and raw_len <= 9_000);
     }

@@ -1314,7 +1314,8 @@ fn check_img_call(self: *Checker, call_id: NodeId) Allocator.Error!void {
         const key_name = self.literal_str(kid) orelse continue;
         const field = std.meta.stringToEnum(surface.ImgField, key_name) orelse {
             const msg = try self.arena.print(
-                "img: unknown field \"{s}\" (allowed: path, paths, label, labels, max_side, attach, crop, crops, compare, mode, threshold, sample, palette)",
+                "img: unknown field \"{s}\" (allowed: path, paths, label, labels, max_side, " ++
+                    "attach, tile, crop, crops, compare, mode, threshold, sample, palette)",
                 .{key_name},
             );
             try self.report(node.line, msg);

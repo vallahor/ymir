@@ -789,13 +789,17 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "{ok, status, headers, body, json?, truncated, redacted, text}: vault-backed HTTPS " ++
         "with response redaction and r.json auto-parse (when untruncated JSON)." },
     .{ "img", "img{path?:string, paths?:string[], label?:string, labels?:string[], " ++
-        "max_side?:integer (1568, max 2048), attach?:boolean (true; false for sample/palette), " ++
+        "max_side?:integer (1568, max 2048), " ++
+        "attach?:boolean (true; false for pure sample/palette), " ++
+        "tile?:boolean|integer (true, or 1..6 to cap auto-tiling), " ++
         "crop?:{x,y,w,h,label?}, crops?:table[], compare?:{ref:string,actual:string}, " ++
         "mode?:\"both\"|\"side_by_side\"|\"diff\"|\"metrics\", threshold?:integer (8), " ++
-        "sample?:{{x,y},...}, palette?:{x?,y?,w?,h?,top?:integer (6)}} -> " ++
-        "{images?, diff_pct?, mae?, ref_size?, actual_size?, changed_bbox?, width?, height?, " ++
+        "sample?:{{x,y},...}, palette?:boolean|integer|{x?,y?,w?,h?,top?:integer (6)}} -> " ++
+        "{images?, width?, height?, diff_pct?, mae?, ref_size?, actual_size?, changed_bbox?, " ++
         "samples?, palette?, attached, text}: view/crop/compare images, sample exact pixel hex/RGBA, " ++
-        "and extract dominant palette colors (max 6 images / 12 MiB per codemode call)." },
+        "and extract dominant palette colors " ++
+        "(crop composes with sample/palette; compare is exclusive; " ++
+        "max 6 images / 12 MiB per codemode call)." },
     .{ "help", "help(query?:string, " ++
         "opts?:{kind?:\"builtin\"|\"mcp\"|\"plugin\", limit?:integer}) | " ++
         "help{load:string|string[], full?:boolean} | help{db:string|string[], full?:boolean} | " ++
@@ -1082,10 +1086,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "img", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "path",     "paths",  "label",     "labels",
-                "max_side", "attach", "crop",      "crops",
-                "compare",  "mode",   "threshold", "sample",
-                "palette",
+                "path",     "paths",   "label", "labels",
+                "max_side", "attach",  "tile",  "crop",
+                "crops",    "compare", "mode",  "threshold",
+                "sample",   "palette",
             },
             .required = &.{},
         },

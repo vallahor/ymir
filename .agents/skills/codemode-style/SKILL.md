@@ -703,9 +703,12 @@ local c = img{path = "shot.png", crops = {{label = "SIDEBAR", x = 0, y = 0, w = 
 -- Visual + numeric diff (mode = "both" | "side_by_side" | "diff" | "metrics")
 local d = img{compare = {ref = "ref.png", actual = "actual.png"}, mode = "both", threshold = 8}
 
--- Zero-vision-token exact eyedropper & palette (attach defaults to false)
-local p = img{path = "shot.png", sample = {{x = 100, y = 700}}, palette = {x = 0, y = 0, w = 296, h = 900, top = 6}}
-return {v = v, c = c, d = d, p = p}
+-- Zero-vision-token exact eyedropper & palette (attach defaults to false; palette=N or {x?,y?,w?,h?,top?})
+local p = img{path = "shot.png", sample = {{x = 100, y = 700}}, palette = 8}
+
+-- Compose crop + palette/sample in one call (palette inherits crop rect when x/y/w/h omitted; tile=false|N caps auto-tiling)
+local cp = img{path = "shot.png", crop = {x = 0, y = 0, w = 296, h = 900, label = "SIDEBAR"}, palette = 6, tile = false}
+return {v = v, c = c, d = d, p = p, cp = cp}
 ```
 
-Limits: max 6 attached images and 12 MiB total base64 payload per codemode call (`max_side` defaults to `1568`, cap `2048`). On text-only models, `img{}` never fails: it sets `attached = 0`, includes a notice in `text`, and returns all numeric metrics normally.
+Limits: max 6 attached images and 12 MiB total base64 payload per codemode call (`max_side` defaults to `1568`, cap `2048`; `tile=false` or `1..6` limits auto-tiling under per-backend byte caps). Single-image calls always expose top-level `width` and `height`. `compare` is mutually exclusive with `path`/`paths`/`crop`/`sample`/`palette`. On text-only models, `img{}` never fails: it sets `attached = 0`, includes a notice in `text`, and returns all numeric metrics normally.

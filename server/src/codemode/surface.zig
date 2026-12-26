@@ -272,6 +272,7 @@ pub const ImgField = enum {
     labels,
     max_side,
     attach,
+    tile,
     crop,
     crops,
     compare,

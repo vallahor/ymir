@@ -221,16 +221,21 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .kind = .builtin,
         .summary = "View/crop images as multimodal attachments, run visual/numeric compare " ++
             "(side_by_side, diff heatmap, metrics), sample pixel hex/RGBA, or extract palette.",
-        .signature = "img{path?, paths?, label?, labels?, max_side?=1568, attach?, crop?, " ++
-            "crops?, compare?={ref,actual}, mode?=\"both\"|\"side_by_side\"|\"diff\"|\"metrics\", " ++
-            "threshold?=8, sample?, palette?}",
+        .signature = "img{path?, paths?, label?, labels?, max_side?=1568, attach?, " ++
+            "tile?=true|N, crop?={x,y,w,h,label?}, crops?, compare?={ref,actual}, " ++
+            "mode?=\"both\"|\"side_by_side\"|\"diff\"|\"metrics\", threshold?=8, " ++
+            "sample?={{x,y},..}, palette?=true|N|{x?,y?,w?,h?,top?}}",
         .example = "local r = img{compare={ref=\"ref.png\", actual=\"actual.png\"}, mode=\"both\"}; return {r = r}",
-        .tags = &.{ "image", "png", "jpeg", "gif", "webp", "screenshot", "crop", "compare", "diff", "color", "palette", "eyedropper", "vision" },
+        .tags = &.{
+            "image",      "png",        "jpeg",    "gif",  "webp",
+            "screenshot", "crop",       "compare", "diff", "color",
+            "palette",    "eyedropper", "vision",  "tile",
+        },
         .args = &.{
-            "path",     "paths",  "label",     "labels",
-            "max_side", "attach", "crop",      "crops",
-            "compare",  "mode",   "threshold", "sample",
-            "palette",
+            "path",     "paths",   "label", "labels",
+            "max_side", "attach",  "tile",  "crop",
+            "crops",    "compare", "mode",  "threshold",
+            "sample",   "palette",
         },
     },
     .{
