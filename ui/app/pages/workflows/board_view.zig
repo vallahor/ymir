@@ -88,12 +88,17 @@ pub fn draw_sidebar(
             .border_1().border_sides(.{ .bottom = true }).border_rgba(tokens.border_soft));
         defer hdr.end(ctx);
 
-        _ = try titan.label(ctx, @src(), "Workflow .zon Files", .{
-            .role = .small,
-            .ink_override = tokens.strong,
-            .wrap = .none,
-        });
-        try titan.spacer(ctx, @src(), .none);
+        {
+            var ttl_tree = elements.open(ctx);
+            const ttl = try ttl_tree.begin_free(ctx, div().at(@src())
+                .flex_1().min_w(0).overflow_hidden());
+            defer ttl.end(ctx);
+            _ = try titan.label(ctx, @src(), "Workflow .zon Files", .{
+                .role = .small,
+                .ink_override = tokens.strong,
+                .wrap = .none,
+            });
+        }
 
         if (try titan.Button.draw(ctx, @src(), "+ New .zon", .{
             .tag = "workflows_new_btn",

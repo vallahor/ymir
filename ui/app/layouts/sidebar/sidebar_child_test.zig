@@ -483,7 +483,9 @@ test "sidebar children: switch owners by run id and show resumed state from the 
         reply(4, "{\"subagents\":[" ++ vanished ++ "]}") ++
         reply(5, "{\"last_seq\":0,\"snapshot\":{\"snapshot_seq\":0,\"session\":" ++ session ++
             ",\"subagents\":[{\"session\":\"other\",\"state\":\"done\"}," ++ roster ++ "]}}") ++
-        reply(6, "{\"session\":" ++ session ++ "}"));
+        reply(6, "{\"session\":" ++ session ++ "}") ++
+        reply(7, "{\"last_seq\":0,\"snapshot\":{\"snapshot_seq\":0,\"session\":" ++
+            "{\"id\":\"wanted\",\"status\":\"idle\",\"last_seq\":0}}}"));
     // The test peer serves only these calls; do not send a settings or grammar request.
     c.served = .empty;
     inline for (.{
@@ -527,10 +529,16 @@ test "sidebar children: switch owners by run id and show resumed state from the 
     const snapshot = "{\"last_seq\":0,\"snapshot\":{\"snapshot_seq\":0,\"session\":" ++
         owner ++ ",\"subagents\":[" ++ present ++ "]}}";
     // The session left stays subscribed in the background (F22): no unsubscribe.
-    try w.interface.writeAll(comptime reply(7, snapshot) ++
-        reply(8, "{\"session\":" ++ owner ++ "}"));
+    try w.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}\n", .{
+        c.next_id,
+        snapshot,
+    });
     try s.click("child_2_1");
     try link.perform(&s.app, &c, arena, project);
+    while (s.app.opening != null) {
+        _ = try link.read_connected(&s.app, &c, arena, project);
+        try link.perform(&s.app, &c, arena, project);
+    }
     try s.frame();
     try T.expectEqualStrings("c", s.app.current().?);
     try T.expectEqual(null, s.app.active_subagent_tab());
