@@ -3,6 +3,7 @@
 //! outcomes and the pre-run check; the catalog only starts and waits for one call.
 const std = @import("std");
 const harness_catalog = @import("../harness/catalog.zig");
+const types = @import("../providers/types.zig");
 
 /// The shown name (`CallName.shown`) of the catalog tool `name`.
 pub fn shown_name(name: []const u8) []const u8 {
@@ -206,6 +207,8 @@ pub const Result = struct {
     nav: []const u8 = "",
     /// The id of the plan this call created (0: none).
     created_plan: i64 = 0,
+    /// Multimodal images attached by `img{}` during the script, in exact attachment order.
+    images: []const types.Image = &.{},
 };
 
 /// One call a script made, for the agent's guide. The strings live with the result.

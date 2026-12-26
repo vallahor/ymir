@@ -12,6 +12,8 @@ pub const Image = struct {
     media_type: []const u8,
     /// Base64 bytes.
     data: []const u8,
+    /// Optional short positional label (e.g. "REF", "ACTUAL", "SIDE-BY-SIDE").
+    label: []const u8 = "",
 };
 
 /// A part of a tool result: text or an image.

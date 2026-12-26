@@ -3007,3 +3007,21 @@ test "wire_acp: serialize session/cancel while a prompt is in flight" {
     const c3 = try adapter.encode(arena, .cancel);
     try testing.expectEqual(@as(usize, 1), c3.lines.len);
 }
+
+test "wire_acp: tool_call_update with MCP image blocks keeps text intact without corrupting JSON" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const line =
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\"," ++
+        "\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-img-1\"," ++
+        "\"status\":\"completed\",\"content\":[" ++
+        "{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"Attached images (in order): [1] REF\"}}," ++
+        "{\"type\":\"content\",\"content\":{\"type\":\"image\",\"data\":\"iVBORw0KGgo=\",\"mimeType\":\"image/png\"}}" ++
+        "]}}}";
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena, line, .{});
+    const upd = wire.json_field(wire.json_field(parsed.value, "params").?, "update").?;
+    const txt = try extract_acp_tool_result(arena, upd);
+    try testing.expectEqualStrings("Attached images (in order): [1] REF", txt);
+}

@@ -61,6 +61,8 @@ const run_dispatch = @import("run_dispatch.zig");
 const string_pattern = @import("../lua/string_pattern.zig");
 const capability_search = @import("capability_search.zig");
 const http_egress = @import("http_egress.zig");
+const img_module = @import("img.zig");
+const types = @import("../providers/types.zig");
 const wait_loop = @import("wait_loop.zig");
 const query_session = @import("../runner/query_session.zig");
 const vault = @import("../vault/root.zig");
@@ -442,6 +444,9 @@ pub const Options = struct {
     /// True: the reader of the result is a model, so a list loop of the script comes back with its
     /// `:map` form. A program that reads the text gets the text only.
     loop_notes: bool = false,
+    /// True when the active model accepts image tool-result blocks.
+    /// False keeps `img{}` non-failing with `attached = 0` and numeric outputs intact.
+    takes_images: bool = true,
 };
 
 pub const McpNamespaceState = mcp_root.NamespaceState;
@@ -958,6 +963,10 @@ const Runner = struct {
     window_reads: std.ArrayList(WindowRead) = .empty,
     /// The regexes with a Lua class (`%w`); one that never matched has a footer note.
     lua_class_uses: std.ArrayList(LuaClassUse) = .empty,
+    /// Multimodal images attached by `img{}` in this script, owned in `runner.arena`.
+    images: std.ArrayList(types.Image) = .empty,
+    /// Cumulative base64 payload bytes across `images` (enforces 12 MiB cap).
+    image_base64_bytes: usize = 0,
     /// Soft-nil method (`nil:helper()` outside pcall) footer notes collected during this run.
     soft_nil_notes: std.ArrayList(eval.SoftNilNote) = .empty,
     soft_nil_count: u32 = 0,
@@ -3545,6 +3554,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     if (has_grep or has_find) try lib.set_fn(ev, ev.globals, "grep", lua_unified_grep);
     if (has_shell) try lib.set_fn(ev, ev.globals, "run", lua_run);
     try lib.set_fn(ev, ev.globals, "http", lua_http);
+    try lib.set_fn(ev, ev.globals, "img", lua_img);
     try lib.set_fn(ev, ev.globals, "help", lua_help);
     try lib.set_fn(ev, ev.globals, "outcome", lua_outcome);
     try lib.set_fn(ev, ev.globals, "retry", lua_retry);
@@ -12552,6 +12562,7 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
         .ops = try arena.dupe(NestedOp, runner.ops[0..runner.ops_len]),
         .ops_dropped = runner.ops_dropped,
         .patch_coverage = try runner.retained_patches.finish(arena),
+        .images = runner.images.items,
     };
 }
 
@@ -13012,6 +13023,7 @@ fn drive_wait_loop(
                     .nested = runner.nested.items,
                     .ops = runner.ops[0..runner.ops_len],
                     .ops_dropped = runner.ops_dropped,
+                    .images = runner.images.items,
                 };
             },
             .finish => break,
@@ -13034,6 +13046,21 @@ fn set_idx(ev: *Eval, tbl: TableId, idx: usize, v: Value) LuaFailure!void {
 
 fn set_idx_str(ev: *Eval, tbl: TableId, idx: usize, s: []const u8) LuaFailure!void {
     try set_idx(ev, tbl, idx, try value.str_copy(&ev.o, ev.arena, s));
+}
+
+fn lua_img(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const io = runner.options.io orelse return eval.throw(ev, "img: not available in this run");
+    const home_env = if (runner.options.env) |*env| env.get("HOME") orelse "" else "";
+    return img_module.call(ev, .{
+        .io = io,
+        .root = runner.options.root,
+        .home_env = home_env,
+        .takes_images = runner.options.takes_images,
+        .result_arena = runner.arena,
+        .images = &runner.images,
+        .total_base64_bytes = &runner.image_base64_bytes,
+    }, args);
 }
 
 fn normalize_root_path(p: []const u8) []const u8 {

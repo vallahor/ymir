@@ -15324,3 +15324,146 @@ test "guide: route parsing strips chunk prefixes and excludes codemode trailers"
         try testing.expectEqualStrings(c.allowed_call, ref.allowed_call);
     }
 }
+
+test "agent core: multi-image codemode attaches N labeled images for vision models and falls back to 0 for text-only" {
+    const MultiImgTools = struct {
+        saw_takes_images: bool = true,
+        fn tools(self: *@This()) tools_module.Tools {
+            return .{ .context = self, .vtable = &.{ .schemas = schemas, .lane = lane, .run = run } };
+        }
+        fn schemas(_: *anyopaque) []const types.ToolSchema {
+            return &.{.{ .name = "codemode", .description = "codemode", .schema = "{}" }};
+        }
+        fn lane(_: *anyopaque, _: catalog.Kind) tools_module.Lane {
+            return .bash;
+        }
+        fn run(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+            call: tools_module.Call,
+            _: *const std.atomic.Value(bool),
+        ) tools_module.Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.saw_takes_images = call.takes_images;
+            const imgs = [_]types.Image{
+                .{ .media_type = "image/png", .data = "AAAA", .label = "REF" },
+                .{ .media_type = "image/png", .data = "BBBB", .label = "ACTUAL" },
+            };
+            return .{
+                .text = "Attached images (in order): [1] REF · [2] ACTUAL",
+                .images = &imgs,
+            };
+        }
+    };
+
+    const anth_frames = [_]fake.Reply{
+        .{ .recorded = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c_cm\",\"name\":\"codemode\",\"input\":{}}}\n\n" ++
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"code\\\":\\\"return img{}\\\"}\"}}\n\n" ++
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n" },
+        .{ .recorded = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" },
+    };
+    const chat_frames = [_]fake.Reply{
+        .{ .script = .{ .tool_name = "codemode", .tool_args = "{\"code\":\"return img{}\"}" } },
+        .{ .script = .{ .text = "done" } },
+    };
+
+    // 1. Vision model (`takes_images() == true`): Anthropic receives both labeled images.
+    {
+        var mt: MultiImgTools = .{};
+        var h: Harness = undefined;
+        try h.start(&anth_frames, false);
+        defer h.close();
+        h.descriptor.wire = .anthropic;
+        h.descriptor.quirks.images = .all;
+        h.native.tools = mt.tools();
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "compare" });
+        try pull(&h.native, &out, null);
+        try h.finish();
+        try testing.expect(mt.saw_takes_images);
+        try testing.expectEqual(@as(usize, 2), h.server.bodies.items.len);
+        const body2 = h.server.bodies.items[1];
+        try testing.expect(std.mem.find(u8, body2, "\"[1] REF\"") != null);
+        try testing.expect(std.mem.find(u8, body2, "\"[2] ACTUAL\"") != null);
+        try testing.expect(std.mem.find(u8, body2, "\"data\":\"AAAA\"") != null);
+        try testing.expect(std.mem.find(u8, body2, "\"data\":\"BBBB\"") != null);
+    }
+
+    // 2. Text-only model (`takes_images() == false`): 0 images attached, notice appended, no error.
+    {
+        var mt: MultiImgTools = .{};
+        var h: Harness = undefined;
+        try h.start(&chat_frames, false);
+        defer h.close();
+        h.descriptor.wire = .chat;
+        h.descriptor.quirks.images = .none;
+        h.native.tools = mt.tools();
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "compare" });
+        try pull(&h.native, &out, null);
+        try h.finish();
+        try testing.expect(!mt.saw_takes_images);
+        try testing.expectEqual(@as(usize, 2), h.server.bodies.items.len);
+        const body2 = h.server.bodies.items[1];
+        try testing.expect(std.mem.find(u8, body2, "image_url") == null);
+        try testing.expect(std.mem.find(u8, body2, "does not accept images") != null);
+    }
+    // 3. Aliased tool name routed to "codemode" via ToolSchema.route_name attaches images too.
+    {
+        const AliasedTools = struct {
+            fn tools(self: *@This()) tools_module.Tools {
+                return .{ .context = self, .vtable = &.{ .schemas = schemas, .lane = lane, .run = run } };
+            }
+            fn schemas(_: *anyopaque) []const types.ToolSchema {
+                return &.{.{
+                    .name = "ymir_codemode_alias",
+                    .route_name = "codemode",
+                    .description = "codemode",
+                    .schema = "{}",
+                }};
+            }
+            fn lane(_: *anyopaque, _: catalog.Kind) tools_module.Lane {
+                return .bash;
+            }
+            fn run(
+                _: *anyopaque,
+                _: std.mem.Allocator,
+                _: tools_module.Call,
+                _: *const std.atomic.Value(bool),
+            ) tools_module.Result {
+                const imgs = [_]types.Image{
+                    .{ .media_type = "image/png", .data = "CCCC", .label = "ROUTED" },
+                };
+                return .{ .text = "Attached images (in order): [1] ROUTED", .images = &imgs };
+            }
+        };
+        const alias_frames = [_]fake.Reply{
+            .{ .recorded = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c_al\",\"name\":\"ymir_codemode_alias\",\"input\":{}}}\n\n" ++
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"code\\\":\\\"return img{}\\\"}\"}}\n\n" ++
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n" },
+            .{ .recorded = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" },
+        };
+        var at: AliasedTools = .{};
+        var h: Harness = undefined;
+        try h.start(&alias_frames, false);
+        defer h.close();
+        h.descriptor.wire = .anthropic;
+        h.descriptor.quirks.images = .all;
+        h.native.tools = at.tools();
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "view" });
+        try pull(&h.native, &out, null);
+        try h.finish();
+        try testing.expectEqual(@as(usize, 2), h.server.bodies.items.len);
+        const body2 = h.server.bodies.items[1];
+        try testing.expect(std.mem.find(u8, body2, "\"[1] ROUTED\"") != null);
+        try testing.expect(std.mem.find(u8, body2, "\"data\":\"CCCC\"") != null);
+    }
+}

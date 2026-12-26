@@ -776,10 +776,10 @@ fn test_check_source(arena: Allocator, parser: *Parser, source: []const u8) !?[]
     const globals = try value.new_table(&objects, arena, 0, .none);
     const dummy = value.bool_value(true);
     for ([_][]const u8{
-        "run",     "read",   "grep",     "files",      "symbols", "db",        "tests",    "git",
-        "edit",    "write",  "http",     "transcript", "help",    "signature", "contract", "skill",
-        "lessons", "lesson", "ask_user", "msg",        "wait",    "subagent",  "workflow", "check",
-        "pcall",   "xpcall", "try",      "text",       "f",
+        "run",   "read",    "grep",   "files",    "symbols",    "db",   "tests",     "git",
+        "edit",  "write",   "http",   "img",      "transcript", "help", "signature", "contract",
+        "skill", "lessons", "lesson", "ask_user", "msg",        "wait", "subagent",  "workflow",
+        "check", "pcall",   "xpcall", "try",      "text",       "f",
     }) |name| {
         try value.raw_set_str(&objects, arena, globals, name, dummy);
     }

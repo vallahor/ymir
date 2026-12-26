@@ -4293,15 +4293,17 @@ const Slot = struct {
     /// stream, so a codemode call runs and reports as a streamed run, as when it starts while
     /// the answer streams; the later calls of the answer run whole.
     first: bool = false,
-    /// The image part of a read of an image, for a model that takes images; null: none.
-    image: ?types.Image = null,
+    /// The image parts of a read or codemode `img{}` call, for a model that takes images.
+    images: []const types.Image = &.{},
     arena: std.heap.ArenaAllocator,
 };
+
+const BATCH_PARTS_MAX: usize = 1 + 6;
 
 const BatchResults = struct {
     memory: std.heap.ArenaAllocator,
     blocks: []types.Block,
-    parts: [][2]types.ResultPart,
+    parts: [][BATCH_PARTS_MAX]types.ResultPart,
 
     fn init(gpa: Allocator, call_count: usize) Allocator.Error!BatchResults {
         assert(call_count <= CALLS_MAX);
@@ -4309,7 +4311,7 @@ const BatchResults = struct {
         errdefer memory.deinit();
         const arena = memory.allocator();
         const blocks = try arena.alloc(types.Block, call_count);
-        const parts = try arena.alloc([2]types.ResultPart, call_count);
+        const parts = try arena.alloc([BATCH_PARTS_MAX]types.ResultPart, call_count);
         return .{ .memory = memory, .blocks = blocks, .parts = parts };
     }
 
@@ -4317,11 +4319,14 @@ const BatchResults = struct {
         var states: [CALLS_MAX]std.heap.ArenaAllocator.State = undefined;
         for (slots, results.blocks, results.parts, 0..) |*slot, *block, *parts, index| {
             const result = slot.result;
+            const img_count = @min(slot.images.len, BATCH_PARTS_MAX - 1);
             parts[0] = .{ .text = result.text };
-            if (slot.image) |image| parts[1] = .{ .image = image };
+            for (slot.images[0..img_count], 0..) |image, i| {
+                parts[1 + i] = .{ .image = image };
+            }
             block.* = .{ .tool_result = .{
                 .call_id = slot.call.id,
-                .parts = parts[0..if (slot.image == null) 1 else 2],
+                .parts = parts[0 .. 1 + img_count],
                 .is_error = result.is_error,
                 .details = result.details,
                 .completed_ms = if (result.streamed) native.stream_answer_ms else null,
@@ -4688,9 +4693,9 @@ fn prepare_finished_batch(
         }
         var text = texts[index];
         if (notes.len > 0) text = try std.mem.concat(arena, u8, &.{ text, "\n", notes });
-        const parts = try arena.alloc(types.ResultPart, if (slot.image == null) 1 else 2);
+        const parts = try arena.alloc(types.ResultPart, 1 + slot.images.len);
         parts[0] = .{ .text = text };
-        if (slot.image) |image| parts[1] = .{ .image = image };
+        for (slot.images, 0..) |image, i| parts[1 + i] = .{ .image = image };
         block.* = .{ .tool_result = .{
             .call_id = slot.call.id,
             .parts = parts,
@@ -4746,7 +4751,7 @@ fn batch_context_tokens(
     const current = try native.context_view(arena, false);
     var batch_tokens: u64 = 0;
     for (slots, texts) |slot, text| {
-        batch_tokens += fold.result_block_tokens(text.len, slot.image != null);
+        batch_tokens += fold.result_block_tokens(text.len, slot.images.len);
     }
     const estimate = fold.tokens(current) + @as(i64, @intCast(batch_tokens));
     const tokens_now = fold.scale_tokens(estimate, native.context_ratio);
@@ -5113,6 +5118,7 @@ fn run_tool(native: *Native, arena: Allocator, call: tools_module.Call) tools_mo
     nested.status = .{ .context = &status, .publish = ToolStatus.publish };
     if (std.mem.eql(u8, call.name, CODEMODE_NAME)) nested.rewind = native.rewind_tools();
     nested.secrets = native.config.secrets;
+    nested.takes_images = native.takes_images();
     return native.tools.run(arena, nested, &native.stop);
 }
 
@@ -5387,6 +5393,7 @@ fn run_one(native: *Native, slot: *Slot, streamed: bool) TurnError!void {
                 .rewind = native.rewind_tools(),
                 .approval = call.approval,
                 .budget_inputs = inputs,
+                .takes_images = native.takes_images(),
             });
         }
         const arena = slot.arena.allocator();
@@ -5626,16 +5633,33 @@ fn run_read(native: *Native, slot: *Slot) void {
     };
     // Without memory for the image the read keeps its refusal, which names the text ways.
     native.read_image(slot) catch |err| switch (err) {
-        error.OutOfMemory => slot.image = null,
+        error.OutOfMemory => slot.images = &.{},
     };
 }
 
-/// A read of an image becomes the image for a model that takes images (read_image.zig).
-/// The conversion comes before the end event, so the event and the history say success.
+/// Converts image outputs from `"read"` or `"codemode"` (`img{}`) into multimodal parts for
+/// models that accept images; on text-only models attaches 0 images without failing.
 fn read_image(native: *Native, slot: *Slot) error{OutOfMemory}!void {
-    if (!std.mem.eql(u8, slot.call.name, "read")) return;
-    if (!native.takes_images()) return;
-    slot.image = try read_image_module.convert(slot.arena.allocator(), native.io, &slot.result);
+    const name = slot.route_name orelse slot.call.name;
+    const is_read = std.mem.eql(u8, name, "read");
+    const is_codemode = std.mem.eql(u8, name, CODEMODE_NAME);
+    if (!is_read and !is_codemode) return;
+    if (!native.takes_images()) {
+        slot.images = &.{};
+        if (slot.result.images.len > 0) {
+            slot.result.images = &.{};
+            if (std.mem.find(u8, slot.result.text, "does not accept images") == null) {
+                const notice = "Active model does not accept images (0 images attached; numeric results returned).";
+                const arena = slot.arena.allocator();
+                slot.result.text = if (slot.result.text.len > 0)
+                    try std.mem.concat(arena, u8, &.{ slot.result.text, "\n", notice })
+                else
+                    notice;
+            }
+        }
+        return;
+    }
+    slot.images = try read_image_module.convert_all(slot.arena.allocator(), native.io, &slot.result);
 }
 
 /// Masks the secrets in a result before its end event, the history and the session see it.
@@ -6180,6 +6204,7 @@ const Collect = struct {
             .steered = &collect.native.steered,
             .approval = .{ .context = collect.native, .wait = nested_approval },
             .budget_inputs = collect.native.budget_inputs(),
+            .takes_images = collect.native.takes_images(),
         };
     }
 

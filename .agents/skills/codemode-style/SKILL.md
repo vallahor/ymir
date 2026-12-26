@@ -688,3 +688,24 @@ server-side pushdown and shared-scan caching:
 - **1-Turn Anti-Bloat Discipline:** pick ONE grain, return 1–2 keys (`<=20–25` rows via `:limit`),
   filter relationally instead of writing 5+ item blacklists, and check `tools/`/`build.zig` in
   parallel before static-scraping computed runtime metrics.
+
+## Images (`img{}`)
+
+Use `img{}` (never `read{}` or external shell tools like `python`, `sips`, or `convert`) to inspect, crop, visually compare, or sample colors from PNG/JPEG/GIF/WebP files:
+
+```lua
+-- View with positional labels (attaches multimodal blocks in order)
+local v = img{paths = {"ref.png", "actual.png"}, labels = {"REF", "ACTUAL"}}
+
+-- 1:1 zoom crops (integer pixels or normalized 0..1 coordinates)
+local c = img{path = "shot.png", crops = {{label = "SIDEBAR", x = 0, y = 0, w = 320, h = 900}}}
+
+-- Visual + numeric diff (mode = "both" | "side_by_side" | "diff" | "metrics")
+local d = img{compare = {ref = "ref.png", actual = "actual.png"}, mode = "both", threshold = 8}
+
+-- Zero-vision-token exact eyedropper & palette (attach defaults to false)
+local p = img{path = "shot.png", sample = {{x = 100, y = 700}}, palette = {x = 0, y = 0, w = 296, h = 900, top = 6}}
+return {v = v, c = c, d = d, p = p}
+```
+
+Limits: max 6 attached images and 12 MiB total base64 payload per codemode call (`max_side` defaults to `1568`, cap `2048`). On text-only models, `img{}` never fails: it sets `attached = 0`, includes a notice in `text`, and returns all numeric metrics normally.

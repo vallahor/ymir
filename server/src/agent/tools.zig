@@ -64,6 +64,8 @@ pub const Call = struct {
     /// The inline output budget the call's run scopes on its own thread (a streamed run too).
     /// Null: the caller's scope, or none.
     budget_inputs: ?context_budget.BudgetInputs = null,
+    /// True when the active model accepts image tool-result blocks.
+    takes_images: bool = true,
 };
 
 /// Sends a call's start to the client. False: it did not show.
@@ -97,6 +99,8 @@ pub const Result = struct {
     tree_after: ?@import("tree_print.zig").Print = null,
     ops: []const types.NestedOp = &.{},
     ops_dropped: u32 = 0,
+    /// Multimodal images attached by the tool (e.g. codemode `img{}`), in order.
+    images: []const types.Image = &.{},
 };
 
 /// The result text of a call that the cancel stopped while it ran.

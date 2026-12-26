@@ -428,11 +428,19 @@ fn block_digest(seed: u64, block: types.Block) u64 {
             r = scalar(r, result.parts.len);
             for (result.parts) |part| switch (part) {
                 .text => |text| r = field(scalar(r, 0), text),
-                .image => |image| r = field(field(scalar(r, 1), image.media_type), image.data),
+                .image => |image| {
+                    var ir = field(field(scalar(r, 1), image.media_type), image.data);
+                    if (image.label.len > 0) ir = field(ir, image.label);
+                    r = ir;
+                },
             };
             break :result r;
         },
-        .image => |image| field(field(h, image.media_type), image.data),
+        .image => |image| blk: {
+            var ih = field(field(h, image.media_type), image.data);
+            if (image.label.len > 0) ih = field(ih, image.label);
+            break :blk ih;
+        },
         .tool_addition => |tool| field(field(field(h, tool.name), tool.description), tool.schema),
         .tool_removal => |name| field(h, name),
         .compaction => |comp| field(field(h, comp.content), comp.signature),

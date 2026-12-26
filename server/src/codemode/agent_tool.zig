@@ -794,6 +794,7 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
         .loop_notes = true,
         .kept = if (tool.outcome.contains(.@"resume")) &tool.kept else null,
         .budget_inputs = call.budget_inputs,
+        .takes_images = call.takes_images,
     };
     if (config.mode == .on and call.rewind != null) {
         pick.rewind = seam.RewindCatalog.init(tool.gpa, tool.io, tool.catalog) catch return null;
@@ -1183,6 +1184,7 @@ fn run_script(
         .bash_preferred = tool.bash_preference(),
         .loop_notes = true,
         .disabled_caps = tool.disabled_caps(),
+        .takes_images = call.takes_images,
     }) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
     const noted = tool.note_run(arena, brake_key, result) catch return .{
         .text = OUT_OF_MEMORY,
@@ -1349,6 +1351,7 @@ fn result_with_details(
         .tree_after = result.tree_after,
         .ops = result.ops,
         .ops_dropped = result.ops_dropped,
+        .images = result.images,
     };
 }
 

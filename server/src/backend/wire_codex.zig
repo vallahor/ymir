@@ -1436,3 +1436,22 @@ test "wire_codex: distinguishes hard usageLimitExceeded from transient 429 rate 
     try testing.expectEqual(wire.LimitStatus.rejected, quota_out.events[0].limit.status);
     try testing.expectEqual(wire.TurnStop.@"error", quota_out.events[1].turn_end.stop);
 }
+
+test "wire_codex: item/completed mcpToolCall with image content blocks decodes cleanly" {
+    var adapter = try CodexAdapter.init(testing.allocator, DEFAULT_TOOL_NAME);
+    defer adapter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const out = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"threadId\":\"thr-1\"," ++
+            "\"item\":{\"type\":\"mcpToolCall\",\"id\":\"mc-1\",\"server\":\"ymir\",\"tool\":\"codemode\"," ++
+            "\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Attached images\"}," ++
+            "{\"type\":\"image\",\"data\":\"iVBORw==\",\"mimeType\":\"image/png\"}]}}}}",
+    );
+    try testing.expectEqual(@as(usize, 0), out.events.len);
+    try testing.expectEqual(@as(usize, 0), out.lines.len);
+}

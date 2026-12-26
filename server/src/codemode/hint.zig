@@ -21,15 +21,15 @@ pub const HELPERS = [_][]const u8{
 
 /// Additional bare globals checked for close typos without altering the recorded HELPERS list.
 const EXTRA_HELPERS = [_][]const u8{
-    "stat",     "disk_free", "read",    "edit",   "write",    "mv",
-    "cp",       "mkdir",     "rm",      "chmod",  "ln",       "touch",
-    "du",       "sha256",    "which",   "diff",   "tar",      "unzip",
-    "grep",     "run",       "http",    "help",   "subagent", "agent",
-    "workflow", "msg",       "wait",    "done",   "changes",  "lessons",
-    "lesson",   "disk",      "remove",  "pick",   "skill",    "continue",
-    "resume",   "ask_user",  "backlog", "branch", "request",  "commitment",
-    "plan",     "contract",  "filter",  "map",    "flat_map", "count",
-    "uniq",     "group_by",  "sort_by", "keys",   "entries",
+    "stat",       "disk_free", "read",     "edit",    "write",  "mv",
+    "cp",         "mkdir",     "rm",       "chmod",   "ln",     "touch",
+    "du",         "sha256",    "which",    "diff",    "tar",    "unzip",
+    "grep",       "run",       "http",     "img",     "help",   "subagent",
+    "agent",      "workflow",  "msg",      "wait",    "done",   "changes",
+    "lessons",    "lesson",    "disk",     "remove",  "pick",   "skill",
+    "continue",   "resume",    "ask_user", "backlog", "branch", "request",
+    "commitment", "plan",      "contract", "filter",  "map",    "flat_map",
+    "count",      "uniq",      "group_by", "sort_by", "keys",   "entries",
 };
 /// The longest name the edit distance compares; a longer one is near no name.
 const NAME_MAX = 64;

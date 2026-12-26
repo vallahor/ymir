@@ -921,7 +921,7 @@ const PromptScan = struct {
 /// module has no list for the call.
 fn foreign_takes(arena: Allocator, call: surface.Call, name: []const u8) !?bool {
     switch (call.helper) {
-        .read, .grep, .edit, .http => return null,
+        .read, .grep, .edit, .http, .img => return null,
         .git, .subagent, .files, .symbols, .db => {
             const key = switch (call.helper) {
                 .files => "files",
@@ -958,7 +958,7 @@ fn call_problem(arena: Allocator, call: surface.Call) !?[]const u8 {
             .git => std.meta.stringToEnum(git_ops.Verb, call.verb) != null,
             .subagent => std.meta.stringToEnum(subagent_module.Verb, call.verb) != null or
                 std.mem.eql(u8, call.verb, WORKFLOW_STAGE_VERB),
-            .read, .grep, .edit, .http, .files, .symbols, .db => true,
+            .read, .grep, .edit, .http, .img, .files, .symbols, .db => true,
         };
         if (!known) return try arena.print("unknown verb {s}", .{call.verb});
     }

@@ -141,15 +141,32 @@ pub const ForceStopResult = struct {
 };
 
 /// Result returned by the runner's codemode callback.
+pub const OwnedImage = struct {
+    media_type: []u8,
+    data: []u8,
+    label: []u8 = &.{},
+
+    pub fn deinit(self: *OwnedImage, gpa: Allocator) void {
+        if (self.media_type.len > 0) gpa.free(self.media_type);
+        if (self.data.len > 0) gpa.free(self.data);
+        if (self.label.len > 0) gpa.free(self.label);
+        self.* = .{ .media_type = &.{}, .data = &.{}, .label = &.{} };
+    }
+};
+
 pub const CallResult = struct {
     text: []u8,
     is_error: bool = false,
     /// Payload classification for dynamic response capping (`.raw` bash/log vs `.code`).
     payload_kind: context_budget.PayloadKind = .code,
+    /// Optional multimodal images attached by codemode `img{}`, owned by `gpa`.
+    images: []OwnedImage = &.{},
 
     pub fn deinit(self: *CallResult, gpa: Allocator) void {
         if (self.text.len > 0) gpa.free(self.text);
-        self.* = .{ .text = &.{}, .is_error = false, .payload_kind = .code };
+        for (self.images) |*img| img.deinit(gpa);
+        if (self.images.len > 0) gpa.free(self.images);
+        self.* = .{ .text = &.{}, .is_error = false, .payload_kind = .code, .images = &.{} };
     }
 };
 
@@ -908,7 +925,7 @@ fn handle_force_stop_call(
                 session_id,
                 result.detail,
             );
-            return format_tool_result(self.gpa, id_json, body, false);
+            return format_tool_result(self.gpa, id_json, body, false, &.{});
         },
         .already_idle => {
             const body = try format_force_stop_status(
@@ -917,7 +934,7 @@ fn handle_force_stop_call(
                 session_id,
                 result.detail,
             );
-            return format_tool_result(self.gpa, id_json, body, false);
+            return format_tool_result(self.gpa, id_json, body, false, &.{});
         },
         .unauthorized => {
             const text = try format_force_stop_error(
@@ -926,7 +943,7 @@ fn handle_force_stop_call(
                 result.detail,
                 "provide a valid authorization token for the owning session.",
             );
-            return format_tool_result(self.gpa, id_json, text, true);
+            return format_tool_result(self.gpa, id_json, text, true, &.{});
         },
         .unknown_session => {
             const text = try format_force_stop_error(
@@ -935,7 +952,7 @@ fn handle_force_stop_call(
                 result.detail,
                 "verify the target session_id and call the owning session MCP server.",
             );
-            return format_tool_result(self.gpa, id_json, text, true);
+            return format_tool_result(self.gpa, id_json, text, true, &.{});
         },
         .missing_session => {
             const text = try format_force_stop_error(
@@ -944,7 +961,7 @@ fn handle_force_stop_call(
                 result.detail,
                 "pass {\"session_id\":\"<id>\"} in force_stop arguments.",
             );
-            return format_tool_result(self.gpa, id_json, text, true);
+            return format_tool_result(self.gpa, id_json, text, true, &.{});
         },
         .unavailable => {
             const text = try format_force_stop_error(
@@ -953,7 +970,7 @@ fn handle_force_stop_call(
                 result.detail,
                 "connect to a session MCP endpoint configured with force_stop support.",
             );
-            return format_tool_result(self.gpa, id_json, text, true);
+            return format_tool_result(self.gpa, id_json, text, true, &.{});
         },
     }
 }
@@ -985,7 +1002,7 @@ fn handle_codemode_call(
                     if (self.config.on_result) |cb| {
                         cb(self.config.ctx, parent_call_id, AGY_INLINE_PYTHON, true);
                     }
-                    return format_tool_result(self.gpa, id_json, AGY_INLINE_PYTHON, true);
+                    return format_tool_result(self.gpa, id_json, AGY_INLINE_PYTHON, true, &.{});
                 }
             },
             .lua_hint => {},
@@ -1049,7 +1066,7 @@ fn handle_codemode_call(
         cb(self.config.ctx, parent_call_id, final_text, result.is_error);
     }
 
-    return format_tool_result(self.gpa, id_json, final_text, result.is_error);
+    return format_tool_result(self.gpa, id_json, final_text, result.is_error, result.images);
 }
 
 const MAX_PIGGYBACK_ENVELOPE_BYTES: usize = 1_500;
@@ -1196,17 +1213,62 @@ fn format_tool_result(
     id_json: []const u8,
     text: []const u8,
     is_error: bool,
+    images: []const OwnedImage,
 ) Allocator.Error![]u8 {
-    return std.fmt.allocPrint(
-        gpa,
-        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"content\":[" ++
-            "{{\"type\":\"text\",\"text\":{f}}}],\"isError\":{s}}}}}",
-        .{
-            id_json,
-            std.json.fmt(text, .{}),
-            if (is_error) "true" else "false",
-        },
+    if (images.len == 0) {
+        return std.fmt.allocPrint(
+            gpa,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"content\":[" ++
+                "{{\"type\":\"text\",\"text\":{f}}}],\"isError\":{s}}}}}",
+            .{
+                id_json,
+                std.json.fmt(text, .{}),
+                if (is_error) "true" else "false",
+            },
+        );
+    }
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    write_tool_result_with_images(&out.writer, id_json, text, is_error, images) catch
+        return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn write_tool_result_with_images(
+    w: *std.Io.Writer,
+    id_json: []const u8,
+    text: []const u8,
+    is_error: bool,
+    images: []const OwnedImage,
+) std.Io.Writer.Error!void {
+    try w.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{f}}}",
+        .{ id_json, std.json.fmt(text, .{}) },
     );
+    for (images, 0..) |img, idx| {
+        if (img.label.len > 0) {
+            try w.print(",{{\"type\":\"text\",\"text\":\"[{d}] ", .{idx + 1});
+            try write_json_inner(w, img.label);
+            try w.writeAll("\"}");
+        }
+        try w.print(
+            ",{{\"type\":\"image\",\"data\":{f},\"mimeType\":{f}}}",
+            .{ std.json.fmt(img.data, .{}), std.json.fmt(img.media_type, .{}) },
+        );
+    }
+    try w.print("],\"isError\":{s}}}}}", .{if (is_error) "true" else "false"});
+}
+
+fn write_json_inner(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
+    for (s) |c_byte| switch (c_byte) {
+        '"' => try w.writeAll("\\\""),
+        '\\' => try w.writeAll("\\\\"),
+        '\n' => try w.writeAll("\\n"),
+        '\r' => try w.writeAll("\\r"),
+        '\t' => try w.writeAll("\\t"),
+        0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f => try w.print("\\u{x:0>4}", .{c_byte}),
+        else => try w.writeByte(c_byte),
+    };
 }
 
 fn acquire_call_turn(self: *McpServer) u64 {
@@ -3440,4 +3502,48 @@ test "mcp_server: read_only_tool advertises MCP readOnlyHint and destructiveHint
     const ann = tools[0].object.get("annotations").?.object;
     try std.testing.expect(ann.get("readOnlyHint").?.bool);
     try std.testing.expect(!ann.get("destructiveHint").?.bool);
+}
+
+test "mcp_server: format_tool_result emits MCP image blocks with labels and stays byte-identical when empty" {
+    const gpa = std.testing.allocator;
+    const plain = try format_tool_result(gpa, "7", "hello", false, &.{});
+    defer gpa.free(plain);
+    try std.testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"isError\":false}}",
+        plain,
+    );
+
+    const imgs = [_]OwnedImage{
+        .{
+            .media_type = try gpa.dupe(u8, "image/png"),
+            .data = try gpa.dupe(u8, "iVBORw=="),
+            .label = try gpa.dupe(u8, "REF"),
+        },
+        .{
+            .media_type = try gpa.dupe(u8, "image/gif"),
+            .data = try gpa.dupe(u8, "R0lGOD=="),
+            .label = &.{},
+        },
+    };
+    var cr: CallResult = .{
+        .text = try gpa.dupe(u8, "Attached images (in order): [1] REF · [2] a.gif"),
+        .images = try gpa.dupe(OwnedImage, &imgs),
+    };
+    defer cr.deinit(gpa);
+
+    const with_imgs = try format_tool_result(gpa, "8", cr.text, false, cr.images);
+    defer gpa.free(with_imgs);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, with_imgs, .{});
+    defer parsed.deinit();
+    const content = parsed.value.object.get("result").?.object.get("content").?.array.items;
+    // [main text, "[1] REF" label text, image 1, image 2 (no label)]
+    try std.testing.expectEqual(@as(usize, 4), content.len);
+    try std.testing.expectEqualStrings("text", content[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("[1] REF", content[1].object.get("text").?.string);
+    try std.testing.expectEqualStrings("image", content[2].object.get("type").?.string);
+    try std.testing.expectEqualStrings("iVBORw==", content[2].object.get("data").?.string);
+    try std.testing.expectEqualStrings("image/png", content[2].object.get("mimeType").?.string);
+    try std.testing.expectEqualStrings("image", content[3].object.get("type").?.string);
+    try std.testing.expectEqualStrings("image/gif", content[3].object.get("mimeType").?.string);
 }

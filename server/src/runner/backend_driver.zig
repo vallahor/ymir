@@ -2997,10 +2997,32 @@ fn run_codemode_cb(
     if (!res.refused and res.ops.len > 0) {
         self.record_codemode_read_streak(res.ops);
     }
+    const owned_text = try gpa.dupe(u8, res.text);
+    errdefer gpa.free(owned_text);
+    var owned_images: []McpServer.OwnedImage = &.{};
+    if (res.images.len > 0) {
+        const list = try gpa.alloc(McpServer.OwnedImage, res.images.len);
+        var built: usize = 0;
+        errdefer {
+            for (list[0..built]) |*img| img.deinit(gpa);
+            gpa.free(list);
+        }
+        for (res.images, list) |src, *dst| {
+            const mt = try gpa.dupe(u8, src.media_type);
+            errdefer gpa.free(mt);
+            const data = try gpa.dupe(u8, src.data);
+            errdefer gpa.free(data);
+            const lbl: []u8 = if (src.label.len > 0) try gpa.dupe(u8, src.label) else &.{};
+            dst.* = .{ .media_type = mt, .data = data, .label = lbl };
+            built += 1;
+        }
+        owned_images = list;
+    }
     return .{
-        .text = try gpa.dupe(u8, res.text),
+        .text = owned_text,
         .is_error = res.is_error,
         .payload_kind = codemode_module.context_budget.classify_ops(res.ops),
+        .images = owned_images,
     };
 }
 

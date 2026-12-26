@@ -1179,3 +1179,25 @@ test "wire_stream_json: maps bare codemode tool name alongside prefixed MCP name
     try testing.expectEqualStrings("tu-bare-1", out.events[0].tool_start.id);
     try testing.expectEqualStrings(wire.CODEMODE_TOOL, out.events[0].tool_start.name);
 }
+
+test "wire_stream_json: tool_result with image blocks preserves text cleanly" {
+    var adapter = try StreamJsonAdapter.init(testing.allocator, DEFAULT_TOOL_NAME);
+    defer adapter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const out = try adapter.decode(
+        arena,
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{" ++
+            "\"type\":\"tool_result\",\"tool_use_id\":\"tu-img-1\",\"content\":[" ++
+            "{\"type\":\"text\",\"text\":\"Attached images (in order): [1] REF\"}," ++
+            "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw==\"}}" ++
+            "]}]}}",
+    );
+    try testing.expectEqual(@as(usize, 1), out.events.len);
+    try testing.expectEqualStrings("tu-img-1", out.events[0].tool_end.id);
+    try testing.expectEqualStrings("Attached images (in order): [1] REF", out.events[0].tool_end.text);
+    try testing.expect(!out.events[0].tool_end.is_error);
+}
