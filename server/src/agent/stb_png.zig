@@ -49,3 +49,12 @@ pub extern "c" fn stbi_write_png_to_func(
     data: ?*const anyopaque,
     stride_in_bytes: isize,
 ) c_int;
+pub extern "c" fn stbi_write_jpg_to_func(
+    func: ?*const stbi_write_func,
+    context: ?*anyopaque,
+    w: c_int,
+    h: c_int,
+    comp: c_int,
+    data: ?*const anyopaque,
+    quality: c_int,
+) c_int;

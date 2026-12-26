@@ -240,6 +240,9 @@ pub const ANTIGRAVITY: Descriptor = .{
     // 9_200 B keeps framing/envelopes below truncation and triggers controlled spill +
     // on_truncated so read dedup never deadlocks on truncated lines.
     .mcp_max_response_bytes = 9_200,
+    // agy 1.6+ offloads MCP `image` blocks above ~10 KB raw without attaching pixels inline to
+    // the model. Capping each block at 9_000 B keeps every attached image visible inline.
+    .mcp_max_image_bytes = 9_000,
     .sandbox_trees = &.{
         "~/.config/antigravity-cli",
         "~/.local/share/antigravity-cli",
@@ -779,6 +782,7 @@ test "backend_products: claude-code and antigravity pass L0 validation" {
     try testing.expectEqualStrings("none", ANTIGRAVITY.levels[0]);
     try testing.expectEqualStrings("max", ANTIGRAVITY.levels[5]);
     try testing.expectEqual(@as(u32, 9_200), ANTIGRAVITY.mcp_max_response_bytes);
+    try testing.expectEqual(@as(u32, 9_000), ANTIGRAVITY.mcp_max_image_bytes);
     try testing.expectEqual(@as(usize, 1), ANTIGRAVITY.env_set.len);
     try testing.expectEqualStrings("AGY_CLI_DISABLE_AUTO_UPDATE", ANTIGRAVITY.env_set[0].key);
     try testing.expectEqualStrings("true", ANTIGRAVITY.env_set[0].value);

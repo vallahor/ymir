@@ -259,6 +259,10 @@ pub const Descriptor = struct {
     /// When `> 0`, the dynamic `ContextBudget` cap for the active model's `context_window` is
     /// clamped to `@min(dynamic_cap, mcp_max_response_bytes)`.
     mcp_max_response_bytes: u32 = 0,
+    /// Transport ceiling in raw bytes per MCP `image` content block (`0` = unlimited).
+    /// When `> 0`, `img{}` compresses (JPEG), tiles, or downscales attached images so every
+    /// emitted block stays at or below this ceiling instead of being dropped by the client.
+    mcp_max_image_bytes: u32 = 0,
     /// Transport ceiling in bytes for an MCP tool's `description` (`0` = unlimited).
     /// When `> 0` and the codemode description exceeds this limit, `render_files` embeds the
     /// full codemode contract inside `system.md` (which is not truncated) and MCP `tools/list`

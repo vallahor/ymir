@@ -60,6 +60,8 @@ pub const Context = struct {
     result_arena: Allocator,
     images: *std.ArrayList(types.Image),
     total_base64_bytes: *usize,
+    /// Per-block raw byte ceiling for MCP backends that drop large inline images (`0` = none).
+    max_image_bytes: u32 = 0,
 };
 
 pub const CompareMode = surface.ImgCompareMode;
@@ -809,6 +811,96 @@ fn decode_rgba(ev: *Eval, file: LoadedFile) LuaFailure!DecodedImage {
     };
 }
 
+const EncodedBlock = struct {
+    bytes: []const u8,
+    mime: []const u8,
+    w: u32,
+    h: u32,
+    label: []const u8,
+    tile_rect: ?PixelRect = null,
+};
+
+const FittedImage = struct {
+    bytes: []const u8,
+    mime: []const u8,
+    w: u32,
+    h: u32,
+};
+
+const DOWNSCALE_STEPS_MAX: usize = 8;
+
+fn resize_rgba(
+    arena: Allocator,
+    rgba: []const u8,
+    w: u32,
+    h: u32,
+    max_side: u32,
+) Allocator.Error!?struct { rgba: []const u8, w: u32, h: u32 } {
+    std.debug.assert(w > 0);
+    std.debug.assert(h > 0);
+    std.debug.assert(max_side > 0);
+    if (@max(w, h) <= max_side) {
+        return .{ .rgba = rgba, .w = w, .h = h };
+    }
+    const factor = @as(f64, @floatFromInt(max_side)) / @as(f64, @floatFromInt(@max(w, h)));
+    const out_w = @max(@as(u32, @intFromFloat(@as(f64, @floatFromInt(w)) * factor + 0.5)), 1);
+    const out_h = @max(@as(u32, @intFromFloat(@as(f64, @floatFromInt(h)) * factor + 0.5)), 1);
+    const scaled_buf = try arena.alloc(u8, @as(usize, out_w) * @as(usize, out_h) * 4);
+    const resized = stb.stbir_resize_uint8_srgb(
+        rgba.ptr,
+        @intCast(w),
+        @intCast(h),
+        0,
+        scaled_buf.ptr,
+        @intCast(out_w),
+        @intCast(out_h),
+        0,
+        stb.STBIR_RGBA,
+    );
+    if (resized == null) return null;
+    return .{ .rgba = scaled_buf, .w = out_w, .h = out_h };
+}
+
+fn encode_png(arena: Allocator, rgba: []const u8, w: u32, h: u32) Allocator.Error!?[]u8 {
+    var png_out: PngOutput = .{ .arena = arena };
+    const stride: isize = @as(isize, @intCast(w)) * 4;
+    const ok = stb.stbi_write_png_to_func(
+        png_write_cb,
+        &png_out,
+        @intCast(w),
+        @intCast(h),
+        RGBA_BYTES,
+        rgba.ptr,
+        stride,
+    );
+    if (png_out.out_of_memory) return error.OutOfMemory;
+    if (ok == 0 or png_out.bytes.items.len == 0) return null;
+    return png_out.bytes.items;
+}
+
+fn encode_jpeg(
+    arena: Allocator,
+    rgba: []const u8,
+    w: u32,
+    h: u32,
+    quality: c_int,
+) Allocator.Error!?[]u8 {
+    std.debug.assert(quality >= 1 and quality <= 100);
+    var jpg_out: PngOutput = .{ .arena = arena };
+    const ok = stb.stbi_write_jpg_to_func(
+        png_write_cb,
+        &jpg_out,
+        @intCast(w),
+        @intCast(h),
+        RGBA_BYTES,
+        rgba.ptr,
+        quality,
+    );
+    if (jpg_out.out_of_memory) return error.OutOfMemory;
+    if (ok == 0 or jpg_out.bytes.items.len == 0) return null;
+    return jpg_out.bytes.items;
+}
+
 fn encode_png_scaled(
     arena: Allocator,
     rgba: []const u8,
@@ -816,44 +908,215 @@ fn encode_png_scaled(
     h: u32,
     max_side: u32,
 ) Allocator.Error!?struct { png: []u8, w: u32, h: u32 } {
-    var out_w: u32 = w;
-    var out_h: u32 = h;
-    var src: []const u8 = rgba;
+    const scaled = (try resize_rgba(arena, rgba, w, h, max_side)) orelse return null;
+    const png = (try encode_png(arena, scaled.rgba, scaled.w, scaled.h)) orelse return null;
+    return .{ .png = png, .w = scaled.w, .h = scaled.h };
+}
 
-    if (@max(w, h) > max_side) {
-        const factor = @as(f64, @floatFromInt(max_side)) / @as(f64, @floatFromInt(@max(w, h)));
-        out_w = @max(@as(u32, @intFromFloat(@as(f64, @floatFromInt(w)) * factor + 0.5)), 1);
-        out_h = @max(@as(u32, @intFromFloat(@as(f64, @floatFromInt(h)) * factor + 0.5)), 1);
-        const scaled_buf = try arena.alloc(u8, @as(usize, out_w) * @as(usize, out_h) * 4);
-        const resized = stb.stbir_resize_uint8_srgb(
-            rgba.ptr,
-            @intCast(w),
-            @intCast(h),
-            0,
-            scaled_buf.ptr,
-            @intCast(out_w),
-            @intCast(out_h),
-            0,
-            stb.STBIR_RGBA,
-        );
-        if (resized == null) return null;
-        src = scaled_buf;
+fn extract_subrect_rgba(
+    arena: Allocator,
+    rgba: []const u8,
+    src_w: u32,
+    rect: PixelRect,
+) Allocator.Error![]u8 {
+    std.debug.assert(rect.w > 0 and rect.h > 0);
+    const out = try arena.alloc(u8, @as(usize, rect.w) * @as(usize, rect.h) * 4);
+    const src_stride = @as(usize, src_w) * 4;
+    const dst_stride = @as(usize, rect.w) * 4;
+    var row: u32 = 0;
+    while (row < rect.h) : (row += 1) {
+        const src_off = (@as(usize, rect.y + row) * src_stride) + (@as(usize, rect.x) * 4);
+        const dst_off = @as(usize, row) * dst_stride;
+        @memcpy(out[dst_off .. dst_off + dst_stride], rgba[src_off .. src_off + dst_stride]);
+    }
+    return out;
+}
+
+fn slots_for_item(used_slots: usize, remaining_items: usize) usize {
+    if (used_slots >= IMAGES_MAX or remaining_items == 0) return 1;
+    const avail = IMAGES_MAX - used_slots;
+    return @max(avail / remaining_items, 1);
+}
+
+fn choose_tile_grid(w: u32, h: u32, max_tiles: usize) struct { cols: u32, rows: u32 } {
+    if (max_tiles >= 6) {
+        return if (w >= h) .{ .cols = 3, .rows = 2 } else .{ .cols = 2, .rows = 3 };
+    }
+    if (max_tiles >= 4) {
+        return .{ .cols = 2, .rows = 2 };
+    }
+    if (max_tiles >= 2) {
+        return if (w >= h) .{ .cols = 2, .rows = 1 } else .{ .cols = 1, .rows = 2 };
+    }
+    return .{ .cols = 1, .rows = 1 };
+}
+
+fn fit_single_block(
+    arena: Allocator,
+    rgba: []const u8,
+    w: u32,
+    h: u32,
+    max_bytes: u32,
+) Allocator.Error!?FittedImage {
+    std.debug.assert(max_bytes > 0);
+    if (try encode_png(arena, rgba, w, h)) |png| {
+        if (png.len <= max_bytes) {
+            return .{ .bytes = png, .mime = "image/png", .w = w, .h = h };
+        }
+    }
+    const base_qualities = [_]c_int{ 82, 72, 60 };
+    for (base_qualities) |q| {
+        if (try encode_jpeg(arena, rgba, w, h, q)) |jpg| {
+            if (jpg.len <= max_bytes) {
+                return .{ .bytes = jpg, .mime = "image/jpeg", .w = w, .h = h };
+            }
+        }
+    }
+    var cur_max: u32 = @max(w, h);
+    var step: usize = 0;
+    while (step < DOWNSCALE_STEPS_MAX and cur_max > 16) : (step += 1) {
+        cur_max = @max((cur_max * 78) / 100, 16);
+        const scaled = (try resize_rgba(arena, rgba, w, h, cur_max)) orelse return null;
+        const step_qualities = [_]c_int{ 72, 55, 40 };
+        for (step_qualities) |q| {
+            if (try encode_jpeg(arena, scaled.rgba, scaled.w, scaled.h, q)) |jpg| {
+                if (jpg.len <= max_bytes) {
+                    return .{
+                        .bytes = jpg,
+                        .mime = "image/jpeg",
+                        .w = scaled.w,
+                        .h = scaled.h,
+                    };
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn prepare_rgba_blocks(
+    ev: *Eval,
+    rgba: []const u8,
+    w: u32,
+    h: u32,
+    max_side: u32,
+    base_label: []const u8,
+    max_image_bytes: u32,
+    max_tiles: usize,
+) LuaFailure![]EncodedBlock {
+    if (max_image_bytes == 0) {
+        const encoded = (try encode_png_scaled(ev.arena, rgba, w, h, max_side)) orelse {
+            return eval.throw(ev, "img: failed to encode PNG");
+        };
+        const out = try ev.arena.alloc(EncodedBlock, 1);
+        out[0] = .{
+            .bytes = encoded.png,
+            .mime = "image/png",
+            .w = encoded.w,
+            .h = encoded.h,
+            .label = base_label,
+        };
+        return out;
     }
 
-    var png_out: PngOutput = .{ .arena = arena };
-    const stride: isize = @as(isize, @intCast(out_w)) * 4;
-    const ok = stb.stbi_write_png_to_func(
-        png_write_cb,
-        &png_out,
-        @intCast(out_w),
-        @intCast(out_h),
-        RGBA_BYTES,
-        src.ptr,
-        stride,
-    );
-    if (png_out.out_of_memory) return error.OutOfMemory;
-    if (ok == 0 or png_out.bytes.items.len == 0) return null;
-    return .{ .png = png_out.bytes.items, .w = out_w, .h = out_h };
+    const scaled = (try resize_rgba(ev.arena, rgba, w, h, max_side)) orelse {
+        return eval.throw(ev, "img: failed to resize image");
+    };
+    if (try encode_png(ev.arena, scaled.rgba, scaled.w, scaled.h)) |png| {
+        if (png.len <= max_image_bytes) {
+            const out = try ev.arena.alloc(EncodedBlock, 1);
+            out[0] = .{
+                .bytes = png,
+                .mime = "image/png",
+                .w = scaled.w,
+                .h = scaled.h,
+                .label = base_label,
+            };
+            return out;
+        }
+    }
+    for ([_]c_int{ 82, 72 }) |q| {
+        if (try encode_jpeg(ev.arena, scaled.rgba, scaled.w, scaled.h, q)) |jpg| {
+            if (jpg.len <= max_image_bytes) {
+                const out = try ev.arena.alloc(EncodedBlock, 1);
+                out[0] = .{
+                    .bytes = jpg,
+                    .mime = "image/jpeg",
+                    .w = scaled.w,
+                    .h = scaled.h,
+                    .label = base_label,
+                };
+                return out;
+            }
+        }
+    }
+
+    if (max_tiles >= 2 and scaled.w >= 64 and scaled.h >= 64) {
+        const grid = choose_tile_grid(scaled.w, scaled.h, max_tiles);
+        const total_tiles: usize = @as(usize, grid.cols) * @as(usize, grid.rows);
+        const out = try ev.arena.alloc(EncodedBlock, total_tiles);
+        var tile_idx: usize = 0;
+        var r: u32 = 0;
+        while (r < grid.rows) : (r += 1) {
+            const y0 = (r * scaled.h) / grid.rows;
+            const y1 = ((r + 1) * scaled.h) / grid.rows;
+            var c: u32 = 0;
+            while (c < grid.cols) : (c += 1) {
+                const x0 = (c * scaled.w) / grid.cols;
+                const x1 = ((c + 1) * scaled.w) / grid.cols;
+                const trect: PixelRect = .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+                const tile_rgba = try extract_subrect_rgba(ev.arena, scaled.rgba, scaled.w, trect);
+                const fitted = (try fit_single_block(
+                    ev.arena,
+                    tile_rgba,
+                    trect.w,
+                    trect.h,
+                    max_image_bytes,
+                )) orelse {
+                    return eval.throw(ev, try ev.arena.print(
+                        "img: failed to fit tile into {d}-byte backend block limit",
+                        .{max_image_bytes},
+                    ));
+                };
+                const tile_lbl = try ev.arena.print(
+                    "{s} [tile {d},{d}/{d}x{d}]",
+                    .{ base_label, r + 1, c + 1, grid.rows, grid.cols },
+                );
+                out[tile_idx] = .{
+                    .bytes = fitted.bytes,
+                    .mime = fitted.mime,
+                    .w = fitted.w,
+                    .h = fitted.h,
+                    .label = tile_lbl,
+                    .tile_rect = trect,
+                };
+                tile_idx += 1;
+            }
+        }
+        return out;
+    }
+
+    const fitted = (try fit_single_block(
+        ev.arena,
+        scaled.rgba,
+        scaled.w,
+        scaled.h,
+        max_image_bytes,
+    )) orelse {
+        return eval.throw(ev, try ev.arena.print(
+            "img: failed to fit image into {d}-byte backend block limit",
+            .{max_image_bytes},
+        ));
+    };
+    const out = try ev.arena.alloc(EncodedBlock, 1);
+    out[0] = .{
+        .bytes = fitted.bytes,
+        .mime = fitted.mime,
+        .w = fitted.w,
+        .h = fitted.h,
+        .label = base_label,
+    };
+    return out;
 }
 
 fn prepare_view_bytes(
@@ -887,14 +1150,64 @@ fn prepare_view_bytes(
             out_h = scaled.h;
         }
     }
-
     if (out_bytes.len > READ_IMAGE_MAX) {
         return eval.throw(ev, try ev.arena.print(
-            "img: '{s}' ({d} bytes) exceeds per-image limit ({d} bytes); try crop or smaller max_side",
+            "img: '{s}' ({d} bytes) still exceeds per-image limit ({d} bytes); try a smaller max_side or crop",
             .{ file.display_path, out_bytes.len, READ_IMAGE_MAX },
         ));
     }
     return .{ .bytes = out_bytes, .mime = out_mime, .w = out_w, .h = out_h };
+}
+
+fn prepare_view_blocks(
+    ev: *Eval,
+    file: LoadedFile,
+    max_side: u32,
+    base_label: []const u8,
+    max_image_bytes: u32,
+    max_tiles: usize,
+) LuaFailure![]EncodedBlock {
+    if (max_image_bytes == 0) {
+        const prep = try prepare_view_bytes(ev, file, max_side);
+        const out = try ev.arena.alloc(EncodedBlock, 1);
+        out[0] = .{
+            .bytes = prep.bytes,
+            .mime = prep.mime,
+            .w = prep.w,
+            .h = prep.h,
+            .label = base_label,
+        };
+        return out;
+    }
+    if (file.bytes.len <= max_image_bytes and @max(file.width, file.height) <= max_side) {
+        const out = try ev.arena.alloc(EncodedBlock, 1);
+        out[0] = .{
+            .bytes = file.bytes,
+            .mime = file.format.mime(),
+            .w = file.width,
+            .h = file.height,
+            .label = base_label,
+        };
+        return out;
+    }
+    if (!file.format.supports_pixels()) {
+        return eval.throw(ev, try ev.arena.print(
+            "img: '{s}' ({s}, {d} bytes) exceeds {d}-byte backend block limit; convert to PNG or JPEG",
+            .{ file.display_path, file.format.mime(), file.bytes.len, max_image_bytes },
+        ));
+    }
+    const decoded = try decode_rgba(ev, file);
+    defer decoded.deinit();
+    return prepare_rgba_blocks(
+        ev,
+        decoded.rgba,
+        decoded.w,
+        decoded.h,
+        max_side,
+        base_label,
+        max_image_bytes,
+        max_tiles,
+    );
 }
 
 fn attach_image(
@@ -904,10 +1217,14 @@ fn attach_image(
     mime: []const u8,
     label: []const u8,
 ) LuaFailure!usize {
-    if (raw_bytes.len > READ_IMAGE_MAX) {
+    const effective_max: usize = if (ctx.max_image_bytes > 0)
+        @min(@as(usize, READ_IMAGE_MAX), @as(usize, ctx.max_image_bytes))
+    else
+        READ_IMAGE_MAX;
+    if (raw_bytes.len > effective_max) {
         return eval.throw(ev, try ev.arena.print(
             "img: encoded image ({d} bytes) exceeds per-image limit ({d} bytes)",
-            .{ raw_bytes.len, READ_IMAGE_MAX },
+            .{ raw_bytes.len, effective_max },
         ));
     }
     if (ctx.images.items.len >= IMAGES_MAX) {
@@ -954,57 +1271,72 @@ fn run_view(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
     const items_tbl = try new_arr_table(ev, parsed.paths.len);
     var summary: std.ArrayList(u8) = .empty;
     var attached_count: usize = 0;
+    var item_out_idx: usize = 0;
 
     for (parsed.paths, 0..) |raw_path, idx| {
         const file = try read_guarded_image(ev, ctx, raw_path);
         const explicit_label = if (idx < parsed.labels.len) parsed.labels[idx] else "";
         const display_label = if (explicit_label.len > 0) explicit_label else raw_path;
 
-        var sent_bytes: usize = file.bytes.len;
-        var sent_mime: []const u8 = file.format.mime();
-        var sent_w: u32 = file.width;
-        var sent_h: u32 = file.height;
-        var did_attach = false;
-        var slot_idx: usize = 0;
-
         if (can_attach) {
-            const prep = try prepare_view_bytes(ev, file, parsed.max_side);
-            sent_bytes = prep.bytes.len;
-            sent_mime = prep.mime;
-            sent_w = prep.w;
-            sent_h = prep.h;
-            slot_idx = try attach_image(ev, ctx, prep.bytes, prep.mime, display_label);
-            did_attach = true;
-            attached_count += 1;
-        }
+            const tile_budget = slots_for_item(ctx.images.items.len, parsed.paths.len - idx);
+            const blocks = try prepare_view_blocks(
+                ev,
+                file,
+                parsed.max_side,
+                display_label,
+                ctx.max_image_bytes,
+                tile_budget,
+            );
+            for (blocks) |blk| {
+                const slot_idx = try attach_image(ev, ctx, blk.bytes, blk.mime, blk.label);
+                attached_count += 1;
+                item_out_idx += 1;
 
-        const item = try new_obj_table(ev);
-        try set_str(ev, item, "path", raw_path);
-        try set_int(ev, item, "width", sent_w);
-        try set_int(ev, item, "height", sent_h);
-        try set_str(ev, item, "mime", sent_mime);
-        try set_int(ev, item, "bytes", sent_bytes);
-        try set_str(ev, item, "label", explicit_label);
-        try set_bool(ev, item, "attached", did_attach);
-        try set_idx(ev, items_tbl, idx + 1, table_val(item));
+                const item = try new_obj_table(ev);
+                try set_str(ev, item, "path", raw_path);
+                try set_int(ev, item, "width", blk.w);
+                try set_int(ev, item, "height", blk.h);
+                try set_str(ev, item, "mime", blk.mime);
+                try set_int(ev, item, "bytes", blk.bytes.len);
+                const out_label = if (blocks.len > 1) blk.label else explicit_label;
+                try set_str(ev, item, "label", out_label);
+                try set_bool(ev, item, "attached", true);
+                try set_idx(ev, items_tbl, item_out_idx, table_val(item));
 
-        if (did_attach) {
-            if (attached_count == 1) {
-                try summary.appendSlice(ev.arena, "Attached images (in order): ");
-            } else {
-                try summary.appendSlice(ev.arena, " · ");
+                if (attached_count == 1) {
+                    try summary.appendSlice(ev.arena, "Attached images (in order): ");
+                } else {
+                    try summary.appendSlice(ev.arena, " · ");
+                }
+                if (blocks.len > 1) {
+                    try summary.appendSlice(ev.arena, try ev.arena.print(
+                        "[{d}] {s} ({d}x{d})",
+                        .{ slot_idx, blk.label, blk.w, blk.h },
+                    ));
+                } else if (explicit_label.len > 0) {
+                    try summary.appendSlice(ev.arena, try ev.arena.print(
+                        "[{d}] {s} ({s}, {d}x{d})",
+                        .{ slot_idx, explicit_label, raw_path, blk.w, blk.h },
+                    ));
+                } else {
+                    try summary.appendSlice(ev.arena, try ev.arena.print(
+                        "[{d}] {s} ({d}x{d})",
+                        .{ slot_idx, raw_path, blk.w, blk.h },
+                    ));
+                }
             }
-            if (explicit_label.len > 0) {
-                try summary.appendSlice(ev.arena, try ev.arena.print(
-                    "[{d}] {s} ({s}, {d}x{d})",
-                    .{ slot_idx, explicit_label, raw_path, sent_w, sent_h },
-                ));
-            } else {
-                try summary.appendSlice(ev.arena, try ev.arena.print(
-                    "[{d}] {s} ({d}x{d})",
-                    .{ slot_idx, raw_path, sent_w, sent_h },
-                ));
-            }
+        } else {
+            item_out_idx += 1;
+            const item = try new_obj_table(ev);
+            try set_str(ev, item, "path", raw_path);
+            try set_int(ev, item, "width", file.width);
+            try set_int(ev, item, "height", file.height);
+            try set_str(ev, item, "mime", file.format.mime());
+            try set_int(ev, item, "bytes", file.bytes.len);
+            try set_str(ev, item, "label", explicit_label);
+            try set_bool(ev, item, "attached", false);
+            try set_idx(ev, items_tbl, item_out_idx, table_val(item));
         }
     }
 
@@ -1025,46 +1357,41 @@ fn run_view(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
 }
 
 // ---------------------------------------------------------------------------
-// Operation 2: Crop / 1:1 zoom
+// Operation 2: Crop 1 or more regions
 // ---------------------------------------------------------------------------
 
-pub fn resolve_rect(rect: RectInput, img_w: u32, img_h: u32) PixelRect {
-    std.debug.assert(img_w > 0 and img_h > 0);
-    std.debug.assert(std.math.isFinite(rect.x) and std.math.isFinite(rect.y));
-    std.debug.assert(std.math.isFinite(rect.w) and std.math.isFinite(rect.h));
-    const is_normalized = rect.x >= 0.0 and rect.y >= 0.0 and
-        rect.x <= 1.0 and rect.y <= 1.0 and rect.w <= 1.0 and rect.h <= 1.0;
-    const fw: f64 = @floatFromInt(img_w);
-    const fh: f64 = @floatFromInt(img_h);
+fn resolve_coord(val: f64, dim: u32) u32 {
+    if (!std.math.isFinite(val) or val <= 0.0) return 0;
+    const dim_f = @as(f64, @floatFromInt(dim));
+    if (val > 0.0 and val < 1.0) {
+        const px = @as(u32, @intFromFloat(@min(val * dim_f + 0.5, dim_f)));
+        return @min(px, dim);
+    }
+    if (val >= dim_f) return dim;
+    return @min(@as(u32, @intFromFloat(val + 0.5)), dim);
+}
 
-    const fx: f64 = if (is_normalized)
-        @round(std.math.clamp(rect.x, 0.0, 1.0) * fw)
-    else
-        @floor(std.math.clamp(rect.x, 0.0, fw - 1.0));
-    const fy: f64 = if (is_normalized)
-        @round(std.math.clamp(rect.y, 0.0, 1.0) * fh)
-    else
-        @floor(std.math.clamp(rect.y, 0.0, fh - 1.0));
+fn resolve_extent(val: f64, dim: u32, start: u32) u32 {
+    const avail = if (start < dim) dim - start else 1;
+    if (!std.math.isFinite(val) or val <= 0.0) return 1;
+    const dim_f = @as(f64, @floatFromInt(dim));
+    const raw: u32 = if (val > 0.0 and val <= 1.0) blk: {
+        break :blk @max(@as(u32, @intFromFloat(@min(val * dim_f + 0.5, dim_f))), 1);
+    } else blk: {
+        if (val >= dim_f) break :blk dim;
+        break :blk @max(@as(u32, @intFromFloat(val + 0.5)), 1);
+    };
+    return @min(raw, avail);
+}
 
-    const cx: u32 = @intFromFloat(std.math.clamp(fx, 0.0, fw - 1.0));
-    const cy: u32 = @intFromFloat(std.math.clamp(fy, 0.0, fh - 1.0));
-    const max_w: u32 = img_w - cx;
-    const max_h: u32 = img_h - cy;
-    const fmax_w: f64 = @floatFromInt(max_w);
-    const fmax_h: f64 = @floatFromInt(max_h);
-
-    const raw_w: f64 = if (is_normalized)
-        @round(std.math.clamp(rect.w, 0.0, 1.0) * fw)
-    else
-        @round(std.math.clamp(rect.w, 1.0, fmax_w));
-    const raw_h: f64 = if (is_normalized)
-        @round(std.math.clamp(rect.h, 0.0, 1.0) * fh)
-    else
-        @round(std.math.clamp(rect.h, 1.0, fmax_h));
-
-    const cw: u32 = @intFromFloat(std.math.clamp(raw_w, 1.0, fmax_w));
-    const ch: u32 = @intFromFloat(std.math.clamp(raw_h, 1.0, fmax_h));
-    return .{ .x = cx, .y = cy, .w = cw, .h = ch };
+pub fn resolve_rect(in: RectInput, img_w: u32, img_h: u32) PixelRect {
+    std.debug.assert(img_w > 0);
+    std.debug.assert(img_h > 0);
+    const x = @min(resolve_coord(in.x, img_w), img_w - 1);
+    const y = @min(resolve_coord(in.y, img_h), img_h - 1);
+    const w = resolve_extent(in.w, img_w, x);
+    const h = resolve_extent(in.h, img_h, y);
+    return .{ .x = x, .y = y, .w = w, .h = h };
 }
 
 fn run_crops(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
@@ -1085,61 +1412,79 @@ fn run_crops(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
     const items_tbl = try new_arr_table(ev, parsed.crops.len);
     var summary: std.ArrayList(u8) = .empty;
     var attached_count: usize = 0;
+    var item_out_idx: usize = 0;
 
     for (parsed.crops, 0..) |crop_in, idx| {
         const pr = resolve_rect(crop_in, decoded.w, decoded.h);
-        const crop_buf = try ev.arena.alloc(u8, @as(usize, pr.w) * @as(usize, pr.h) * 4);
-        const src_stride = @as(usize, decoded.w) * 4;
-        const dst_stride = @as(usize, pr.w) * 4;
-        var row: u32 = 0;
-        while (row < pr.h) : (row += 1) {
-            const src_off = (@as(usize, pr.y + row) * src_stride) + (@as(usize, pr.x) * 4);
-            const dst_off = @as(usize, row) * dst_stride;
-            @memcpy(crop_buf[dst_off .. dst_off + dst_stride], decoded.rgba[src_off .. src_off + dst_stride]);
-        }
-
-        const encoded = (try encode_png_scaled(ev.arena, crop_buf, pr.w, pr.h, parsed.max_side)) orelse {
-            return eval.throw(ev, "img: failed to encode cropped PNG");
-        };
+        const crop_buf = try extract_subrect_rgba(ev.arena, decoded.rgba, decoded.w, pr);
         const label = if (crop_in.label.len > 0)
             crop_in.label
         else
             try ev.arena.print("CROP {d}", .{idx + 1});
 
-        var did_attach = false;
-        var slot_idx: usize = 0;
         if (can_attach) {
-            slot_idx = try attach_image(ev, ctx, encoded.png, "image/png", label);
-            did_attach = true;
-            attached_count += 1;
-        }
+            const tile_budget = slots_for_item(ctx.images.items.len, parsed.crops.len - idx);
+            const blocks = try prepare_rgba_blocks(
+                ev,
+                crop_buf,
+                pr.w,
+                pr.h,
+                parsed.max_side,
+                label,
+                ctx.max_image_bytes,
+                tile_budget,
+            );
+            for (blocks) |blk| {
+                const slot_idx = try attach_image(ev, ctx, blk.bytes, blk.mime, blk.label);
+                attached_count += 1;
+                item_out_idx += 1;
 
-        const item = try new_obj_table(ev);
-        try set_str(ev, item, "path", raw_path);
-        try set_int(ev, item, "width", encoded.w);
-        try set_int(ev, item, "height", encoded.h);
-        try set_str(ev, item, "mime", "image/png");
-        try set_int(ev, item, "bytes", encoded.png.len);
-        try set_str(ev, item, "label", label);
-        try set_bool(ev, item, "attached", did_attach);
-        const rect_tbl = try new_obj_table(ev);
-        try set_int(ev, rect_tbl, "x", pr.x);
-        try set_int(ev, rect_tbl, "y", pr.y);
-        try set_int(ev, rect_tbl, "w", pr.w);
-        try set_int(ev, rect_tbl, "h", pr.h);
-        try set_val(ev, item, "crop", table_val(rect_tbl));
-        try set_idx(ev, items_tbl, idx + 1, table_val(item));
+                const item = try new_obj_table(ev);
+                try set_str(ev, item, "path", raw_path);
+                try set_int(ev, item, "width", blk.w);
+                try set_int(ev, item, "height", blk.h);
+                try set_str(ev, item, "mime", blk.mime);
+                try set_int(ev, item, "bytes", blk.bytes.len);
+                try set_str(ev, item, "label", blk.label);
+                try set_bool(ev, item, "attached", true);
+                const rect_tbl = try new_obj_table(ev);
+                try set_int(ev, rect_tbl, "x", pr.x);
+                try set_int(ev, rect_tbl, "y", pr.y);
+                try set_int(ev, rect_tbl, "w", pr.w);
+                try set_int(ev, rect_tbl, "h", pr.h);
+                try set_val(ev, item, "crop", table_val(rect_tbl));
+                try set_idx(ev, items_tbl, item_out_idx, table_val(item));
 
-        if (did_attach) {
-            if (attached_count == 1) {
-                try summary.appendSlice(ev.arena, "Attached images (in order): ");
-            } else {
-                try summary.appendSlice(ev.arena, " · ");
+                if (attached_count == 1) {
+                    try summary.appendSlice(ev.arena, "Attached images (in order): ");
+                } else {
+                    try summary.appendSlice(ev.arena, " · ");
+                }
+                try summary.appendSlice(ev.arena, try ev.arena.print(
+                    "[{d}] {s} ({s} @{d},{d} {d}x{d})",
+                    .{ slot_idx, blk.label, raw_path, pr.x, pr.y, blk.w, blk.h },
+                ));
             }
-            try summary.appendSlice(ev.arena, try ev.arena.print(
-                "[{d}] {s} ({s} @{d},{d} {d}x{d})",
-                .{ slot_idx, label, raw_path, pr.x, pr.y, encoded.w, encoded.h },
-            ));
+        } else {
+            const encoded = (try encode_png_scaled(ev.arena, crop_buf, pr.w, pr.h, parsed.max_side)) orelse {
+                return eval.throw(ev, "img: failed to encode cropped PNG");
+            };
+            item_out_idx += 1;
+            const item = try new_obj_table(ev);
+            try set_str(ev, item, "path", raw_path);
+            try set_int(ev, item, "width", encoded.w);
+            try set_int(ev, item, "height", encoded.h);
+            try set_str(ev, item, "mime", "image/png");
+            try set_int(ev, item, "bytes", encoded.png.len);
+            try set_str(ev, item, "label", label);
+            try set_bool(ev, item, "attached", false);
+            const rect_tbl = try new_obj_table(ev);
+            try set_int(ev, rect_tbl, "x", pr.x);
+            try set_int(ev, rect_tbl, "y", pr.y);
+            try set_int(ev, rect_tbl, "w", pr.w);
+            try set_int(ev, rect_tbl, "h", pr.h);
+            try set_val(ev, item, "crop", table_val(rect_tbl));
+            try set_idx(ev, items_tbl, item_out_idx, table_val(item));
         }
     }
 
@@ -1405,28 +1750,49 @@ fn run_compare(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
 
     if (can_attach and want_sbs) {
         const sbs = try build_side_by_side_rgba(ev.arena, ref_img, act_img);
-        const encoded = (try encode_png_scaled(ev.arena, sbs.rgba, sbs.w, sbs.h, parsed.max_side)) orelse {
-            return eval.throw(ev, "img: failed to encode side-by-side PNG");
-        };
-        const lbl = "SIDE-BY-SIDE (left=REF, right=ACTUAL)";
-        const slot = try attach_image(ev, ctx, encoded.png, "image/png", lbl);
-        attached_count += 1;
-        try index_line.appendSlice(ev.arena, try ev.arena.print("[{d}] {s}", .{ slot, lbl }));
+        const rem_items: usize = 1 + @as(usize, @intFromBool(want_diff));
+        const tile_budget = slots_for_item(ctx.images.items.len, rem_items);
+        const blocks = try prepare_rgba_blocks(
+            ev,
+            sbs.rgba,
+            sbs.w,
+            sbs.h,
+            parsed.max_side,
+            "SIDE-BY-SIDE (left=REF, right=ACTUAL)",
+            ctx.max_image_bytes,
+            tile_budget,
+        );
+        for (blocks) |blk| {
+            const slot = try attach_image(ev, ctx, blk.bytes, blk.mime, blk.label);
+            attached_count += 1;
+            if (index_line.items.len > 0) try index_line.appendSlice(ev.arena, " · ");
+            try index_line.appendSlice(ev.arena, try ev.arena.print("[{d}] {s}", .{ slot, blk.label }));
+        }
     }
 
     if (can_attach and want_diff) {
         const heat = try build_diff_heatmap_rgba(ev.arena, ref_img, act_img, parsed.threshold);
-        const encoded = (try encode_png_scaled(ev.arena, heat.rgba, heat.w, heat.h, parsed.max_side)) orelse {
-            return eval.throw(ev, "img: failed to encode diff heatmap PNG");
-        };
         const lbl = try ev.arena.print(
             "DIFF HEATMAP (divergent pixels highlighted, diff_pct={d:.1}%)",
             .{m.diff_pct},
         );
-        const slot = try attach_image(ev, ctx, encoded.png, "image/png", lbl);
-        attached_count += 1;
-        if (index_line.items.len > 0) try index_line.appendSlice(ev.arena, " · ");
-        try index_line.appendSlice(ev.arena, try ev.arena.print("[{d}] {s}", .{ slot, lbl }));
+        const tile_budget = slots_for_item(ctx.images.items.len, 1);
+        const blocks = try prepare_rgba_blocks(
+            ev,
+            heat.rgba,
+            heat.w,
+            heat.h,
+            parsed.max_side,
+            lbl,
+            ctx.max_image_bytes,
+            tile_budget,
+        );
+        for (blocks) |blk| {
+            const slot = try attach_image(ev, ctx, blk.bytes, blk.mime, blk.label);
+            attached_count += 1;
+            if (index_line.items.len > 0) try index_line.appendSlice(ev.arena, " · ");
+            try index_line.appendSlice(ev.arena, try ev.arena.print("[{d}] {s}", .{ slot, blk.label }));
+        }
     }
 
     var text_buf: std.ArrayList(u8) = .empty;
@@ -1508,17 +1874,30 @@ fn run_inspect(ev: *Eval, ctx: Context, parsed: ParsedArgs) LuaFailure!TableId {
     var text_buf: std.ArrayList(u8) = .empty;
 
     if (can_attach) {
-        const prep = try prepare_view_bytes(ev, file, parsed.max_side);
         const display_label = if (parsed.labels.len > 0 and parsed.labels[0].len > 0)
             parsed.labels[0]
         else
             raw_path;
-        const slot = try attach_image(ev, ctx, prep.bytes, prep.mime, display_label);
-        attached_count = 1;
-        try text_buf.appendSlice(ev.arena, try ev.arena.print(
-            "Attached images (in order): [{d}] {s} ({d}x{d})\n",
-            .{ slot, display_label, prep.w, prep.h },
-        ));
+        const tile_budget = slots_for_item(ctx.images.items.len, 1);
+        const blocks = try prepare_view_blocks(
+            ev,
+            file,
+            parsed.max_side,
+            display_label,
+            ctx.max_image_bytes,
+            tile_budget,
+        );
+        try text_buf.appendSlice(ev.arena, "Attached images (in order): ");
+        for (blocks) |blk| {
+            const slot = try attach_image(ev, ctx, blk.bytes, blk.mime, blk.label);
+            if (attached_count > 0) try text_buf.appendSlice(ev.arena, " · ");
+            attached_count += 1;
+            try text_buf.appendSlice(ev.arena, try ev.arena.print(
+                "[{d}] {s} ({d}x{d})",
+                .{ slot, blk.label, blk.w, blk.h },
+            ));
+        }
+        try text_buf.append(ev.arena, '\n');
     } else if (want_attach and !ctx.takes_images) {
         try text_buf.appendSlice(ev.arena, TEXT_ONLY_NOTICE);
         try text_buf.append(ev.arena, '\n');
@@ -2129,4 +2508,78 @@ test "img{}: extreme float bounds clamp safely and failed calls roll back partia
     try testing.expect(std.mem.find(u8, r_rollback.text, "bv: false") != null);
     try testing.expect(std.mem.find(u8, r_rollback.text, "bs: false") != null);
     try testing.expect(std.mem.find(u8, r_rollback.text, "bc: false") != null);
+}
+test "img{}: backend max_image_bytes fits large PNGs into <=9KB JPEG/tiled blocks" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+
+    // Build a high-entropy 640x400 RGBA image whose lossless PNG is well above 9_000 bytes.
+    const w: u32 = 640;
+    const h: u32 = 400;
+    const rgba = try arena.alloc(u8, @as(usize, w) * @as(usize, h) * 4);
+    var prng = std.Random.DefaultPrng.init(0x5eed1234);
+    const rand = prng.random();
+    var y: u32 = 0;
+    while (y < h) : (y += 1) {
+        var x: u32 = 0;
+        while (x < w) : (x += 1) {
+            const off = (@as(usize, y) * @as(usize, w) + @as(usize, x)) * 4;
+            rgba[off + 0] = @intCast((x * 3 + y * 5 + rand.int(u8)) & 0xFF);
+            rgba[off + 1] = @intCast((x * 7 + y * 2 + rand.int(u8)) & 0xFF);
+            rgba[off + 2] = @intCast((x * 11 + y * 13 + rand.int(u8)) & 0xFF);
+            rgba[off + 3] = 255;
+        }
+    }
+    const big_png = (try encode_png(arena, rgba, w, h)).?;
+    try testing.expect(big_png.len > 50_000);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "noisy.png", .data = big_png });
+
+    const small_png = try test_make_png(arena, 16, 16, .{ 0xAA, 0x55, 0x22, 0xFF }, null);
+    try testing.expect(small_png.len < 9_000);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "tiny.png", .data = small_png });
+
+    // Under Antigravity's 9_000-byte per-block cap:
+    // 1. Small PNG stays lossless PNG in 1 block.
+    // 2. Large noisy PNG splits into <=6 tiles, every decoded block <= 9_000 bytes.
+    const guard = codemode.ImageBudgetGuard.enter(9_000);
+    defer guard.exit();
+
+    const r_small = try run_img_script(arena, root,
+        \\return img{path="tiny.png"}
+    , true, null);
+    try testing.expect(!r_small.failed);
+    try testing.expectEqual(@as(usize, 1), r_small.images.len);
+    try testing.expectEqualStrings("image/png", r_small.images[0].media_type);
+
+    const r_big = try run_img_script(arena, root,
+        \\return img{path="noisy.png", label="NOISY"}
+    , true, null);
+    try testing.expect(!r_big.failed);
+    try testing.expect(r_big.images.len >= 2 and r_big.images.len <= IMAGES_MAX);
+    const dec = std.base64.standard.Decoder;
+    for (r_big.images) |attached_img| {
+        const raw_len = try dec.calcSizeForSlice(attached_img.data);
+        try testing.expect(raw_len > 0 and raw_len <= 9_000);
+        try testing.expect(
+            std.mem.eql(u8, attached_img.media_type, "image/jpeg") or
+                std.mem.eql(u8, attached_img.media_type, "image/png"),
+        );
+        try testing.expect(std.mem.find(u8, attached_img.label, "[tile ") != null);
+    }
+
+    // 3. Compare mode="both" respects both IMAGES_MAX and the 9_000-byte per-block cap.
+    const r_cmp = try run_img_script(arena, root,
+        \\return img{compare={ref="noisy.png", actual="noisy.png"}, mode="both"}
+    , true, null);
+    try testing.expect(!r_cmp.failed);
+    try testing.expect(r_cmp.images.len >= 2 and r_cmp.images.len <= IMAGES_MAX);
+    for (r_cmp.images) |attached_img| {
+        const raw_len = try dec.calcSizeForSlice(attached_img.data);
+        try testing.expect(raw_len > 0 and raw_len <= 9_000);
+    }
 }

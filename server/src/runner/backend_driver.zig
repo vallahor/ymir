@@ -2969,6 +2969,8 @@ fn run_codemode_cb(
     defer arena_state.deinit();
     const budget_guard = codemode_module.CallBudgetGuard.enter(self.desc.mcp_call_budget_ms);
     defer budget_guard.exit();
+    const img_budget_guard = codemode_module.ImageBudgetGuard.enter(self.desc.mcp_max_image_bytes);
+    defer img_budget_guard.exit();
     const window_guard = codemode_module.WindowGuard.enter_with_budget(self.budget_inputs());
     defer window_guard.exit();
     const res = tool.tools().run(arena_state.allocator(), .{

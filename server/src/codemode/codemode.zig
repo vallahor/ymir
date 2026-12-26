@@ -656,6 +656,23 @@ pub const CallBudgetGuard = struct {
         thread_mcp_call_budget_ms = self.prev;
     }
 };
+threadlocal var thread_mcp_max_image_bytes: u32 = 0;
+
+/// Scoped thread-local per-image raw byte ceiling propagated from external backend MCP servers
+/// into `img{}` without altering native-mode call sites.
+pub const ImageBudgetGuard = struct {
+    prev: u32,
+
+    pub fn enter(max_image_bytes: u32) ImageBudgetGuard {
+        const prev = thread_mcp_max_image_bytes;
+        thread_mcp_max_image_bytes = max_image_bytes;
+        return .{ .prev = prev };
+    }
+
+    pub fn exit(self: ImageBudgetGuard) void {
+        thread_mcp_max_image_bytes = self.prev;
+    }
+};
 
 /// A call that ended, for the failure summary or the "already ran" list.
 const Call = failure_module.Call;
@@ -13070,6 +13087,7 @@ fn lua_img(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
         .result_arena = runner.arena,
         .images = &runner.images,
         .total_base64_bytes = &runner.image_base64_bytes,
+        .max_image_bytes = thread_mcp_max_image_bytes,
     }, args);
 }
 
