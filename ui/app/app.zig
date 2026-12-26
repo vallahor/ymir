@@ -5717,8 +5717,12 @@ pub const App = struct {
             },
             .open_workflows => app.open_workflows(ctx),
             .toggle_btw => {
-                if (app.current() != null) {
-                    app.ask(.{ .btw = .side });
+                if (app.current()) |cur| {
+                    if (app.btw.is_side(cur)) {
+                        app.ask(.btw_leave);
+                    } else {
+                        app.ask(.{ .btw = .side });
+                    }
                     app.focus = .composer;
                     ctx.refresh(@src());
                 }

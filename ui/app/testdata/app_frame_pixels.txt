@@ -2,52 +2,54 @@ frame pixel 1400x900
 rectangle 0,0 1400x900 color=background radius=none tag=app
 scissor_start 0,0 256x900
 rectangle 0,0 256x900 color=surface radius=none
-scissor_start 8,4 162x32
-rectangle 8,4 162x32 color=title_bar radius=round tag=side_search
-text 19,13 14x14 role=ui color=muted "⌕" icon=oct_search
-text 44,12 48x16 role=ui color=muted "Search"
-rectangle 150,12 18x16 color=surface radius=inner tag=side_kbd
-text 152,13 14x14 role=small color=faint_text "⌘K"
-border 150,12 18x16 color=border_variant kind=thin radius=inner width=1,1,1,1 tag=side_kbd
-border 8,4 162x32 color=border_variant kind=thin radius=round width=1,1,1,1 tag=side_search
+rectangle 0,0 256x900 color=surface radius=none tag=sidebar
+scissor_start 7,6 170x28
+rectangle 7,6 170x28 color=code radius=card tag=side_search
+text 16,13 14x14 role=ui color=muted "⌕" icon=oct_search
+text 37,12 48x16 role=ui color=muted "Search"
+rectangle 151,11 22x18 color=surface radius=field tag=side_kbd
+text 155,13 14x14 role=small color=faint_text "⌘K"
+border 151,11 22x18 color=border_variant kind=thin radius=field width=1,1,1,1 tag=side_kbd
+border 7,6 170x28 color=border_variant kind=thin radius=card width=1,1,1,1 tag=side_search
 scissor_end 0,0 0x0
-text 177,13 14x14 role=ui color=muted "◉" icon=eye
-text 201,13 14x14 role=ui color=muted "⊞" icon=folder_plus
-text 225,13 14x14 role=ui color=muted "✎" icon=square_pen
+text 184,13 14x14 role=ui color=muted "◉" icon=eye
+text 208,13 14x14 role=ui color=muted "⊞" icon=folder_plus
+text 232,13 14x14 role=ui color=muted "✎" icon=square_pen
 border 0,0 256x40 color=border_variant kind=thin radius=none width=0,0,0,1 tag=side_hdr
-scissor_start 8,42 240x814
-text 23,51 14x14 role=ui color=faint_text "▾" icon=oct_chevron_down
-scissor_start 48,50 188x16
-text 48,50 32x16 role=bold color=strong "ymir"
+scissor_start 6,44 244x814
+text 17,53 14x14 role=ui color=faint_text "▾" icon=oct_chevron_down
+scissor_start 42,52 200x16
+text 42,52 32x16 role=bold color=strong "ymir"
 scissor_end 0,0 0x0
-text 31,84 14x14 role=ui color=accent "△" icon=pyramid
-scissor_start 56,83 146x16
-text 56,83 112x16 role=medium color=text "Fix the parser"
+text 25,85 14x14 role=ui color=accent "△" icon=pyramid
+scissor_start 50,84 142x16
+text 50,84 112x16 role=ui color=text "Fix the parser"
 scissor_end 0,0 0x0
-rectangle 12,108 232x30 color=selection radius=round tag=session_1
-text 31,116 14x14 role=ui color=focus "△" icon=pyramid
-scissor_start 56,115 146x16
-text 56,115 88x16 role=medium color=strong "New session"
+rectangle 202,89 6x6 color=accent radius=pill tag=session_dot_0
+rectangle 6,108 244x28 color=selection radius=group tag=session_1
+text 25,115 14x14 role=ui color=focus "△" icon=pyramid
+scissor_start 50,114 158x16
+text 50,114 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
-border 12,108 232x30 color=accent kind=thin radius=round width=1,0,0,0 tag=session_1
-text 31,148 14x14 role=ui color=warning "△" icon=pyramid
-scissor_start 56,147 146x16
-text 56,147 112x16 role=medium color=text "Write the docs"
+border 6,108 244x28 color=border kind=thin radius=group width=1,1,1,1 tag=session_1
+text 25,145 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 50,144 158x16
+text 50,144 112x16 role=ui color=text "Write the docs"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-text 11,871 14x14 role=ui color=muted "⚙" icon=oct_gear
-text 33,871 14x14 role=ui color=muted "⧉" icon=layers_2
-text 55,871 14x14 role=ui color=muted "◷" icon=timer
-text 77,871 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
-border 8,856 240x44 color=border_variant kind=thin radius=none width=0,0,1,0 tag=side_foot
+text 11,872 14x14 role=ui color=muted "⚙" icon=oct_gear
+text 33,872 14x14 role=ui color=muted "⧉" icon=layers_2
+text 55,872 14x14 role=ui color=muted "◷" icon=timer
+text 77,872 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
+border 0,858 256x42 color=border_variant kind=thin radius=none width=0,0,1,0 tag=side_foot
 border 0,0 256x900 color=border_variant kind=thin radius=none width=0,1,0,0
 scissor_end 0,0 0x0
 scissor_start 256,0 604x900
 rectangle 256,0 604x40 color=background radius=none tag=title
 rectangle 264,10 20x20 color=selection radius=inner tag=toggle_side
 text 266,12 16x16 role=ui color=strong "◧" icon=panel_left
-text 286,12 16x16 role=ui color=muted "‹" icon=chevron_left
-text 306,12 16x16 role=ui color=muted "›" icon=chevron_right
+text 286,12 16x16 role=ui color=faint "‹" icon=chevron_left
+text 306,12 16x16 role=ui color=faint "›" icon=chevron_right
 scissor_start 326,8 40x24
 text 330,12 32x16 role=ui color=muted "ymir"
 scissor_end 0,0 0x0
@@ -56,9 +58,11 @@ scissor_start 378,8 96x24
 text 382,12 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
 text 476,12 16x16 role=ui color=muted "⋯" icon=more
-text 740,13 14x14 role=ui color=muted "+" icon=plus
-text 761,12 16x16 role=ui color=muted "⌕" icon=search
-text 783,13 21x14 role=small color=muted "btw"
+text 700,13 14x14 role=ui color=muted "+" icon=plus
+text 721,12 16x16 role=ui color=muted "⊞" icon=expand_all
+text 743,12 16x16 role=ui color=muted "⌕" icon=search
+text 767,14 12x12 role=ui color=muted "□" icon=message_square
+text 781,13 21x14 role=small color=muted "btw"
 text 811,13 14x14 role=ui color=muted "⧉" icon=layers_2
 rectangle 832,10 20x20 color=selection radius=inner tag=toggle_diff
 text 834,12 16x16 role=ui color=strong "◨" icon=panel_right
@@ -80,7 +84,8 @@ text 710,859 56x14 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
 text 783,858 16x16 role=ui color=muted "♪" icon=mic
 rectangle 816,852 28x28 color=off radius=pill tag=send
-text 822,858 16x16 role=ui color=surface "↑" icon=arrow_up
+text 822,858 16x16 role=ui color=faint_text "↑" icon=arrow_up
+border 816,852 28x28 color=border_focus kind=thin radius=pill width=1,1,1,1 tag=send
 scissor_end 0,0 0x0
 border 264,792 588x96 color=border kind=thin radius=card width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
@@ -91,6 +96,7 @@ rectangle 860,10 83x30 color=tab_active radius=round tag=panel_tab
 text 870,18.5 12x12 role=ui color=text "±" icon=file_diff
 text 889,17.5 28x14 role=small color=text "Diff"
 text 925,18.5 12x12 role=ui color=muted "×" icon=close
+rectangle 860,39 83x1 color=accent radius=none tag=active_tab_line
 text 1360,13 14x14 role=ui color=muted "+" icon=plus
 text 1383,13 14x14 role=ui color=muted "⤢" icon=expand
 border 860,0 540x40 color=border_variant kind=thin radius=none width=0,0,0,1 tag=panel_tabs
@@ -98,11 +104,13 @@ rectangle 860,40 540x860 color=background radius=none
 scissor_start 860,40 540x34
 text 873,49 56x16 role=ui color=text "Changes"
 text 933,51 12x12 role=small color=faint_text "▾" icon=chevron_down
+text 1231,50 14x14 role=ui color=muted "⌕" icon=search
 text 1255,50 14x14 role=ui color=muted "↻" icon=refresh
 rectangle 1276,45 46x24 color=background radius=card tag=views
 rectangle 1278,47 20x20 color=selection radius=round tag=stacked
 text 1281,50 14x14 role=ui color=strong "☰" icon=stacked
 text 1303,50 14x14 role=ui color=muted "◫" icon=split
+border 1276,45 46x24 color=border_variant kind=thin radius=card width=1,1,1,1 tag=views
 rectangle 1326,47 20x20 color=selection radius=round tag=wrap
 text 1329,50 14x14 role=ui color=strong "↩" icon=wrap
 rectangle 1350,47 20x20 color=selection radius=round tag=ws

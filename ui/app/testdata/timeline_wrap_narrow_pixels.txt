@@ -2,11 +2,11 @@ frame pixel 400x800
 rectangle 0,0 400x800 color=background radius=none tag=app
 scissor_start 0,0 400x800
 rectangle 0,0 400x40 color=background radius=none tag=title
-text 2,12 16x16 role=ui color=muted "◧" icon=panel_left
-scissor_start 22,8 96x24
-text 26,12 88x16 role=ui color=strong "New session"
+text 10,12 16x16 role=ui color=muted "◧" icon=panel_left
+scissor_start 30,8 96x24
+text 34,12 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
-text 120,12 16x16 role=ui color=muted "⋯" icon=more
+text 128,12 16x16 role=ui color=muted "⋯" icon=more
 text 353,13 14x14 role=ui color=muted "+" icon=plus
 text 374,12 16x16 role=ui color=muted "◨" icon=panel_right
 border 0,0 400x40 color=border_variant kind=thin radius=none width=0,0,0,1 tag=title
@@ -54,7 +54,8 @@ text 250,759 56x14 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
 text 323,758 16x16 role=ui color=muted "♪" icon=mic
 rectangle 356,752 28x28 color=off radius=pill tag=send
-text 362,758 16x16 role=ui color=surface "↑" icon=arrow_up
+text 362,758 16x16 role=ui color=faint_text "↑" icon=arrow_up
+border 356,752 28x28 color=border_focus kind=thin radius=pill width=1,1,1,1 tag=send
 scissor_end 0,0 0x0
 border 8,692 384x96 color=border_focus kind=thin radius=card width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0

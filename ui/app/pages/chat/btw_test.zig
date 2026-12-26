@@ -272,7 +272,7 @@ test "btw: center tab lifecycle, Ctrl+Tab, unused drop and Cmd+Shift+T reopen" {
     // Clicking Main tab returns to parent while keeping the /btw tab visible.
     try t.click_tag(ctx, "main_tab");
     _ = try t.settle(ctx, &app);
-    try link.perform(&app, &client, arena, project);
+    try close_side(&app, &client, arena, project);
     try testing.expectEqualStrings(parent, app.current().?);
     _ = try t.settle(ctx, &app);
     try testing.expect(ctx.find_tag("btw_tab") != null);
@@ -297,7 +297,15 @@ test "btw: center tab lifecycle, Ctrl+Tab, unused drop and Cmd+Shift+T reopen" {
     _ = try t.settle(ctx, &app);
     try t.press_key(.tab, .{ .ctrl = true });
     _ = try t.settle(ctx, &app);
-    try link.perform(&app, &client, arena, project);
+    try close_side(&app, &client, arena, project);
+    while (app.open_details != null or client.has_async(.subagents_list)) {
+        try link.perform(&app, &client, arena, project);
+        if (client.has_async(.subagents_list)) {
+            const handle = link.wait_handle(&app, &client) orelse return error.NotConnected;
+            _ = try client_file.Wake.wait_ready(handle, client_file.fixture.TIMEOUT_MS);
+            _ = try link.read_connected(&app, &client, arena, project);
+        }
+    }
     try testing.expectEqualStrings(parent, app.current().?);
     try testing.expectEqual(null, app.active_subagent_tab());
     // Re-add the synthetic subagent (not on the host) after open(parent) refreshed subagents/list.
@@ -365,7 +373,7 @@ test "btw: center tab lifecycle, Ctrl+Tab, unused drop and Cmd+Shift+T reopen" {
     // Slash menu "/btw": selecting it inserts "/btw ", submitting opens/switches to the /btw tab.
     try t.click_tag(ctx, "main_tab");
     _ = try t.settle(ctx, &app);
-    try link.perform(&app, &client, arena, project);
+    try close_side(&app, &client, arena, project);
     try testing.expectEqualStrings(parent, app.current().?);
     _ = try t.settle(ctx, &app);
     try link.perform(&app, &client, arena, project);
@@ -443,7 +451,7 @@ test "btw: sidebar shows last question; parent mode lowering lowers open side" {
 
     // Lowering Main's mode lowers the open /btw too.
     app.intent = .btw_leave;
-    try link.perform(&app, &client, arena, project);
+    try close_side(&app, &client, arena, project);
     try testing.expectEqualStrings(parent, app.current().?);
     app.intent = .{ .write_setting = .{ .setting = .{
         .setting = status_file.MODE_SETTING,
@@ -457,7 +465,7 @@ test "btw: sidebar shows last question; parent mode lowering lowers open side" {
 
     // Raising Main's mode leaves the open /btw in Ask.
     app.intent = .btw_leave;
-    try link.perform(&app, &client, arena, project);
+    try close_side(&app, &client, arena, project);
     app.intent = .{ .write_setting = .{ .setting = .{
         .setting = status_file.MODE_SETTING,
         .value = @backingInt(status_file.Mode.full),

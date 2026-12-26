@@ -446,12 +446,14 @@ test "sidebar: the Oracle and /btw rows of a session, at rest and on hover" {
         try testing.expect(ctx.find_tag("btw_row") != null);
         try testing.expect(std.mem.find(u8, t.recorded(), "\"Oracle\"") != null);
         try testing.expect(std.mem.find(u8, t.recorded(), "\"/btw\"") != null);
-        try testing.expect(std.mem.find(u8, t.recorded(), "color=hover radius=round tag=btw_row") ==
-            null);
+        const hover_rec = if (m.unit == .pixel)
+            "color=hover radius=card tag=btw_row"
+        else
+            "color=hover radius=round tag=btw_row";
+        try testing.expect(std.mem.find(u8, t.recorded(), hover_rec) == null);
         try t.move_to(ctx, "btw_row");
         _ = try t.settle(ctx, &app);
-        try testing.expect(std.mem.find(u8, t.recorded(), "color=hover radius=round tag=btw_row") !=
-            null);
+        try testing.expect(std.mem.find(u8, t.recorded(), hover_rec) != null);
     }
 }
 
@@ -502,15 +504,15 @@ test "sidebar: rows keep the menu row gap and the hover fill keeps the card inse
         try t.move_to(ctx, "session_2");
         _ = try t.settle(ctx, &app);
         const row = try box_of(ctx, "session_2");
-        const list = try box_of(ctx, "sessions");
+        const card = try box_of(ctx, "sidebar_card");
         var fills: u32 = 0;
         for (ctx.commands.items) |c| {
             if (c.kind != .rectangle or c.data == .none) continue;
             if (ctx.data.items[@backingInt(c.data)].color != .hover) continue;
             if (!std.meta.eql(c.box, row)) continue;
             fills += 1;
-            try testing.expect(c.box.x - list.x >= inset);
-            try testing.expect(list.x + list.width - (c.box.x + c.box.width) >= inset);
+            try testing.expect(c.box.x - card.x >= inset);
+            try testing.expect(card.x + card.width - (c.box.x + c.box.width) >= inset);
         }
         try testing.expectEqual(1, fills);
     }
@@ -580,10 +582,10 @@ test "sidebar: sections, rows and subagent tree" {
     try testing.expect(lines[0].line == .pinned_head);
     try testing.expectEqual(0, lines[1].line.session.index);
     try testing.expect(lines[1].line.session.show_project);
-    // The pinned row, 5 of project 0's 7 rows with the open one, and project 1's row.
-    try testing.expectEqual(7, try count_tags(ctx, "session_"));
+    // Pinned jumps to s_pin (which also stays in project 0's 5 rows), plus project 1's row.
+    try testing.expectEqual(6, try count_tags(ctx, "session_"));
     const record = t.recorded();
-    try testing.expect(std.mem.find(u8, record, "\"Show 2 more\"") != null);
+    try testing.expect(std.mem.find(u8, record, "\"Show 3 more\"") != null);
     try testing.expect(std.mem.find(u8, record, "\"ymir\"") != null);
     try testing.expect(std.mem.find(u8, record, "\"main\"") != null);
     // A long title is cut with "…"; the ages count from the fixture's clock.
@@ -592,26 +594,26 @@ test "sidebar: sections, rows and subagent tree" {
     try testing.expect(std.mem.find(u8, record, "\"1d\"") != null);
     try expect_golden("sidebar_sections_cells.txt", record);
 
-    // "Show 2 more" lists all; "Show less" goes back.
+    // "Show 3 more" lists all; "Show less" goes back.
     try t.click_tag(ctx, "show_more");
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(9, try count_tags(ctx, "session_"));
     try testing.expect(ctx.find_tag("show_less") != null);
     try t.click_tag(ctx, "show_less");
     _ = try t.settle(ctx, &app);
-    try testing.expectEqual(7, try count_tags(ctx, "session_"));
+    try testing.expectEqual(6, try count_tags(ctx, "session_"));
 
     // A click on a header folds its project.
     try t.click_tag(ctx, "project_1");
     _ = try t.settle(ctx, &app);
-    try testing.expectEqual(6, try count_tags(ctx, "session_"));
+    try testing.expectEqual(5, try count_tags(ctx, "session_"));
 
     // Pinned rows stay visible; the eye filters the project rows.
     try t.click_tag(ctx, "side_active_only");
     _ = try t.settle(ctx, &app);
     try testing.expect(app.side.active_only);
     try testing.expectEqual(2, try count_tags(ctx, "session_"));
-    try testing.expect(ctx.find_tag("session_0") != null);
+    try testing.expect(ctx.find_tag("pinned_session_0") != null);
 }
 
 /// The row `index` is in the Pinned section at the top of the sidebar.
@@ -772,8 +774,8 @@ test "sidebar: Up and Down follow the drawn rows" {
     try testing.expectEqual(0, app.selected);
     sidebar.step(&app, .up);
     try testing.expectEqual(0, app.selected);
-    // A row behind "Show 2 more" is not a stop: the next is project 1's row.
-    app.selected = 5;
+    // A row behind "Show 3 more" is not a stop: from row 4, the next is project 1's row.
+    app.selected = 4;
     sidebar.step(&app, .down);
     try testing.expectEqual(8, app.selected);
 }
@@ -881,11 +883,11 @@ test "app frame: three cards, breadcrumb and toggles" {
     try testing.expectEqual(center_card.width, title.width);
     try testing.expectEqual(40, title.height);
     const search = try box_of(ctx, "side_search");
-    try testing.expectEqual(32, search.height);
+    try testing.expectEqual(28, search.height);
     const selected = try box_of(ctx, "session_1");
-    try testing.expectEqual(sidebar_card.x + 8 + 4, selected.x);
-    try testing.expectEqual(sidebar_card.width - 2 * (8 + 4), selected.width);
-    try testing.expectEqual(30, selected.height);
+    try testing.expectEqual(sidebar_card.x + 6, selected.x);
+    try testing.expectEqual(sidebar_card.width - 12, selected.width);
+    try testing.expectEqual(28, selected.height);
     var selected_rows: usize = 0;
     var records = std.mem.splitScalar(u8, t.recorded(), '\n');
     while (records.next()) |record| {
@@ -2144,7 +2146,7 @@ test "app pixel surfaces: title, editor, bubble, code and Diff in each window th
         try testing.expectEqual(themes.tokens_of(&ctx.options.theme).surface_2, file);
         try testing.expectEqual(ctx.options.theme.rgba(.background), title);
         try testing.expectEqual(bubble, code);
-        try testing.expectEqual(bubble, search);
+        try testing.expectEqual(themes.tokens_of(&ctx.options.theme).canvas, search);
         // The prompt card takes the elevated surface_2 fill (Workbench v2 composer card).
         try testing.expectEqual(themes.tokens_of(&ctx.options.theme).surface_2, prompt);
         try testing.expect(!std.meta.eql(chat, bubble));

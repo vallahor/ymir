@@ -3880,7 +3880,7 @@ fn btw_leave(app: *App, client: *Client, arena: Allocator) Error!void {
     const current = app.current() orelse return;
     if (!app.btw.is_side(current)) return;
     const parent = try arena.dupe(u8, app.btw.parent_of(current));
-    try open(app, client, arena, parent);
+    try open_sidebar(app, client, arena, parent);
 }
 
 /// Closes the `/btw` side tab of the current session (src/gui/app_btw.odin:85, btw_close):

@@ -2283,7 +2283,10 @@ pub fn step(app: *App, direction: Direction) void {
     var found = false;
     for (app.side.lines()) |item| {
         const index = switch (item.line) {
-            .session => |session| session.index,
+            .session => |session| blk: {
+                if (!session.pinned and session_pinned(app, session.index)) continue;
+                break :blk session.index;
+            },
             else => continue,
         };
         if (first == null) first = index;

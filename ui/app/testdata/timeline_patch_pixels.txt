@@ -2,54 +2,66 @@ frame pixel 800x880
 rectangle 0,0 800x880 color=background radius=none tag=app
 scissor_start 0,0 208x880
 rectangle 0,0 208x880 color=surface radius=none
-rectangle 8,4 114x32 color=title_bar radius=round tag=side_search
-text 19,13 14x14 role=ui color=muted "⌕" icon=oct_search
-text 44,12 48x16 role=ui color=muted "Search"
-border 8,4 114x32 color=border_variant kind=thin radius=round width=1,1,1,1 tag=side_search
-text 129,13 14x14 role=ui color=muted "◉" icon=eye
-text 153,13 14x14 role=ui color=muted "⊞" icon=folder_plus
-text 177,13 14x14 role=ui color=muted "✎" icon=square_pen
+rectangle 0,0 208x880 color=surface radius=none tag=sidebar
+scissor_start 7,6 122x28
+rectangle 7,6 122x28 color=code radius=card tag=side_search
+text 16,13 14x14 role=ui color=muted "⌕" icon=oct_search
+text 37,12 48x16 role=ui color=muted "Search"
+rectangle 103,11 22x18 color=surface radius=field tag=side_kbd
+text 107,13 14x14 role=small color=faint_text "⌘K"
+border 103,11 22x18 color=border_variant kind=thin radius=field width=1,1,1,1 tag=side_kbd
+border 7,6 122x28 color=border_variant kind=thin radius=card width=1,1,1,1 tag=side_search
+scissor_end 0,0 0x0
+text 136,13 14x14 role=ui color=muted "◉" icon=eye
+text 160,13 14x14 role=ui color=muted "⊞" icon=folder_plus
+text 184,13 14x14 role=ui color=muted "✎" icon=square_pen
 border 0,0 208x40 color=border_variant kind=thin radius=none width=0,0,0,1 tag=side_hdr
-scissor_start 8,42 192x794
-text 23,51 14x14 role=ui color=faint_text "▾" icon=oct_chevron_down
-scissor_start 48,50 140x16
-text 48,50 64x16 role=bold color=strong "Sessions"
+scissor_start 6,44 196x794
+text 17,53 14x14 role=ui color=faint_text "▾" icon=oct_chevron_down
+scissor_start 42,52 152x16
+text 42,52 64x16 role=bold color=strong "Sessions"
 scissor_end 0,0 0x0
-text 31,84 14x14 role=ui color=accent "△" icon=pyramid
-scissor_start 56,83 73x16
-text 56,83 72x16 role=medium color=text "Fix the …"
+text 25,85 14x14 role=ui color=accent "△" icon=pyramid
+scissor_start 50,84 69x16
+text 50,84 64x16 role=ui color=text "Fix the…"
 scissor_end 0,0 0x0
-text 139,84 49x14 role=small color=accent_text "running"
-rectangle 12,108 184x30 color=selection radius=round tag=session_1
-text 31,116 14x14 role=ui color=focus "△" icon=pyramid
-scissor_start 56,115 94x16
-text 56,115 88x16 role=medium color=strong "Change them"
+rectangle 129,89 6x6 color=accent radius=pill tag=session_dot_0
+text 145,85 49x14 role=small color=accent_text "running"
+rectangle 6,108 196x28 color=selection radius=group tag=session_1
+text 25,115 14x14 role=ui color=focus "△" icon=pyramid
+scissor_start 50,114 106x16
+text 50,114 88x16 role=ui color=strong "Change them"
 scissor_end 0,0 0x0
-text 160,116 28x14 role=small color=faint "idle"
-border 12,108 184x30 color=accent kind=thin radius=round width=1,0,0,0 tag=session_1
-text 31,148 14x14 role=ui color=warning "△" icon=pyramid
-scissor_start 56,147 132x16
-text 56,147 112x16 role=medium color=text "Write the docs"
+text 166,115 28x14 role=small color=faint "idle"
+border 6,108 196x28 color=border kind=thin radius=group width=1,1,1,1 tag=session_1
+text 25,145 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 50,144 144x16
+text 50,144 112x16 role=ui color=text "Write the docs"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-text 11,851 14x14 role=ui color=muted "⚙" icon=oct_gear
-text 33,851 14x14 role=ui color=muted "⧉" icon=layers_2
-text 55,851 14x14 role=ui color=muted "◷" icon=timer
-text 77,851 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
-border 8,836 192x44 color=border_variant kind=thin radius=none width=0,0,1,0 tag=side_foot
+text 11,852 14x14 role=ui color=muted "⚙" icon=oct_gear
+text 33,852 14x14 role=ui color=muted "⧉" icon=layers_2
+text 55,852 14x14 role=ui color=muted "◷" icon=timer
+text 77,852 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
+border 0,838 208x42 color=border_variant kind=thin radius=none width=0,0,1,0 tag=side_foot
 border 0,0 208x880 color=border_variant kind=thin radius=none width=0,1,0,0
 scissor_end 0,0 0x0
 scissor_start 208,0 592x880
 rectangle 208,0 592x40 color=background radius=none tag=title
 rectangle 216,10 20x20 color=selection radius=inner tag=toggle_side
 text 218,12 16x16 role=ui color=strong "◧" icon=panel_left
-text 238,12 16x16 role=ui color=muted "‹" icon=chevron_left
-text 258,12 16x16 role=ui color=muted "›" icon=chevron_right
+text 238,12 16x16 role=ui color=faint "‹" icon=chevron_left
+text 258,12 16x16 role=ui color=faint "›" icon=chevron_right
 scissor_start 278,8 96x24
 text 282,12 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
 text 376,12 16x16 role=ui color=muted "⋯" icon=more
-text 753,13 14x14 role=ui color=muted "+" icon=plus
+text 640,13 14x14 role=ui color=muted "+" icon=plus
+text 661,12 16x16 role=ui color=muted "⊞" icon=expand_all
+text 683,12 16x16 role=ui color=muted "⌕" icon=search
+text 707,14 12x12 role=ui color=muted "□" icon=message_square
+text 721,13 21x14 role=small color=muted "btw"
+text 751,13 14x14 role=ui color=muted "⧉" icon=layers_2
 text 774,12 16x16 role=ui color=muted "◨" icon=panel_right
 border 208,0 592x40 color=border_variant kind=thin radius=none width=0,0,0,1 tag=title
 rectangle 208,40 592x840 color=background radius=none
@@ -57,7 +69,7 @@ scissor_start 232,56 544x696
 rectangle 662,56 114x37.5 color=title_bar radius=bubble tag=user_bubble
 text 674,64 88x16 role=ui color=strong "Change them"
 border 662,56 114x37.5 color=border kind=thin radius=bubble width=1,1,1,1 tag=user_bubble
-rectangle 232,128 544x28 color=bubble radius=group tag=script_head
+rectangle 232,128 544x28 color=bubble radius=card tag=script_head
 text 244,134 16x16 role=ui color=accent "●" icon=circle_dot
 scissor_start 268,134 160x16
 text 268,134 160x16 role=ui color=strong "1 edit · 1 more call"
@@ -67,64 +79,83 @@ rectangle 712,134 16x16 color=selection radius=inner tag=code_wrap
 text 714,136 12x12 role=ui color=strong "↩" icon=wrap
 text 734,136 12x12 role=ui color=muted "⧉" icon=copy
 text 752,134 16x16 role=ui color=muted "›" icon=chevron_right
-border 232,128 544x28 color=border kind=thin radius=group width=1,1,1,1 tag=script_head
+border 232,128 544x28 color=border kind=thin radius=card width=1,1,1,1 tag=script_head
 rectangle 232,156 544x258 color=surface radius=none
 scissor_start 240,156 528x258
-rectangle 240,156 528x258 color=code radius=card tag=cm_inline_diff
+rectangle 240,156 528x258 color=code radius=group tag=cm_inline_diff
 rectangle 240,156 528x43 color=bubble radius=none
-rectangle 244,169.5 28x16 color=code radius=inner
-text 246,169.5 24x16 role=mono color=muted "zig"
-border 244,169.5 28x16 color=border kind=thin radius=inner width=1,1,1,1
-scissor_start 276,169.5 378x16
-text 276,169.5 120x16 role=mono color=muted "@@ -1,3 +1,3 @@"
+rectangle 244,169.5 32x16 color=code radius=inner
+text 248,169.5 24x16 role=mono color=muted "zig"
+border 244,169.5 32x16 color=border kind=thin radius=inner width=1,1,1,1
+scissor_start 280,169.5 216x16
+text 280,169.5 120x16 role=mono color=muted "@@ -1,3 +1,3 @@"
 scissor_end 0,0 0x0
+text 500,170.5 154x14 role=small color=faint_text "hover gutter + to cite"
 rectangle 658,170.5 106x14 color=surface radius=inner tag=cm_open_diff
 text 662,170.5 98x14 role=small color=muted "Open in Diff ↗"
 border 658,170.5 106x14 color=border kind=thin radius=inner width=1,1,1,1 tag=cm_open_diff
 border 240,156 528x43 color=border kind=thin radius=none width=0,0,0,1
 scissor_start 240,199 528x21.5
-text 274,201.75 8x16 role=mono color=faint_text "1"
+rectangle 240,199 528x21.5 color=code radius=none
+rectangle 240,199 44x21.5 color=code radius=none
+text 274,201.75 8x16 role=mono color=line_number "1"
 border 240,199 44x21.5 color=border kind=thin radius=none width=0,1,0,0
 text 288,201.75 96x16 role=mono color=text "const a = 0;"
 scissor_end 0,0 0x0
 scissor_start 240,220.5 528x21.5
 rectangle 240,220.5 528x21.5 color=diff_remove radius=none
-text 274,223.25 8x16 role=mono color=danger "2"
-border 240,220.5 44x21.5 color=border kind=thin radius=none width=0,1,0,0
+rectangle 240,220.5 44x21.5 color=diff_remove radius=none
+rectangle 240,220.5 2x21.5 color=danger radius=none
+text 274,223.25 8x16 role=mono color=line_number "2"
+border 242,220.5 42x21.5 color=border kind=thin radius=none width=0,1,0,0
 text 288,223.25 112x16 role=mono color=text "const b = one;"
 scissor_end 0,0 0x0
 scissor_start 240,242 528x21.5
 rectangle 240,242 528x21.5 color=diff_add radius=none
-text 274,244.75 8x16 role=mono color=success "2"
-border 240,242 44x21.5 color=border kind=thin radius=none width=0,1,0,0
+rectangle 240,242 44x21.5 color=diff_add radius=none
+rectangle 240,242 2x21.5 color=success radius=none
+text 274,244.75 8x16 role=mono color=line_number "2"
+border 242,242 42x21.5 color=border kind=thin radius=none width=0,1,0,0
 text 288,244.75 112x16 role=mono color=text "const b = two;"
 scissor_end 0,0 0x0
 scissor_start 240,263.5 528x21.5
-text 274,266.25 8x16 role=mono color=faint_text "3"
+rectangle 240,263.5 528x21.5 color=code radius=none
+rectangle 240,263.5 44x21.5 color=code radius=none
+text 274,266.25 8x16 role=mono color=line_number "3"
 border 240,263.5 44x21.5 color=border kind=thin radius=none width=0,1,0,0
 text 288,266.25 96x16 role=mono color=text "const c = 2;"
 scissor_end 0,0 0x0
 rectangle 240,285 528x21.5 color=bubble radius=none
 text 244,287.75 40x16 role=mono color=strong "b.zig"
 rectangle 240,306.5 528x21.5 color=bubble radius=none
-text 244,309.25 120x16 role=mono color=faint_text "@@ -0,0 +1,5 @@"
+border 240,306.5 44x21.5 color=border kind=thin radius=none width=0,1,0,0
+text 288,309.25 120x16 role=mono color=muted "@@ -0,0 +1,5 @@"
+border 240,306.5 528x21.5 color=border kind=thin radius=none width=0,0,1,1
 scissor_start 240,328 528x21.5
 rectangle 240,328 528x21.5 color=diff_add radius=none
-text 274,330.75 8x16 role=mono color=success "1"
-border 240,328 44x21.5 color=border kind=thin radius=none width=0,1,0,0
+rectangle 240,328 44x21.5 color=diff_add radius=none
+rectangle 240,328 2x21.5 color=success radius=none
+text 274,330.75 8x16 role=mono color=line_number "1"
+border 242,328 42x21.5 color=border kind=thin radius=none width=0,1,0,0
 text 288,330.75 16x16 role=mono color=text "x1"
 scissor_end 0,0 0x0
 scissor_start 240,349.5 528x21.5
 rectangle 240,349.5 528x21.5 color=diff_add radius=none
-text 274,352.25 8x16 role=mono color=success "2"
-border 240,349.5 44x21.5 color=border kind=thin radius=none width=0,1,0,0
+rectangle 240,349.5 44x21.5 color=diff_add radius=none
+rectangle 240,349.5 2x21.5 color=success radius=none
+text 274,352.25 8x16 role=mono color=line_number "2"
+border 242,349.5 42x21.5 color=border kind=thin radius=none width=0,1,0,0
 text 288,352.25 16x16 role=mono color=text "x2"
 scissor_end 0,0 0x0
 rectangle 240,371 528x21.5 color=bubble radius=none
-text 244,373.75 280x16 role=mono color=faint_text "\\ patch cut: 3 more lines not shown"
+border 240,371 44x21.5 color=border kind=thin radius=none width=0,1,0,0
+text 288,373.75 280x16 role=mono color=muted "\\ patch cut: 3 more lines not shown"
+border 240,371 528x21.5 color=border kind=thin radius=none width=0,0,1,1
 rectangle 240,392.5 528x21.5 color=bubble radius=none
-text 244,395.25 200x16 role=mono color=faint_text "\\ 1 more change not shown"
-border 240,156 528x258 color=border kind=thin radius=card width=1,1,1,1 tag=cm_inline_diff
+border 240,392.5 44x21.5 color=border kind=thin radius=none width=0,1,0,0
+text 288,395.25 200x16 role=mono color=muted "\\ 1 more change not shown"
+border 240,392.5 528x21.5 color=border kind=thin radius=none width=0,0,1,1
+border 240,156 528x258 color=border kind=thin radius=group width=1,1,1,1 tag=cm_inline_diff
 scissor_end 0,0 0x0
 border 232,156 544x258 color=border kind=thin radius=none width=1,1,0,0
 rectangle 232,414 544x21.5 color=code radius=none
@@ -190,7 +221,8 @@ text 650,839 56x14 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
 text 723,838 16x16 role=ui color=muted "♪" icon=mic
 rectangle 756,832 28x28 color=off radius=pill tag=send
-text 762,838 16x16 role=ui color=surface "↑" icon=arrow_up
+text 762,838 16x16 role=ui color=faint_text "↑" icon=arrow_up
+border 756,832 28x28 color=border_focus kind=thin radius=pill width=1,1,1,1 tag=send
 scissor_end 0,0 0x0
 border 216,772 576x96 color=border kind=thin radius=card width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
