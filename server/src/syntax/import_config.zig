@@ -151,6 +151,9 @@ pub const LowerRule = struct {
     approx: ApproxRule = .{},
     /// A constant or a variable of the outline takes the kind of its value (TOML, CSS).
     value_kinds: bool = false,
+    /// Value nodes that define a type: a constant or a variable that holds one after its `=` is
+    /// a type (an error set, an opaque type, a type alias).
+    type_value_nodes: []const []const u8 = &.{},
     /// What the tree calls a test inside a source file. Null: a glob selects the tests.
     tests: ?TestBlocks.Form = null,
 };

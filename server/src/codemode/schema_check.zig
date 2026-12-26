@@ -125,6 +125,9 @@ const CALLS_COLS = [_]ColDef{
 const CALLS_INTO_COLS = CALLS_COLS ++ [_]ColDef{
     .{ .name = "target", .ty = .str },
     .{ .name = "via", .ty = .str },
+    .{ .name = "target_path", .ty = .str },
+    .{ .name = "target_kind", .ty = .str },
+    .{ .name = "target_line", .ty = .int },
 };
 
 const REFS_COLS = [_]ColDef{
@@ -142,6 +145,9 @@ const REFS_COLS = [_]ColDef{
 const REFS_INTO_COLS = REFS_COLS ++ [_]ColDef{
     .{ .name = "target", .ty = .str },
     .{ .name = "via", .ty = .str },
+    .{ .name = "target_path", .ty = .str },
+    .{ .name = "target_kind", .ty = .str },
+    .{ .name = "target_line", .ty = .int },
 };
 
 const IMPORTS_COLS = [_]ColDef{
@@ -177,6 +183,9 @@ const CALLERS_INTO_COLS = [_]ColDef{
     .{ .name = "callee", .ty = .str },
     .{ .name = "target", .ty = .str },
     .{ .name = "via", .ty = .str },
+    .{ .name = "target_path", .ty = .str },
+    .{ .name = "target_kind", .ty = .str },
+    .{ .name = "target_line", .ty = .int },
     .{ .name = "test_block", .ty = .bool },
     .{ .name = "text", .ty = .str },
     .{ .name = "dir", .ty = .str },

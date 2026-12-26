@@ -1583,6 +1583,41 @@ pub const Store = struct {
                 target.post_steps,
             );
         }
+        // The row cap cut the db rows that the Lua steps read: wrap row-array outputs as a
+        // Collection with more=true, or set more=true on an existing Collection object. Never
+        // write "more" onto raw .array lists (breaks json.encode/store/TOON), row sinks, or maps.
+        const is_db = target.source.is_sql or target.source.helper == .db;
+        if (is_db and value.truthy(orig_more) and target.post_steps.len > 0 and
+            target.sink == null and cur.kind == .table and !value.is_soft_error(&ev.o, cur))
+        {
+            const meta = ev.o.tables.items(.meta)[@backingInt(cur.u.t)];
+            if (meta == .text and value.raw_get_str(&ev.o, cur.u.t, "rows").kind == .table) {
+                try value.raw_set_str(&ev.o, ev.arena, cur.u.t, "more", value.TRUE);
+            } else if (meta == .array) {
+                var is_row_chain = true;
+                for (target.post_steps) |st| switch (st.method) {
+                    .pluck, .chunk, .zip, .group_by, .index_by, .partition, .stats => {
+                        is_row_chain = false;
+                    },
+                    .map, .flat_map => is_row_chain = true,
+                    else => {},
+                };
+                const first_v = value.raw_get(&ev.o, cur.u.t, value.int_value(1));
+                const first_is_row = first_v.kind == .table and
+                    ev.o.tables.items(.meta)[@backingInt(first_v.u.t)] != .array;
+                const is_row_list = is_row_chain and
+                    (value.raw_len(&ev.o, cur.u.t) == 0 or first_is_row);
+                if (is_row_list) {
+                    cur = try wrap_sql_rows_as_collection(
+                        ev,
+                        cur.u.t,
+                        if (target.wrap_sql_collection) orig_columns else NIL,
+                        value.TRUE,
+                        target.post_steps,
+                    );
+                }
+            }
+        }
         if (target.target_table == .none) {
             target.sink_result = cur;
             return;

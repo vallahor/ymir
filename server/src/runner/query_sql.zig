@@ -1004,9 +1004,9 @@ fn run_single(
         }
     }
 
-    const lua_rows_limit: ?u32 = if (effective_obj.get("limit") == null and
-        effective_obj.get("count") == null)
-    blk: {
+    // `_rows_limit` comes from a lazy collection whose Lua steps read the rows; it holds with
+    // the `limit` that the collection set itself.
+    const lua_rows_limit: ?u32 = if (effective_obj.get("count") == null) blk: {
         const rv = effective_obj.get("_rows_limit") orelse break :blk null;
         if (rv == .integer and rv.integer > 0) {
             break :blk @intCast(@min(rv.integer, db_read.ROWS_MAX));
@@ -3333,7 +3333,9 @@ fn wrap_ymir_error_prompt(
         try Query.suggest_closest(arena, from_name, &all_from)
     else
         "";
-    const next = if (sug_from.len > 0)
+    const next = if (std.mem.startsWith(u8, err_text, "query failed:"))
+        "db{schema=true}"
+    else if (sug_from.len > 0)
         try query_next.render_call(
             arena,
             try query_next.with_arg(arena, obj, "from", .{ .string = sug_from }),

@@ -238,6 +238,7 @@ fn open(tree_finder: *TreeFinder, grammar: Grammar, data: []const u8, watch: ?*W
         .roles = compiled.roles[0..compiled.role_count],
         .item_kinds = compiled.item_kinds[0..compiled.role_count],
         .values = value_kinds(tree_finder.import_config, grammar.name),
+        .type_values = type_value_nodes(tree_finder.import_config, grammar.name),
     };
 }
 
@@ -248,6 +249,14 @@ fn open(tree_finder: *TreeFinder, grammar: Grammar, data: []const u8, watch: ?*W
 fn value_kinds(config: ?*const ImportConfig, name: []const u8) bool {
     const rule = if (config) |loaded| loaded.get(name) else ImportConfig.default_rule(name);
     return if (rule) |found| found.lower.value_kinds else false;
+}
+
+/// The value nodes that define a type in the grammar `name` (an error set, an opaque type, a
+/// type alias): the `lower.type_value_nodes` field of its `imports.zon` rule (`config` null:
+/// the embedded rules).
+fn type_value_nodes(config: ?*const ImportConfig, name: []const u8) []const []const u8 {
+    const rule = if (config) |loaded| loaded.get(name) else ImportConfig.default_rule(name);
+    return if (rule) |found| found.lower.type_value_nodes else &.{};
 }
 
 fn close(tree_finder: *TreeFinder, parsed: Parsed) void {
@@ -483,6 +492,7 @@ fn defs_from_tree_impl(
         .roles = compiled.roles[0..compiled.role_count],
         .item_kinds = compiled.item_kinds[0..compiled.role_count],
         .values = value_kinds(owner.import_config, grammar.name),
+        .type_values = type_value_nodes(owner.import_config, grammar.name),
     };
     const items = try outline(arena, parsed, data, null, with_metadata) orelse
         return owner.line.finder().defs(arena, path, data);
@@ -525,6 +535,15 @@ test "syntax finder: a declaration has the kind of the type or function that it 
             .want = &.{
                 .{ "S", .@"struct" }, .{ "E", .@"enum" },  .{ "U", .@"union" },
                 .{ "s", .variable },  .{ "n", .variable }, .{ "i", .variable },
+            },
+        },
+        .{
+            .path = "b.zig",
+            .data = "const Err = // note\n error{Bad};\nconst Bus = opaque {};\n" ++
+                "const Count = u32;\nconst Name = []const u8;\nconst k: u32 = 4;\n",
+            .want = &.{
+                .{ "Err", .type },  .{ "Bus", .type },   .{ "Count", .type },
+                .{ "Name", .type }, .{ "k", .variable },
             },
         },
         .{
@@ -1015,6 +1034,8 @@ const Parsed = struct {
     item_kinds: []const ?DefKind = &.{},
     /// A constant or a variable takes the kind of its value (`value_kinds`).
     values: bool = false,
+    /// Value nodes that define a type (`type_value_nodes`): a constant that holds one is a type.
+    type_values: []const []const u8 = &.{},
 
     fn role(parsed: Parsed, capture: u32) Role {
         return if (capture < parsed.roles.len) parsed.roles[capture] else .none;
@@ -1215,7 +1236,7 @@ fn item_of(
         .last_row = last_row,
         .doc_row = doc_row(node),
         .kind = kind,
-        .held = try held_kind(arena, kinds, own, kind),
+        .held = try held_kind(arena, kinds, own, kind, parsed.type_values),
         .signature = if (source) |data| try item_signature(arena, data, declaration, name_end) else "",
         .receiver = receiver_type(own),
         .label = if (source) |data| try item_label(arena, data, pieces.items) else "",
@@ -1521,12 +1542,14 @@ fn kind_of(
 /// The kind of what a constant or a variable holds, for every grammar: a type or a function
 /// that the value node defines (`const Point = struct {...}`, `const f = () => {}`), else `kind`.
 /// The value is the field that names it, else the last child. A value that only uses a type (a
-/// call, a literal, an initializer) defines nothing.
+/// call, a literal, an initializer) defines nothing; a value node that `type_values` names (an
+/// error set, an opaque type, a type alias) after the `=` defines a type.
 fn held_kind(
     arena: Allocator,
     kinds: *KindMemo,
     declaration: ts.Node,
     kind: DefKind,
+    type_values: []const []const u8,
 ) Allocator.Error!DefKind {
     if (kind == .type) {
         const child = ts.ts_node_child_by_field_name(declaration, "type", "type".len);
@@ -1548,6 +1571,9 @@ fn held_kind(
         break :last ts.ts_node_named_child(declaration, count - 1);
     };
     const node_type = ts.kind(held);
+    for (type_values) |name| {
+        if (std.mem.eql(u8, node_type, name) and is_assigned(held)) return .type;
+    }
     for ([_][]const u8{ "call", "literal", "initializer", "type", "signature", "builtin_" }) |use| {
         if (std.mem.find(u8, node_type, use) != null) return kind;
     }
@@ -1561,6 +1587,18 @@ fn held_kind(
         ) or std.mem.find(u8, node_type, "expression") != null) kind else held_is,
         else => kind,
     };
+}
+
+/// Whether `value` follows the `=` of its declaration: the type of `x: T` with no value is not.
+fn is_assigned(value: ts.Node) bool {
+    var before = ts.ts_node_prev_sibling(value);
+    var steps: usize = 0;
+    while (!ts.ts_node_is_null(before) and steps < 64) : (steps += 1) {
+        if (std.mem.eql(u8, ts.kind(before), "=")) return true;
+        if (!ts.ts_node_is_extra(before)) return false;
+        before = ts.ts_node_prev_sibling(before);
+    }
+    return false;
 }
 /// The kind of each node type met in one outline, so a type's name is classified once, not
 /// once per item. The key is the address of the type's name: tree-sitter returns the same

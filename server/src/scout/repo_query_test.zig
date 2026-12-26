@@ -4374,6 +4374,25 @@ test "repo_query: parse_count_if_expr rejects compound expressions with embedded
     try std.testing.expect(parse("prefix(path, 'ui/')") != null);
     try std.testing.expect(parse("not_contains(path, 'test')") != null);
 }
+test "repo_query: count_if infix text tests, falsy \"\" and 0, and no == nil" {
+    const parse = repo_query.parse_count_if_expr;
+    const infix = parse("path not_prefix 'server'").?;
+    try std.testing.expectEqualStrings("path", infix.field);
+    try std.testing.expectEqualStrings("server", infix.pred.not_starts_with);
+    try std.testing.expectEqualStrings("x", parse("name suffix 'x'").?.pred.ends_with);
+    try std.testing.expectEqualStrings("y", parse("!text contains \"y\"").?.pred.not_contains);
+    try std.testing.expect(parse("path bogus 'x'") == null);
+    try std.testing.expect(parse("path == nil") == null);
+    try std.testing.expect(parse("path ~= null") == null);
+
+    const falsy = parse("!enclosing").?.pred;
+    const eval = repo_query.eval_count_if_cell;
+    try std.testing.expect(eval(.{ .string = "" }, falsy));
+    try std.testing.expect(eval(.{ .int = 0 }, falsy));
+    try std.testing.expect(eval(.null, falsy));
+    try std.testing.expect(!eval(.{ .string = "run" }, falsy));
+    try std.testing.expect(!eval(.{ .int = 3 }, falsy));
+}
 test "repo_query: test_block selects by the syntax tree and notes where no file has a test form" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();

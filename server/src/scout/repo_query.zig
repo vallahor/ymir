@@ -8642,6 +8642,61 @@ pub fn count_if_negated(term: []const u8) ?[]const u8 {
     }
     return null;
 }
+/// A text test of `count_if`, named as the `:where{}` op of the same test.
+pub const CountIfText = enum {
+    prefix,
+    not_prefix,
+    starts_with,
+    not_starts_with,
+    suffix,
+    not_suffix,
+    ends_with,
+    not_ends_with,
+    contains,
+    not_contains,
+};
+
+/// The predicate of the text test `op` on `lit`; `negated` turns it over (`!prefix(c,'x')`).
+pub fn count_if_text_pred(
+    comptime Pred: type,
+    op: CountIfText,
+    negated: bool,
+    lit: []const u8,
+) Pred {
+    const is_not = switch (op) {
+        .not_prefix, .not_starts_with, .not_suffix, .not_ends_with, .not_contains => !negated,
+        .prefix, .starts_with, .suffix, .ends_with, .contains => negated,
+    };
+    return switch (op) {
+        .prefix, .not_prefix, .starts_with, .not_starts_with => if (is_not)
+            .{ .not_starts_with = lit }
+        else
+            .{ .starts_with = lit },
+        .suffix, .not_suffix, .ends_with, .not_ends_with => if (is_not)
+            .{ .not_ends_with = lit }
+        else
+            .{ .ends_with = lit },
+        .contains, .not_contains => if (is_not) .{ .not_contains = lit } else .{ .contains = lit },
+    };
+}
+
+pub const CountIfTextTerm = struct { field: []const u8, op: CountIfText, lit: []const u8 };
+
+/// The infix form of a text test, `col not_prefix 'lit'`. Null: the term has another form.
+pub fn count_if_infix(body: []const u8) ?CountIfTextTerm {
+    const space = std.mem.findAny(u8, body, " \t") orelse return null;
+    const rest = std.mem.trimStart(u8, body[space..], " \t");
+    const op_end = std.mem.findAny(u8, rest, " \t'\"") orelse return null;
+    const op = std.meta.stringToEnum(CountIfText, rest[0..op_end]) orelse return null;
+    const lit = unquote_agg_lit(rest[op_end..]) orelse return null;
+    return .{ .field = body[0..space], .op = op, .lit = lit };
+}
+
+/// Whether `rhs` of `col == rhs` is Lua's nil: the test has no single meaning, as `!col` also
+/// counts `""` and 0.
+pub fn count_if_is_nil(rhs: []const u8) bool {
+    return std.mem.eql(u8, rhs, "nil") or std.mem.eql(u8, rhs, "null");
+}
 pub fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, pred: CountIfPred } {
     const inner = std.mem.trim(u8, raw_inner, " \t");
     if (inner.len == 0) return null;
@@ -8655,7 +8710,13 @@ pub fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, p
         if (body.len == 0) return null;
         if (is_valid_agg_field(body)) return .{ .field = body, .pred = .falsy };
     }
-
+    if (count_if_infix(body)) |term| {
+        if (!is_valid_agg_field(term.field)) return null;
+        return .{
+            .field = term.field,
+            .pred = count_if_text_pred(CountIfPred, term.op, negated, term.lit),
+        };
+    }
     if (std.mem.findScalar(u8, body, ':')) |colon| {
         const col = std.mem.trim(u8, body[0..colon], " \t");
         if (!is_valid_agg_field(col)) return null;
@@ -8679,59 +8740,17 @@ pub fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, p
     // [!]prefix/not_prefix/starts_with/suffix/not_suffix/ends_with/contains/not_contains(col,'s')
     if (std.mem.findScalar(u8, body, '(')) |lp| {
         if (body[body.len - 1] == ')') {
-            const FnPred = enum {
-                prefix,
-                not_prefix,
-                starts_with,
-                not_starts_with,
-                suffix,
-                not_suffix,
-                ends_with,
-                not_ends_with,
-                contains,
-                not_contains,
-            };
             const fname = std.mem.trim(u8, body[0..lp], " \t");
-            if (std.meta.stringToEnum(FnPred, fname)) |fp| {
+            if (std.meta.stringToEnum(CountIfText, fname)) |op| {
                 const args_body = body[lp + 1 .. body.len - 1];
                 if (std.mem.findScalar(u8, args_body, ',')) |comma| {
                     const col = std.mem.trim(u8, args_body[0..comma], " \t");
                     if (is_valid_agg_field(col)) {
                         if (unquote_agg_lit(args_body[comma + 1 ..])) |lit| {
-                            const eff_neg = switch (fp) {
-                                .not_prefix,
-                                .not_starts_with,
-                                .not_suffix,
-                                .not_ends_with,
-                                .not_contains,
-                                => !negated,
-                                else => negated,
+                            return .{
+                                .field = col,
+                                .pred = count_if_text_pred(CountIfPred, op, negated, lit),
                             };
-                            const pred: CountIfPred = switch (fp) {
-                                .prefix,
-                                .not_prefix,
-                                .starts_with,
-                                .not_starts_with,
-                                => if (eff_neg)
-                                    .{ .not_starts_with = lit }
-                                else
-                                    .{ .starts_with = lit },
-                                .suffix,
-                                .not_suffix,
-                                .ends_with,
-                                .not_ends_with,
-                                => if (eff_neg)
-                                    .{ .not_ends_with = lit }
-                                else
-                                    .{ .ends_with = lit },
-                                .contains,
-                                .not_contains,
-                                => if (eff_neg)
-                                    .{ .not_contains = lit }
-                                else
-                                    .{ .contains = lit },
-                            };
-                            return .{ .field = col, .pred = pred };
                         }
                     }
                 }
@@ -8787,6 +8806,7 @@ pub fn parse_count_if_expr(raw_inner: []const u8) ?struct { field: []const u8, p
             if (std.fmt.parseInt(i64, rhs, 10)) |n| {
                 return .{ .field = col, .pred = if (neg) .{ .ne_int = n } else .{ .eq_int = n } };
             } else |_| {}
+            if (count_if_is_nil(rhs)) return null;
             if (is_bare_ident(rhs)) {
                 return .{ .field = col, .pred = if (neg) .{ .ne_str = rhs } else .{ .eq_str = rhs } };
             }
@@ -8808,7 +8828,9 @@ pub fn eval_count_if_cell(c: CellValue, pred: CountIfPred) bool {
     const truthy = switch (c) {
         .null => false,
         .boolean => |b| b,
-        .int, .float, .string => true,
+        .int => |v| v != 0,
+        .float => |v| v != 0,
+        .string => |v| v.len > 0,
         .list => |items| items.len > 0,
     };
     return switch (pred) {

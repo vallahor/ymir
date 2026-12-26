@@ -1167,8 +1167,14 @@ const Reference = struct {
         const base = try arena.print("{s}.\"{s}\"", .{
             ref.alias, column.column orelse @tagName(column.name),
         });
-        const value = if (ref.owner == .runs and (column.name == .agent or column.name == .role))
-            try arena.print(
+        const is_run_actor = ref.owner == .runs and
+            (column.name == .agent or column.name == .role);
+        const value = if (is_run_actor) blk: {
+            const safe = try arena.print(
+                "CASE WHEN json_valid({s}) THEN {s} END",
+                .{ base, base },
+            );
+            break :blk try arena.print(
                 "CASE WHEN json_extract({s}, '$.agent') IN ('reviewer', 'consultant') " ++
                     "THEN json_extract({s}, '$.agent') " ++
                     "WHEN COALESCE(json_extract({s}, '$.role'), 'subagent') " ++
@@ -1176,9 +1182,9 @@ const Reference = struct {
                     "AND json_extract({s}, '$.agent') IS NOT NULL THEN " ++
                     "json_extract({s}, '$.agent') " ++
                     "ELSE COALESCE(json_extract({s}, '$.role'), 'subagent') END",
-                .{ base, base, base, base, base, base },
-            )
-        else if (ref.owner == .lessons and column.name == .text)
+                .{ safe, safe, safe, safe, safe, safe },
+            );
+        } else if (ref.owner == .lessons and column.name == .text)
             try arena.print(
                 "(COALESCE({s}.\"topic\", '') || ' ' || COALESCE({s}.\"title\", '') || ' ' || " ++
                     "COALESCE({s}.\"symptom\", '') || ' ' || " ++
@@ -1193,7 +1199,11 @@ const Reference = struct {
         else if (column.not_null)
             try arena.print("({s} IS NOT NULL)", .{base})
         else if (column.path) |path|
-            try arena.print("json_extract({s}, '{s}')", .{ base, path })
+            // A row whose JSON is malformed reads as null, not as a failure of the whole read.
+            try arena.print(
+                "json_extract(CASE WHEN json_valid({s}) THEN {s} END, '{s}')",
+                .{ base, base, path },
+            )
         else if (column.cast_integer)
             try arena.print("CAST({s} AS INTEGER)", .{base})
         else
@@ -1223,6 +1233,8 @@ const Builder = struct {
     used: std.EnumSet(Field) = .{},
     args: Bindings = .empty,
     problem: []const u8 = "",
+    /// The message of the SQLite error that ended the read; "" for none.
+    sql_error: []const u8 = "",
     caller: Caller,
     step: i64 = 0,
     scope_text: []const u8 = "",
@@ -2857,10 +2869,14 @@ fn read(
             const empty = try std.mem.replaceOwned(u8, arena, sql, source, "temp.empty_entity");
             return read_sql(db, builder, empty, limit);
         }
+        note_sql_error(builder, db, err);
         return err;
     };
     defer statement.finalize();
-    try bind(statement, builder.args.items);
+    bind(statement, builder.args.items) catch |err| {
+        note_sql_error(builder, db, err);
+        return err;
+    };
     var opts = builder.render_opts;
     if (builder.issues.items.len > 0) {
         opts.partial = true;
@@ -2875,13 +2891,28 @@ fn read(
         builder.from,
         builder.source,
         opts,
-    );
+    ) catch |err| {
+        note_sql_error(builder, db, err);
+        return err;
+    };
+}
+
+/// Keeps the message of a SQLite error of `db` for the failure text of the read.
+fn note_sql_error(builder: *Builder, db: sqlite.Db, err: ReadError) void {
+    if (err != error.Sqlite) return;
+    builder.sql_error = builder.arena.dupe(u8, db.error_message()) catch "";
 }
 
 fn read_sql(db: sqlite.Db, builder: *Builder, sql: []const u8, limit: u32) ReadError!Result {
-    var statement = try db.prepare(sql);
+    var statement = db.prepare(sql) catch |err| {
+        note_sql_error(builder, db, err);
+        return err;
+    };
     defer statement.finalize();
-    try bind(statement, builder.args.items);
+    bind(statement, builder.args.items) catch |err| {
+        note_sql_error(builder, db, err);
+        return err;
+    };
     var opts = builder.render_opts;
     if (builder.issues.items.len > 0) {
         opts.partial = true;
@@ -2896,7 +2927,10 @@ fn read_sql(db: sqlite.Db, builder: *Builder, sql: []const u8, limit: u32) ReadE
         builder.from,
         builder.source,
         opts,
-    );
+    ) catch |err| {
+        note_sql_error(builder, db, err);
+        return err;
+    };
 }
 
 fn run_projects(
@@ -3946,7 +3980,7 @@ pub fn run_with_options(
             unlocked_sessions.items,
         ) catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-            else => return read_failure(arena, err),
+            else => return read_failure_detail(arena, err, builder.sql_error),
         };
     if (mask_target) |mt| {
         if (place.io) |io| {
@@ -4030,7 +4064,20 @@ fn caller_plan(planner_db: sqlite.Db, builder: *Builder, caller: Caller) sqlite.
 }
 
 fn read_failure(arena: Allocator, err: ReadError) Allocator.Error!Result {
-    return .{ .failed = true, .text = try arena.print("query failed: {t}", .{err}) };
+    return read_failure_detail(arena, err, "");
+}
+
+/// The failure of a read, with the message of the SQLite error when there is one.
+fn read_failure_detail(
+    arena: Allocator,
+    err: ReadError,
+    detail: []const u8,
+) Allocator.Error!Result {
+    const text = if (detail.len == 0)
+        try arena.print("query failed: {t}", .{err})
+    else
+        try arena.print("query failed: {t}: {s}", .{ err, detail });
+    return .{ .failed = true, .text = text };
 }
 
 pub const CELL_BYTES_MAX: usize = 4_000;
@@ -4727,7 +4774,9 @@ const GOOD = [_]Good{
     .{
         .request = "{\"from\":\"runs\",\"where\":{\"state\":\"done\",\"plan\":896}," ++
             "\"select\":[\"id\",\"cost\"],\"order\":\"-created\",\"limit\":2}",
-        .sql = "SELECT t.\"id\" AS \"id\", json_extract(t.\"data\", '$.cost') AS \"cost\" " ++
+        .sql = "SELECT t.\"id\" AS \"id\", " ++
+            "json_extract(CASE WHEN json_valid(t.\"data\") THEN t.\"data\" END, '$.cost') " ++
+            "AS \"cost\" " ++
             "FROM main.\"run\" AS t WHERE <scope> AND CAST(t.\"plan\" AS INTEGER) = ? " ++
             "AND t.\"state\" = ? ORDER BY t.\"created\" DESC LIMIT ?",
         .args = &.{ .{ .int = 896 }, .{ .text = "done" }, .{ .int = 3 } },
@@ -4781,7 +4830,8 @@ const GOOD = [_]Good{
         .request = "{\"from\":\"runs\",\"select\":\"id\",\"where\":{\"cost\":{\"gt\":1}}," ++
             "\"order\":\"id\"}",
         .sql = "SELECT t.\"id\" AS \"id\" FROM main.\"run\" AS t WHERE <scope> " ++
-            "AND json_extract(t.\"data\", '$.cost') > ? ORDER BY t.\"id\" LIMIT ?",
+            "AND json_extract(CASE WHEN json_valid(t.\"data\") THEN t.\"data\" END, '$.cost') " ++
+            "> ? ORDER BY t.\"id\" LIMIT ?",
         .args = &.{ .{ .int = 1 }, .{ .int = 21 } },
     },
     // 9. An integer-coded field: its names in and out.

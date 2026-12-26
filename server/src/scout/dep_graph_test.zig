@@ -2866,6 +2866,58 @@ test "dep_graph: callers into= filters via barrels and emits zero-target hint" {
     try testing.expectEqual(@as(usize, 0), nowhere.rows.len);
     try testing.expect(std.mem.find(u8, nowhere.note, "no definitions of") == null);
 }
+
+test "dep_graph: into= rows give the file, kind and line of the target" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try write_file(io, tmp.dir, "kit/shapes.zig",
+        \\pub const Point = struct {
+        \\    x: i32,
+        \\};
+        \\pub fn origin() Point {
+        \\    return .{ .x = 0 };
+        \\}
+        \\
+    );
+    try write_file(io, tmp.dir, "app/main.zig",
+        \\const shapes = @import("../kit/shapes.zig");
+        \\pub fn main() void {
+        \\    const p: shapes.Point = shapes.origin();
+        \\    _ = p;
+        \\}
+        \\
+    );
+
+    const calls = try into_summary(
+        arena,
+        tmp.dir,
+        "{\"from\":\"calls\",\"path\":\"app\",\"into\":\"kit\"}",
+    );
+    try testing.expect(!calls.failed);
+    try testing.expectEqual(@as(usize, 1), calls.rows.len);
+    const call = calls.rows[0];
+    try testing.expectEqualStrings("kit/shapes.origin", call.get("target").?.string);
+    try testing.expectEqualStrings("kit/shapes.zig", call.get("target_path").?.string);
+    try testing.expectEqualStrings("function", call.get("target_kind").?.string);
+    try testing.expectEqual(@as(i64, 4), call.get("target_line").?.int);
+
+    const refs = try into_summary(
+        arena,
+        tmp.dir,
+        "{\"from\":\"refs\",\"path\":\"app\",\"into\":\"kit\",\"where\":{\"name\":\"Point\"}}",
+    );
+    try testing.expect(!refs.failed);
+    try testing.expect(refs.rows.len >= 1);
+    const ref = refs.rows[0];
+    try testing.expectEqualStrings("kit/shapes.zig", ref.get("target_path").?.string);
+    try testing.expectEqualStrings("struct", ref.get("target_kind").?.string);
+    try testing.expectEqual(@as(i64, 1), ref.get("target_line").?.int);
+}
 test "dep_graph: into= with no definitions ends at once and names code folders of its name" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

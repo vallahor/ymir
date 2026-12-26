@@ -597,7 +597,7 @@
     \\  top(xs, key_or_fn?, n?=15) | top(xs, n?=15) -> list of {key, count}, desc (alias count_by)
     \\  contains(xs|str, val) -> boolean (list: exact element; string: substring)
     \\  agg(xs, group?, {col="count"|"count_if(expr)"|"count_distinct(f)"|"sum(f)"|"avg(f)"|"min(f)"|"max(f)"|"first(f)"|"collect(f)"|"collect_distinct(f)"}, order?)
-    \\    -> list of grouped rows (uniform across files/symbols/grep/db/lists; group: "col"|{"c1","c2"}|fn|{alias=fn}; ungrouped :agg(spec) -> 1-row list; count_if supports ==/!=/</<=/>/>=, :starts_with/:ends_with/:contains, and `and`/`or`; optional order="-col")
+    \\    -> list of grouped rows (uniform across files/symbols/grep/db/lists; group: "col"|{"c1","c2"}|fn|{alias=fn}; ungrouped :agg(spec) -> 1-row list; count_if supports f, !f (nil/false/""/0), ==/!=/</<=/>/>=, f [not_]prefix|suffix|contains 's', :starts_with/:ends_with/:contains, and `and`/`or`; optional 3rd positional order "-col", never order=)
     \\  enumerate(xs|read|str, start?) -> list of {index, value} (1-based, or starting at read{}.first)
     \\  union(a, b, ...) -> flat spliced list (auto-unwraps tool results, skips nil/{}/try-fail)
     \\  group_by(xs, key_or_fn) -> {[key]=list} (chain with :entries() -> {{key,value}})
