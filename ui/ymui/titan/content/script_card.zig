@@ -52,14 +52,13 @@ pub fn begin_header(
     const border_rgba = card_border(&tokens, failure);
     var box = div().at(src).tag("script_head").flex_row().w(.grow).h(.grow)
         .px(.md).gap(.sm).items_center()
-        .rounded(if (has_body) .none else .group)
+        .rounded(.card)
         .bg(.bubble).fill_override(tokens.surface_2)
         .border(.thin).border_color(border_tok).border_override(border_rgba)
-        .border_sides(.{ .top = true, .left = true, .right = true, .bottom = !has_body })
+        .border_sides(.{ .top = true, .left = true, .right = true, .bottom = true })
         .overlay_border();
     if (has_body) {
-        // Subtle bottom divider inside the unified card.
-        box = box.border_sides(.{ .top = true, .left = true, .right = true, .bottom = true });
+        box = box.square_bottom();
     }
     return .{ .tree = try open.begin_and_close(ctx, box) };
 }
@@ -135,7 +134,7 @@ pub fn begin_inline_diff(ctx: *Context, id: Id, width: f32) Error!Scope {
     const open = elements.open(ctx);
     const tokens = themes.tokens_of(&ctx.options.theme);
     const box = div().with_id(id).tag("cm_inline_diff").flex_col()
-        .bg(.code).rounded(.card)
+        .bg(.code).rounded(.group)
         .w(if (width > 0) .{ .fixed = width } else .{ .percent = 1 })
         .overflow_x_hidden()
         .border(.thin).border_color(.border).border_override(tokens.border_soft)
@@ -156,6 +155,11 @@ pub fn begin_trace_box(ctx: *Context, id: Id, width: f32) Error!Scope {
     return .{ .tree = try open.begin_and_close(ctx, box) };
 }
 
+/// Horizontal padding and internal key-value gap of `draw_kv_pill` for zero-drift wrap math.
+pub fn kv_pill_extra(ctx: *const Context) f32 {
+    return @as(f32, @floatFromInt(ctx.metrics.space(.md) * 2)) + ctx.metrics.px(6, 1);
+}
+
 /// Draws a single scalar KV pill (`[ok ✓ true]`, `[edits 1]`, `[check_ms 115]`).
 pub fn draw_kv_pill(
     ctx: *Context,
@@ -166,21 +170,23 @@ pub fn draw_kv_pill(
 ) Error!void {
     const tokens = themes.tokens_of(&ctx.options.theme);
     const val_color: ColorToken = switch (tone) {
-        .plain => .text,
+        .plain => .strong,
         .ok => .success,
         .err => .danger,
         .warn => .tool,
         .number => .accent,
         .link => .accent_text,
     };
+    const kv_gap = ctx.metrics.px(6, 1);
     var tree = elements.open(ctx);
     defer tree.close();
-    const pill = div().at(@src()).key(idx).flex_row().items_center().px(.sm).py(.xs).gap(.xs)
+    const pill = div().at(@src()).key(idx).flex_row().items_center().px(.md).py(.xs)
         .rounded(.round).bg(.surface).fill_override(tokens.surface_2)
         .border(.thin).border_color(.border).border_override(tokens.border_soft)
         .overlay_border()
-        .child(elements.text(key_text).text_role(.mono).text_color(.faint_text)
+        .child(elements.text(key_text).text_role(.mono).text_color(.muted)
             .whitespace_nowrap())
+        .child(div().w(.{ .fixed = kv_gap }))
         .child(elements.text(val_text).text_role(.mono).text_color(val_color)
         .whitespace_nowrap());
     try tree.lower(ctx, pill);
@@ -190,15 +196,16 @@ pub fn draw_kv_pill(
 pub fn draw_trace_badge(ctx: *Context, ok: bool, label: []const u8) Error!void {
     const tokens = themes.tokens_of(&ctx.options.theme);
     const fg: ColorToken = if (ok) .success else .danger;
-    const fill = if (ok) tokens.success_soft else tokens.danger_soft;
-    const border_rgba = if (ok) tokens.success else tokens.danger;
+    const fill = if (ok) tokens.badge_success_bg else tokens.badge_danger_bg;
+    const border_rgba = if (ok) tokens.badge_success_border else tokens.badge_danger_border;
+    const fg_rgba = if (ok) tokens.badge_success_fg else tokens.badge_danger_fg;
     var tree = elements.open(ctx);
     defer tree.close();
-    const pill = div().at(@src()).flex_row().items_center().px(.xs).rounded(.inner)
+    const pill = div().at(@src()).flex_row().items_center().px(.sm).rounded(.inner)
         .bg(.hover).fill_override(fill)
         .border(.thin).border_color(fg).border_override(border_rgba)
         .overlay_border()
-        .child(elements.text(label).text_role(.mono).text_color(fg)
+        .child(elements.text(label).text_role(.mono).text_color(fg).ink(fg_rgba)
         .whitespace_nowrap());
     try tree.lower(ctx, pill);
 }
@@ -257,8 +264,8 @@ pub fn draw_lang_badge(ctx: *Context, lang: []const u8) Error!void {
     const tokens = themes.tokens_of(&ctx.options.theme);
     var tree = elements.open(ctx);
     defer tree.close();
-    const pill = div().at(@src()).flex_row().items_center().px(.xs).rounded(.inner)
-        .bg(.code)
+    const pill = div().at(@src()).flex_row().items_center().px(.sm).rounded(.inner)
+        .bg(.code).fill_override(tokens.code)
         .border(.thin).border_color(.border).border_override(tokens.border_soft)
         .overlay_border()
         .child(elements.text(lang).text_role(.mono).text_color(.muted)

@@ -308,7 +308,7 @@ pub fn measure_height(
     if (parsed.kv_count > 0) {
         var idx: usize = 0;
         const gap_w: f32 = @floatFromInt(ctx.metrics.space(.sm));
-        const pill_extra: f32 = @floatFromInt(ctx.metrics.space(.md) * 2 + ctx.metrics.space(.xs));
+        const pill_extra = ScriptCard.kv_pill_extra(ctx);
         while (idx < parsed.kv_count) {
             var used: f32 = 0;
             while (idx < parsed.kv_count) {
@@ -329,8 +329,7 @@ pub fn measure_height(
 
     // 2. Structured fx2 tables
     for (parsed.tables[0..parsed.table_count]) |*tbl| {
-        const shown_rows = @min(@as(usize, tbl.row_count), 12);
-        const tbl_h = @as(f32, @floatFromInt(1 + shown_rows)) * row_height;
+        const tbl_h = table_height(tbl, row_height);
         if (sections > 0) total += gap_y;
         total += tbl_h;
         sections += 1;
@@ -345,6 +344,12 @@ pub fn measure_height(
     }
 
     return @max(total, row_height);
+}
+
+fn table_height(tbl: *const Table, row_height: f32) f32 {
+    const shown_rows = @min(@as(usize, tbl.row_count), 12);
+    const title_rows: usize = if (tbl.title.len > 0) 1 else 0;
+    return @as(f32, @floatFromInt(title_rows + 1 + shown_rows)) * row_height;
 }
 
 fn kv_line_height(ctx: *const Context, row_height: f32) f32 {
@@ -400,7 +405,7 @@ pub fn draw(
             defer row_scope.end(ctx);
             var used: f32 = 0;
             const gap_w: f32 = @floatFromInt(ctx.metrics.space(.sm));
-            const pill_extra: f32 = @floatFromInt(ctx.metrics.space(.md) * 2 + ctx.metrics.space(.xs));
+            const pill_extra = ScriptCard.kv_pill_extra(ctx);
             while (idx < parsed.kv_count) {
                 const kv = parsed.kvs[idx];
                 var vbuf: [104]u8 = undefined;
@@ -418,7 +423,7 @@ pub fn draw(
     // 2. Structured fx2 tables (e.g. `cm_top[20]{...}:`).
     for (parsed.tables[0..parsed.table_count], 0..) |*tbl, tidx| {
         const shown_rows = @min(@as(usize, tbl.row_count), 12);
-        const tbl_h = @as(f32, @floatFromInt(1 + shown_rows)) * row_height;
+        const tbl_h = table_height(tbl, row_height);
         const tbl_id = try ctx.make_id(@src(), .{ .number = tidx });
         const tbl_open = elements.open(ctx);
         const tbl_scope = try tbl_open.begin_and_close(
@@ -431,12 +436,35 @@ pub fn draw(
         );
         defer tbl_scope.end(ctx);
 
-        // Table header bar
+        // Dedicated `.cm-out-sec-hdr` title bar above column headers when titled
+        if (tbl.title.len > 0) {
+            const topen = elements.open(ctx);
+            const title_scope = try topen.begin_and_close(
+                ctx,
+                div().at(@src()).tag("cm_out_tbl_title").flex_row().w(.grow)
+                    .h(.{ .fixed = row_height }).px(.sm).gap(.sm)
+                    .items_center().bg(.bubble).fill_override(tokens.surface_2)
+                    .border(.thin).border_color(.border).border_override(tokens.border_soft)
+                    .border_sides(.{ .top = false, .left = false, .right = false, .bottom = true })
+                    .overlay_border(),
+            );
+            defer title_scope.end(ctx);
+            var ttree = elements.open(ctx);
+            defer ttree.close();
+            var tbuf: [64]u8 = undefined;
+            const ttl = std.mem.print(&tbuf, "{s} ({d})", .{ tbl.title, tbl.total }) catch
+                tbl.title;
+            try ttree.lower(ctx, elements.text(ttl).text_role(.mono).text_color(.strong)
+                .whitespace_nowrap());
+        }
+
+        // Column headers bar
         {
             const hopen = elements.open(ctx);
             const hdr_scope = try hopen.begin_and_close(
                 ctx,
-                div().at(@src()).flex_row().w(.grow).h(.{ .fixed = row_height }).px(.sm).gap(.sm)
+                div().at(@src()).tag("cm_out_tbl_cols").flex_row().w(.grow)
+                    .h(.{ .fixed = row_height }).px(.sm).gap(.md)
                     .items_center().bg(.bubble).fill_override(tokens.surface_2)
                     .border(.thin).border_color(.border).border_override(tokens.border_soft)
                     .border_sides(.{ .top = false, .left = false, .right = false, .bottom = true })
@@ -445,13 +473,6 @@ pub fn draw(
             defer hdr_scope.end(ctx);
             var htree = elements.open(ctx);
             defer htree.close();
-            if (tbl.title.len > 0) {
-                var tbuf: [64]u8 = undefined;
-                const ttl = std.mem.print(&tbuf, "{s} ({d})", .{ tbl.title, tbl.total }) catch
-                    tbl.title;
-                try htree.lower(ctx, elements.text(ttl).text_role(.mono).text_color(.strong)
-                    .whitespace_nowrap());
-            }
             for (tbl.cols[0..tbl.col_count]) |col_name| {
                 try htree.lower(ctx, div().w(.grow).overflow_x_hidden().items_center()
                     .child(elements.text(col_name).text_role(.mono).text_color(.muted)
@@ -483,7 +504,7 @@ pub fn draw(
                     .ok => .success,
                     .err => .danger,
                     .warn => .tool,
-                    .number => .accent,
+                    .number => .text,
                     .link => .accent_text,
                     .plain => .text,
                 };
@@ -493,7 +514,6 @@ pub fn draw(
             }
         }
     }
-
     // 3. Bordered dark inner Trace / Net / Verified card (Image #2 bottom receipt!).
     if (parsed.trace_count > 0 or parsed.net.len > 0 or parsed.verified.len > 0) {
         const trace_id = try ctx.make_id(@src(), .none);
@@ -596,4 +616,14 @@ test "fx2_output: parses fx2 tables" {
     try std.testing.expectEqual(@as(u8, 3), p.tables[0].col_count);
     try std.testing.expectEqual(@as(u8, 2), p.tables[0].row_count);
     try std.testing.expectEqualStrings("CandidateFile", p.tables[0].rows[0].cells[1]);
+}
+
+test "fx2_output: titled table height accounts for dedicated title header bar" {
+    const titled = parse("calls[2]{n,name}:\n  53,read\n  54,edit\n");
+    const untitled = parse("[2]{n,name}:\n  53,read\n  54,edit\n");
+    const ctx = try Context.create(std.testing.allocator, .{});
+    defer ctx.destroy(std.testing.allocator);
+    const h_titled = measure_height(ctx, 640, &titled, 20);
+    const h_untitled = measure_height(ctx, 640, &untitled, 20);
+    try std.testing.expectEqual(h_untitled + 20, h_titled);
 }
